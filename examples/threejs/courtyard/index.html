@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyInvoker × Three.js — Pack vs 1-Worker vs 4-Worker Streaming WASM</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/addons/": "/node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+  <style>
+    :root {
+      --bg: #0c121b;
+      --panel: rgba(13, 19, 28, 0.85);
+      --border: rgba(164, 194, 226, 0.18);
+      --text: #e6eef8;
+      --muted: #8ea1b8;
+      --accent: #5be4a8;
+      --accent2: #68b5ff;
+      --accent3: #f6b756;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    #viewport { position: fixed; inset: 0; }
+
+    .glass {
+      background: var(--panel);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44);
+      user-select: none;
+    }
+
+    .topbar {
+      position: fixed; top: 14px; left: 14px; right: 14px; z-index: 10;
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 14px; flex-wrap: wrap;
+    }
+    .brand { display: flex; flex-direction: column; gap: 2px; }
+    .brand h1 { font-size: 14px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .brand .pill { font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: rgba(91, 228, 168, 0.14); color: var(--accent); border: 1px solid rgba(91, 228, 168, 0.35); }
+    .brand p { font-size: 11px; color: var(--muted); }
+
+    .mode-group { display: flex; gap: 6px; flex-wrap: wrap; }
+    .btn {
+      cursor: pointer; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04);
+      color: var(--text); padding: 6px 11px; border-radius: 8px; font-size: 11.5px; font-weight: 600;
+      transition: all 0.15s ease;
+    }
+    .btn:hover { background: rgba(255, 255, 255, 0.10); border-color: rgba(164, 194, 226, 0.38); }
+    .btn.active { background: rgba(91, 228, 168, 0.16); border-color: var(--accent); color: var(--accent); }
+    .btn.b1.active { background: rgba(104, 181, 255, 0.16); border-color: var(--accent2); color: var(--accent2); }
+    .btn.b4.active { background: rgba(246, 183, 86, 0.16); border-color: var(--accent3); color: var(--accent3); }
+    .btn:disabled { opacity: 0.45; cursor: wait; }
+
+    .hud {
+      position: fixed; bottom: 14px; left: 14px; z-index: 10;
+      width: 565px; max-width: calc(100vw - 28px);
+      padding: 12px 14px; font-size: 11.5px;
+    }
+    .hud-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; gap: 8px; }
+    .hud-title { font-size: 11.5px; font-weight: 700; letter-spacing: 0.03em; text-transform: uppercase; color: var(--accent2); }
+    .status-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(104, 181, 255, 0.14); color: var(--accent2); white-space: nowrap; }
+    .status-badge.ready { background: rgba(91, 228, 168, 0.15); color: var(--accent); }
+    .status-badge.stream { background: rgba(246, 183, 86, 0.16); color: var(--accent3); }
+    .status-badge.err { background: rgba(255, 100, 100, 0.18); color: #ff8a8a; }
+
+    .bench-table { width: 100%; border-collapse: collapse; margin-bottom: 9px; font-variant-numeric: tabular-nums; }
+    .bench-table th, .bench-table td { text-align: left; padding: 4px 5px; border-bottom: 1px solid rgba(255,255,255,0.07); }
+    .bench-table th { color: var(--muted); font-weight: 600; font-size: 10.5px; }
+    .bench-table tr.hl-a td { color: var(--accent); font-weight: 600; }
+    .bench-table tr.hl-b1 td { color: var(--accent2); font-weight: 600; }
+    .bench-table tr.hl-b4 td { color: var(--accent3); font-weight: 600; }
+    .num { text-align: right !important; }
+
+    .live-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .metric { background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.07); border-radius: 8px; padding: 6px 8px; }
+    .metric .k { font-size: 10px; color: var(--muted); display: block; }
+    .metric .v { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 1px; display: block; }
+
+    .lab {
+      position: fixed; top: 112px; right: 14px; z-index: 10;
+      width: 274px; padding: 12px 14px; font-size: 12px;
+    }
+    .lab h2 { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; color: var(--accent); margin-bottom: 4px; }
+    .lab .sub { font-size: 10.5px; color: var(--muted); margin-bottom: 9px; line-height: 1.4; }
+    .ctrl { margin-bottom: 8px; }
+    .ctrl label { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .ctrl label span { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .ctrl input[type="range"] { width: 100%; accent-color: var(--accent); }
+    .ctrl select { width: 100%; background: rgba(255,255,255,0.06); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 7px; font-size: 11.5px; }
+    .lab-footer { margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.08); font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1.4; }
+  </style>
+</head>
+<body>
+  <div id="viewport"></div>
+
+  <div class="topbar glass">
+    <div class="brand">
+      <h1>PolyInvoker × Three.js <span class="pill">96 Placed Objects · 1,741 GPU Instances · 8 .toml Recipes · 0 craft_hints</span></h1>
+      <p>Ruined Woodland Courtyard — Pack (.glb) vs 1-Worker WASM vs 4-Worker Streaming WASM + Revolved Ruins Kit</p>
+    </div>
+    <div class="mode-group">
+      <button id="btn-mode-a" class="btn active">Mode A · Shared Pack (.glb)</button>
+      <button id="btn-mode-b1" class="btn b1">Mode B1 · 1-Worker WASM</button>
+      <button id="btn-mode-b4" class="btn b4">Mode B4 · 4-Worker Stream WASM</button>
+      <button id="btn-mode-c" class="btn">Mode C · 22 Prototypes</button>
+      <button id="btn-cam-dais" class="btn">Cam: Dais &amp; Revolved Kit</button>
+      <button id="btn-cam-wide" class="btn">Cam: Courtyard Wide</button>
+    </div>
+  </div>
+
+  <div class="lab glass">
+    <h2>WASM Live Param Lab (Worker #0)</h2>
+    <p class="sub">Hot-swap a revolved or fractured hero specimen on the central dais via cached slim WASM (~791 KiB gz, 20/20 Native=WASM ContentHash).</p>
+    <div class="ctrl">
+      <label>Hero Specimen</label>
+      <select id="lab-target">
+        <option value="amphora">Hollow Amphora (revolve thickness)</option>
+        <option value="column">Fluted Temple Column (revolve + ridge)</option>
+        <option value="lantern">Stone Lantern (revolve + boolean)</option>
+        <option value="pillar">Fractured Pillar (voronoi stepped)</option>
+        <option value="tree">Foliage-Card Tree (space_colonization)</option>
+      </select>
+    </div>
+    <div class="ctrl">
+      <label>Seed <span id="val-seed">61</span></label>
+      <input id="inp-seed" type="range" min="1" max="200" step="1" value="61" />
+    </div>
+    <div class="ctrl">
+      <label id="lbl-p1">Radius / Scale <span id="val-p1">0.38</span></label>
+      <input id="inp-p1" type="range" min="0.22" max="0.52" step="0.02" value="0.38" />
+    </div>
+    <div class="ctrl">
+      <label id="lbl-p2">Height / Intensity <span id="val-p2">1.02</span></label>
+      <input id="inp-p2" type="range" min="0.65" max="1.35" step="0.05" value="1.02" />
+    </div>
+    <button id="btn-wasm-eval" class="btn active" style="width:100%; margin-top:4px;">Re-Eval Hero in WASM</button>
+    <div class="lab-footer" id="lab-status">Select a specimen and click to live-generate on the central dais.</div>
+  </div>
+
+  <div class="hud glass">
+    <div class="hud-header">
+      <span class="hud-title">Payload &amp; Parallel Runtime Telemetry</span>
+      <span id="status-badge" class="status-badge">Booting...</span>
+    </div>
+    <table class="bench-table">
+      <thead>
+        <tr>
+          <th>Delivery Strategy</th>
+          <th class="num">Raw Size</th>
+          <th class="num">Gzip-9</th>
+          <th class="num">First / Full Load</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Naive 96× Per-Placement .glb</td>
+          <td class="num" id="sz-naive-raw">—</td>
+          <td class="num">~4.00 MiB</td>
+          <td class="num">96 reqs (6.1×)</td>
+        </tr>
+        <tr>
+          <td>Standard 20× Unique-Asset .glb</td>
+          <td class="num" id="sz-uniq-raw">—</td>
+          <td class="num">~1.01 MiB</td>
+          <td class="num">20 reqs (1.5×)</td>
+        </tr>
+        <tr id="row-mode-a" class="hl-a">
+          <td>Mode A · Shared Pack (.glb)</td>
+          <td class="num" id="sz-a-raw">—</td>
+          <td class="num" id="sz-a-gz">—</td>
+          <td class="num" id="tm-a">—</td>
+        </tr>
+        <tr id="row-mode-b1">
+          <td>Mode B1 · 1-Worker WASM (.toml)</td>
+          <td class="num" id="sz-b1-raw">—</td>
+          <td class="num" id="sz-b1-gz">—</td>
+          <td class="num" id="tm-b1">—</td>
+        </tr>
+        <tr id="row-mode-b4">
+          <td>Mode B4 · 4-Worker Stream WASM</td>
+          <td class="num" id="sz-b4-raw">—</td>
+          <td class="num" id="sz-b4-gz">—</td>
+          <td class="num" id="tm-b4">—</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="live-grid">
+      <div class="metric"><span class="k">Draw Calls</span><span class="v" id="m-calls">—</span></div>
+      <div class="metric"><span class="k">GPU Tris</span><span class="v" id="m-tris">—</span></div>
+      <div class="metric"><span class="k">GPU BufferGeos</span><span class="v" id="m-geos">—</span></div>
+      <div class="metric"><span class="k">Live FPS</span><span class="v" id="m-fps">—</span></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from "three";
+    import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+    import {
+      registerPolyInvokerInstancing,
+      createLeafSprigAlphaTexture,
+      enhancePolyInvokerScene,
+      loadPolyInvokerPack,
+      parseGlbBuffer,
+      disposeThreeGroup,
+      PolyInvokerWasmPool,
+    } from "/lib/polyinvoker-three.js";
+
+    const gltfLoader = registerPolyInvokerInstancing(new GLTFLoader(), THREE);
+    const leafAlphaTex = createLeafSprigAlphaTexture(THREE, 256);
+    const windUniforms = { uTime: { value: 0 } };
+    const enhanceOpts = { leafAlphaTex, windUniforms };
+
+    // Three.js Twilight Courtyard Renderer
+    const container = document.getElementById("viewport");
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    container.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x14202e);
+    scene.fog = new THREE.FogExp2(0x162332, 0.021);
+
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    scene.environmentIntensity = 0.40;
+
+    const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 180);
+    camera.position.set(13.8, 11.4, 14.8);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+    controls.target.set(0.0, 1.5, -0.4);
+    controls.maxPolarAngle = Math.PI * 0.485;
+    controls.update();
+
+    scene.add(new THREE.HemisphereLight(0x88b4dc, 0x262d20, 0.90));
+
+    const sun = new THREE.DirectionalLight(0xffe1b8, 2.45);
+    sun.position.set(16, 22, 12);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.near = 2;
+    sun.shadow.camera.far = 65;
+    const d = 18;
+    sun.shadow.camera.left = -d;
+    sun.shadow.camera.right = d;
+    sun.shadow.camera.top = d;
+    sun.shadow.camera.bottom = -d;
+    sun.shadow.bias = -0.0005;
+    scene.add(sun);
+
+    const rim = new THREE.DirectionalLight(0x6da4e8, 0.72);
+    rim.position.set(-14, 10, -16);
+    scene.add(rim);
+
+    // Subtle warm point lights inside the 4 carved stone courtyard lanterns
+    const lanternPositions = [
+      [-1.85, 1.15, 6.20],
+      [1.85, 1.15, 6.20],
+      [-1.85, 1.05, -1.85],
+      [1.85, 1.05, 1.85],
+    ];
+    for (const [lx, ly, lz] of lanternPositions) {
+      const pl = new THREE.PointLight(0xffb55a, 2.2, 6.5, 1.8);
+      pl.position.set(lx, ly, lz);
+      scene.add(pl);
+    }
+
+    const activeSceneRoot = new THREE.Group();
+    scene.add(activeSceneRoot);
+    const heroOverrideRoot = new THREE.Group();
+    scene.add(heroOverrideRoot);
+
+    const wasmPool = new PolyInvokerWasmPool();
+    let benchMeta = null;
+    let cachedPack = null;
+    let cachedWasm1W = null;
+    let activeGeneration = 0;
+    let activeOwnsResources = false;
+
+    function clearActiveScene() {
+      if (activeOwnsResources) {
+        disposeThreeGroup(activeSceneRoot);
+      } else {
+        activeSceneRoot.clear();
+      }
+      activeOwnsResources = false;
+    }
+
+    const statusBadge = document.getElementById("status-badge");
+    const setStatus = (text, kind = "") => {
+      statusBadge.textContent = text;
+      statusBadge.className = "status-badge" + (kind ? " " + kind : "");
+    };
+    const fmtBytes = (b) => (b >= 1024 * 1024 ? (b / 1024 / 1024).toFixed(2) + " MiB" : (b / 1024).toFixed(1) + " KiB");
+
+    function setActiveButtons(mode) {
+      document.getElementById("btn-mode-a").classList.toggle("active", mode === "A");
+      document.getElementById("btn-mode-b1").classList.toggle("active", mode === "B1");
+      document.getElementById("btn-mode-b4").classList.toggle("active", mode === "B4");
+      document.getElementById("btn-mode-c").classList.toggle("active", mode === "C");
+      document.getElementById("row-mode-a").className = mode === "A" || mode === "C" ? "hl-a" : "";
+      document.getElementById("row-mode-b1").className = mode === "B1" ? "hl-b1" : "";
+      document.getElementById("row-mode-b4").className = mode === "B4" ? "hl-b4" : "";
+    }
+
+    function setCameraWide() {
+      camera.position.set(13.8, 11.4, 14.8);
+      controls.target.set(0.0, 1.5, -0.4);
+      controls.update();
+    }
+
+    function setCameraDais() {
+      camera.position.set(-1.55, 2.75, 5.45);
+      controls.target.set(0.0, 1.35, 0.0);
+      controls.update();
+    }
+
+    async function ensureWasmPool() {
+      if (!wasmPool.initialized) {
+        const wasmGz = benchMeta?.sizes?.wasm_gzip_bytes ? fmtBytes(benchMeta.sizes.wasm_gzip_bytes) : "~791 KiB";
+        setStatus(`Compiling slim WASM (${wasmGz} gz)...`);
+        await wasmPool.init("/polyinvoker_wasm.wasm", {
+          workerCount: 4,
+          workerUrl: "/lib/polyinvoker-worker.js",
+        });
+      }
+    }
+
+    async function loadModeA(showPrototypes = false) {
+      const gen = ++activeGeneration;
+      setActiveButtons(showPrototypes ? "C" : "A");
+      setStatus(showPrototypes ? "Loading Prototype Gallery..." : "Loading Mode A Packed GLB...");
+      if (!cachedPack) {
+        cachedPack = await loadPolyInvokerPack("/pack_out/" + benchMeta.manifest.glb_file, gltfLoader);
+        document.getElementById("tm-a").textContent = `${cachedPack.loadMs.toFixed(0)} ms`;
+      }
+      if (gen !== activeGeneration) return;
+      clearActiveScene();
+      const src = showPrototypes && cachedPack.prototypesScene ? cachedPack.prototypesScene : cachedPack.mainScene;
+      const cloneRoot = src.clone(true);
+      enhancePolyInvokerScene(cloneRoot, THREE, enhanceOpts);
+      activeSceneRoot.add(cloneRoot);
+      activeOwnsResources = false;
+
+      if (showPrototypes) {
+        disposeThreeGroup(heroOverrideRoot);
+        camera.position.set(22.0, 10.5, 25.0);
+        controls.target.set(20.0, 1.5, 0.0);
+        controls.update();
+        setStatus("Mode C · 22 Unique Prototypes", "ready");
+      } else {
+        setCameraWide();
+        setStatus(`Mode A · Shared Pack Ready (${cachedPack.loadMs.toFixed(0)} ms)`, "ready");
+      }
+    }
+
+    async function loadModeB1() {
+      const gen = ++activeGeneration;
+      setActiveButtons("B1");
+      await ensureWasmPool();
+      if (gen !== activeGeneration) return;
+      setStatus("Mode B1 · 1-Worker evaluating 20 archetypes...");
+      if (!cachedWasm1W) {
+        await wasmPool.clearAllCaches();
+        const t0 = performance.now();
+        const res = await wasmPool.evalPackSingleWorker({
+          recipes: benchMeta.recipes,
+          assets: benchMeta.layout.assets,
+          placements: benchMeta.layout.placements,
+          flags: 3,
+        });
+        const gltf = await parseGlbBuffer(gltfLoader, res.glbBuffer);
+        const totalMs = performance.now() - t0;
+        cachedWasm1W = { gltf, evalMs: res.evalMs, totalMs };
+        document.getElementById("tm-b1").textContent = `${totalMs.toFixed(0)} ms (+compile ${wasmPool.compileMs.toFixed(0)})`;
+      }
+      if (gen !== activeGeneration) return;
+      clearActiveScene();
+      const cloneRoot = (cachedWasm1W.gltf.scenes[0] || cachedWasm1W.gltf.scene).clone(true);
+      enhancePolyInvokerScene(cloneRoot, THREE, enhanceOpts);
+      activeSceneRoot.add(cloneRoot);
+      activeOwnsResources = false;
+      setCameraWide();
+      setStatus(`Mode B1 · 1W Ready (eval ${cachedWasm1W.evalMs.toFixed(0)} ms, compile ${wasmPool.compileMs.toFixed(0)} ms)`, "ready");
+    }
+
+    async function loadModeB4() {
+      const gen = ++activeGeneration;
+      setActiveButtons("B4");
+      await ensureWasmPool();
+      if (gen !== activeGeneration) return;
+
+      clearActiveScene();
+      activeOwnsResources = true;
+      setCameraWide();
+      setStatus("Mode B4 · 4-Worker streaming 0/20...", "stream");
+
+      // Clear per-worker DAG cache so the benchmark measures a genuine cold 4-Worker run!
+      await wasmPool.clearAllCaches();
+      const summary = await wasmPool.loadSceneStreaming({
+        recipes: benchMeta.recipes,
+        assets: benchMeta.layout.assets,
+        placements: benchMeta.layout.placements,
+        gltfLoader,
+        THREE,
+        targetGroup: activeSceneRoot,
+        enhanceOpts,
+        flags: 3,
+        shouldAbort: () => gen !== activeGeneration,
+        onAssetReady: ({ doneCount, totalCount, firstFrameMs }) => {
+          if (gen !== activeGeneration) return;
+          setStatus(`Mode B4 · Streaming ${doneCount}/${totalCount} (1st ${firstFrameMs.toFixed(0)} ms)`, "stream");
+        },
+      });
+      if (gen !== activeGeneration) return;
+      const speedup = cachedWasm1W ? ` · ${(cachedWasm1W.totalMs / summary.totalMs).toFixed(2)}×` : "";
+      document.getElementById("tm-b4").textContent = `${summary.firstFrameMs.toFixed(0)} / ${summary.totalMs.toFixed(0)} ms (+c ${wasmPool.compileMs.toFixed(0)})`;
+      setStatus(`Mode B4 · 4W Ready (1st ${summary.firstFrameMs.toFixed(0)} ms, full ${summary.totalMs.toFixed(0)} ms, compile ${wasmPool.compileMs.toFixed(0)} ms${speedup})`, "ready");
+    }
+
+    // Live Hero Parameter Lab (always routed to Worker #0 for hot DagEngine cache)
+    const labConfigs = {
+      amphora: {
+        recipe: "courtyard_amphora.toml",
+        p1: { label: "Belly Radius", min: 0.22, max: 0.48, step: 0.02, val: 0.38 },
+        p2: { label: "Height", min: 0.65, max: 1.25, step: 0.05, val: 1.00 },
+        scale: 1.15,
+        buildParams: (seed, p1, p2) => ({ seed, amphora_r: p1, amphora_h: p2, amphora_wall: 0.032, chip_ratio: 0.78 }),
+      },
+      column: {
+        recipe: "courtyard_column.toml",
+        p1: { label: "Column Radius", min: 0.24, max: 0.46, step: 0.02, val: 0.36 },
+        p2: { label: "Column Height", min: 1.6, max: 3.1, step: 0.1, val: 2.4 },
+        scale: 0.92,
+        buildParams: (seed, p1, p2) => ({ seed, col_r: p1, col_h: p2, snap_ratio: 0.76, r_style: "ridge" }),
+      },
+      lantern: {
+        recipe: "courtyard_lantern.toml",
+        p1: { label: "Base Radius", min: 0.32, max: 0.54, step: 0.02, val: 0.44 },
+        p2: { label: "Lantern Height", min: 1.25, max: 2.25, step: 0.05, val: 1.85 },
+        scale: 1.0,
+        buildParams: (seed, p1, p2) => ({ seed, base_r: p1, lantern_h: p2 }),
+      },
+      pillar: {
+        recipe: "courtyard_pillar.toml",
+        p1: { label: "Shatter Explode", min: 0.0, max: 0.12, step: 0.01, val: 0.05 },
+        p2: { label: "Snap Height", min: 1.6, max: 3.0, step: 0.1, val: 2.4 },
+        scale: 0.95,
+        buildParams: (seed, p1, p2) => ({ seed, explode: p1, snap_y: p2, r_style: "stepped", r_detail: 2 }),
+      },
+      tree: {
+        recipe: "courtyard_tree.toml",
+        p1: { label: "Trunk Curl", min: 0.1, max: 0.7, step: 0.05, val: 0.45 },
+        p2: { label: "Wind Bias", min: -0.9, max: 0.9, step: 0.1, val: 0.5 },
+        scale: 0.78,
+        buildParams: (seed, p1, p2) => ({ seed, curl_amp: p1, wind_bias: p2, trunk_height: 1.45, card_count: 95 }),
+      },
+    };
+
+    function syncLabSliders() {
+      const cfg = labConfigs[document.getElementById("lab-target").value];
+      const i1 = document.getElementById("inp-p1");
+      const i2 = document.getElementById("inp-p2");
+      i1.min = cfg.p1.min; i1.max = cfg.p1.max; i1.step = cfg.p1.step; i1.value = cfg.p1.val;
+      i2.min = cfg.p2.min; i2.max = cfg.p2.max; i2.step = cfg.p2.step; i2.value = cfg.p2.val;
+      document.getElementById("lbl-p1").innerHTML = `${cfg.p1.label} <span id="val-p1">${cfg.p1.val}</span>`;
+      document.getElementById("lbl-p2").innerHTML = `${cfg.p2.label} <span id="val-p2">${cfg.p2.val}</span>`;
+    }
+
+    async function reevalHero() {
+      const btn = document.getElementById("btn-wasm-eval");
+      const labStatus = document.getElementById("lab-status");
+      btn.disabled = true;
+      try {
+        await ensureWasmPool();
+        labStatus.textContent = "Evaluating on Worker #0...";
+        const key = document.getElementById("lab-target").value;
+        const cfg = labConfigs[key];
+        const seed = Number(document.getElementById("inp-seed").value);
+        const p1 = Number(document.getElementById("inp-p1").value);
+        const p2 = Number(document.getElementById("inp-p2").value);
+        const res = await wasmPool.evalSingle({
+          recipe: benchMeta.recipes[cfg.recipe],
+          params: cfg.buildParams(seed, p1, p2),
+          flags: 3,
+          workerIndex: 0,
+        });
+        const gltf = await parseGlbBuffer(gltfLoader, res.glbBuffer);
+        disposeThreeGroup(heroOverrideRoot);
+        const hero = gltf.scene;
+        enhancePolyInvokerScene(hero, THREE, enhanceOpts);
+        hero.position.set(-0.35, 0.44, -0.65);
+        hero.scale.setScalar(cfg.scale);
+        heroOverrideRoot.add(hero);
+        labStatus.textContent = `Worker #0 generated ${res.report.counts.primitives} prims in ${res.evalMs.toFixed(1)} ms (${fmtBytes(res.glbBuffer.byteLength)} in-mem GLB).`;
+      } catch (err) {
+        labStatus.textContent = "WASM error: " + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("btn-mode-a").onclick = () => loadModeA(false);
+    document.getElementById("btn-mode-b1").onclick = () => loadModeB1();
+    document.getElementById("btn-mode-b4").onclick = () => loadModeB4();
+    document.getElementById("btn-mode-c").onclick = () => loadModeA(true);
+    document.getElementById("btn-cam-wide").onclick = setCameraWide;
+    document.getElementById("btn-cam-dais").onclick = setCameraDais;
+    document.getElementById("lab-target").onchange = syncLabSliders;
+    document.getElementById("inp-seed").oninput = (e) => (document.getElementById("val-seed").textContent = e.target.value);
+    document.getElementById("inp-p1").oninput = (e) => (document.getElementById("val-p1").textContent = Number(e.target.value).toFixed(2));
+    document.getElementById("inp-p2").oninput = (e) => (document.getElementById("val-p2").textContent = Number(e.target.value).toFixed(2));
+    document.getElementById("btn-wasm-eval").onclick = reevalHero;
+    syncLabSliders();
+
+    let frames = 0;
+    let lastFpsAt = performance.now();
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      windUniforms.uTime.value = clock.getElapsedTime();
+      controls.update();
+      renderer.render(scene, camera);
+      frames++;
+      const now = performance.now();
+      if (now - lastFpsAt >= 500) {
+        const fps = Math.round((frames * 1000) / (now - lastFpsAt));
+        frames = 0;
+        lastFpsAt = now;
+        document.getElementById("m-calls").textContent = renderer.info.render.calls;
+        document.getElementById("m-tris").textContent = renderer.info.render.triangles.toLocaleString();
+        const packMeshes = benchMeta?.manifest?.stats?.unique_meshes ?? 22;
+        document.getElementById("m-geos").textContent = `${renderer.info.memory.geometries} (${packMeshes} pack)`;
+        document.getElementById("m-fps").textContent = fps;
+      }
+    }
+
+    window.addEventListener("resize", () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    (async () => {
+      try {
+        const resp = await fetch("/api/bench-meta");
+        benchMeta = await resp.json();
+        const sz = benchMeta.sizes;
+        document.getElementById("sz-naive-raw").textContent = fmtBytes(sz.naive_glb_bytes);
+        const uniqBytes = sz.naive_asset_glb_bytes ?? benchMeta.manifest?.naive_per_asset_glb_bytes;
+        if (uniqBytes) {
+          document.getElementById("sz-uniq-raw").textContent = fmtBytes(uniqBytes);
+        }
+        document.getElementById("sz-a-raw").textContent = fmtBytes(sz.packed_glb_raw_bytes);
+        document.getElementById("sz-a-gz").textContent = fmtBytes(sz.packed_glb_gzip_bytes);
+        const bRaw = `${fmtBytes(sz.recipes_layout_raw_bytes)} (+${fmtBytes(sz.wasm_raw_bytes)})`;
+        const bGz = `${fmtBytes(sz.recipes_layout_gzip_bytes)} (+${fmtBytes(sz.wasm_gzip_bytes)})`;
+        document.getElementById("sz-b1-raw").textContent = bRaw;
+        document.getElementById("sz-b1-gz").textContent = bGz;
+        document.getElementById("sz-b4-raw").textContent = bRaw;
+        document.getElementById("sz-b4-gz").textContent = bGz;
+
+        await loadModeA(false);
+        animate();
+      } catch (err) {
+        setStatus("Boot Error", "err");
+        console.error(err);
+      }
+    })();
+  </script>
+</body>
+</html>

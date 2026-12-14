@@ -1,0 +1,766 @@
+pub mod mcp;
+pub mod pack_cmd;
+pub mod serve;
+
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, anyhow, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use glam::Vec3;
+use polyinvoker_dag::{DagEngine, GraphIr};
+use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
+use polyinvoker_inspect::{GeoReport, RenderColorMode, RenderOptions, render_quad_sheet_to_file};
+use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
+use polyinvoker_ops::{OperatorParams, list_operators_filtered};
+use schemars::schema_for;
+use serde::Serialize;
+
+pub(crate) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unexpected non-string panic".to_string()
+    }
+}
+
+/// Executes an evaluation closure while isolating panics inside long-lived server boundaries.
+pub(crate) fn run_with_panic_boundary<T, F>(label: &str, f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(payload) => Err(anyhow!(
+            "{label} recovered from internal panic without aborting server: {}",
+            panic_payload_message(payload)
+        )),
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "polyinvoker",
+    version,
+    about = "Procedural, parameter-driven 3D asset compiler for AI Agents and creators"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum EngineTargetArg {
+    Web,
+    Godot,
+    Unity,
+}
+
+impl From<EngineTargetArg> for EngineTarget {
+    fn from(value: EngineTargetArg) -> Self {
+        match value {
+            EngineTargetArg::Web => Self::Web,
+            EngineTargetArg::Godot => Self::Godot,
+            EngineTargetArg::Unity => Self::Unity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PreviewRendererArg {
+    Offline,
+    Threejs,
+}
+
+impl From<PreviewRendererArg> for serve::PreviewRenderer {
+    fn from(value: PreviewRendererArg) -> Self {
+        match value {
+            PreviewRendererArg::Offline => Self::Offline,
+            PreviewRendererArg::Threejs => Self::ThreeJs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ColorModeArg {
+    Material,
+    #[value(alias = "cd_rgb")]
+    CdRgb,
+    #[value(alias = "cd_a")]
+    CdA,
+    Normal,
+}
+
+impl From<ColorModeArg> for RenderColorMode {
+    fn from(value: ColorModeArg) -> Self {
+        match value {
+            ColorModeArg::Material => RenderColorMode::Material,
+            ColorModeArg::CdRgb => RenderColorMode::CdRgb,
+            ColorModeArg::CdA => RenderColorMode::CdA,
+            ColorModeArg::Normal => RenderColorMode::Normal,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Evaluate a declarative Graph IR (.toml / .json or '-' for stdin), verify assertions, and optionally export assets or 4-view snapshots
+    Eval {
+        /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
+        graph: PathBuf,
+
+        /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Override target node name from '[output].target'
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Additional assertion expressions to verify on the evaluated target node
+        #[arg(short = 'a', long = "assert")]
+        assertions: Vec<String>,
+
+        /// Export evaluated geometry to one or more output paths (.glb, .gltf, .obj, .usda)
+        #[arg(short, long = "out")]
+        outputs: Vec<PathBuf>,
+
+        /// Engine export preset (`web`, `godot`, `unity`) setting quantization, instancing, and collider conventions
+        #[arg(long, value_enum)]
+        target: Option<EngineTargetArg>,
+
+        /// Enable KHR_mesh_quantization (SHORT positions, BYTE normals, USHORT UVs) on .glb/.gltf exports
+        #[arg(long)]
+        quantize: bool,
+
+        /// Pack repeated shared-mesh instances using EXT_mesh_gpu_instancing binary buffers on .glb/.gltf exports
+        #[arg(long)]
+        gpu_instancing: bool,
+
+        /// Render a headless 2x2 four-view (F/R/T/ISO) PNG snapshot to this path
+        #[arg(long)]
+        render: Option<PathBuf>,
+
+        /// Color shading mode for '--render' snapshot
+        #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
+        color_mode: ColorModeArg,
+
+        /// Square pixel resolution for '--render' snapshot
+        #[arg(long, default_value_t = 768)]
+        render_size: u32,
+
+        /// Focus 3D section-box on a specific named group for close-up rendering
+        #[arg(long)]
+        focus_group: Option<String>,
+
+        /// Focus 3D section-box bounds `min_x,min_y,min_z,max_x,max_y,max_z` for close-up rendering
+        #[arg(long, allow_hyphen_values = true)]
+        focus_bounds: Option<String>,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+
+        /// Return exit code 0 even when geometry assertions fail
+        #[arg(long)]
+        allow_failed_assertions: bool,
+    },
+
+    /// Render a headless 2x2 four-view (F / R / T / ISO) Z-buffer PNG snapshot of a Graph IR node
+    Render {
+        /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
+        graph: PathBuf,
+
+        /// Output PNG file path
+        #[arg(short, long = "out")]
+        output: PathBuf,
+
+        /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Override target node name from '[output].target'
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Shading color mode (`material`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`)
+        #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
+        color_mode: ColorModeArg,
+
+        /// Output square image size in pixels
+        #[arg(long, default_value_t = 768)]
+        size: u32,
+
+        /// Focus 3D section-box on a specific named group for close-up rendering
+        #[arg(long)]
+        focus_group: Option<String>,
+
+        /// Focus 3D section-box bounds `min_x,min_y,min_z,max_x,max_y,max_z` for close-up rendering
+        #[arg(long, allow_hyphen_values = true)]
+        focus_bounds: Option<String>,
+
+        /// Disable screen-space silhouette and crease outlines
+        #[arg(long)]
+        no_outlines: bool,
+    },
+
+    /// Inspect geometry telemetry (GeoReport) and optional spreadsheet attribute samples
+    Inspect {
+        /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
+        graph: PathBuf,
+
+        /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Specific node to inspect (defaults to '[output].target')
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Evaluate and output GeoReports for all nodes in topological order
+        #[arg(long)]
+        all_nodes: bool,
+
+        /// Sample up to N rows from each attribute domain (Geometry Spreadsheet preview)
+        #[arg(long, default_value_t = 0)]
+        sample: usize,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Output strict JSON Schema for Graph IR, operators, GeoReport, or concise operator catalog (`list`)
+    Schema {
+        /// Which schema definition to emit
+        #[arg(value_enum, default_value_t = SchemaTarget::Graph)]
+        target: SchemaTarget,
+
+        /// Filter `operators` schema to a single operator or alias (e.g. `--op bevel`, `--op delete`)
+        #[arg(long)]
+        op: Option<String>,
+
+        /// Filter `list` catalog to a category (`primitives`, `modeling`, `selection`, `attributes`, `curves`, `spatial`, `hard_surface`, `organic`, `composition`)
+        #[arg(long)]
+        category: Option<String>,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Launch persistent Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio
+    Mcp {
+        /// Restrict MCP file reads/writes to this workspace directory (defaults to current working directory)
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+    },
+
+    /// Compile a multi-variant declarative scene pack (.toml/.json) into a single deduplicated GPU-instanced .glb + manifest.json
+    Pack {
+        /// Path to pack specification file (.toml or .json)
+        spec: PathBuf,
+
+        /// Output directory for compiled shared .glb and manifest.json
+        #[arg(short, long = "out-dir")]
+        out_dir: PathBuf,
+
+        /// Override engine export preset (`web`, `godot`, `unity`) for the compiled shared .glb
+        #[arg(long, value_enum)]
+        target: Option<EngineTargetArg>,
+
+        /// Force-enable EXT_mesh_gpu_instancing even on `--target godot` (pair with Godot MultiMesh addon)
+        #[arg(long)]
+        gpu_instancing: bool,
+
+        /// Emit compact single-line JSON summary to stdout
+        #[arg(long)]
+        compact: bool,
+
+        /// Return exit code 0 even when geometry assertions fail
+        #[arg(long)]
+        allow_failed_assertions: bool,
+    },
+
+    /// Start a local interactive 3D web preview server (.toml/.json parameterized studio, .glb/.gltf viewer, or built-in --demo)
+    Serve {
+        /// Path to Graph IR (.toml/.json), binary .glb/.gltf file, or '-' for stdin (omit when using --demo)
+        #[arg(required_unless_present = "demo", conflicts_with = "demo")]
+        input: Option<PathBuf>,
+
+        /// Launch a built-in interactive demo without cloning the repository (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree)
+        #[arg(
+            long,
+            num_args = 0..=1,
+            default_missing_value = "fractured_pillar",
+            value_name = "NAME"
+        )]
+        demo: Option<String>,
+
+        /// Override initial target node name (for Graph IR inputs)
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Initial top-level `[params]` overrides (`-p width=2.4 -p steps=12`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Host address to bind (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// TCP port to listen on (`0` picks a free port automatically)
+        #[arg(long, default_value_t = 3000)]
+        port: u16,
+
+        /// Default frontend 3D viewport backend (`offline` WebGL2 or `threejs` CDN)
+        #[arg(long, value_enum, default_value_t = PreviewRendererArg::Offline)]
+        renderer: PreviewRendererArg,
+
+        /// Open the local preview URL in the default system browser
+        #[arg(long)]
+        open: bool,
+
+        /// Restrict Graph IR subgraph/import_glb reads to this workspace directory
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SchemaTarget {
+    Graph,
+    Operators,
+    Report,
+    List,
+}
+
+#[derive(Serialize)]
+struct SpreadsheetSample {
+    point: BTreeMap<String, Vec<AttributeValue>>,
+    vertex: BTreeMap<String, Vec<AttributeValue>>,
+    primitive: BTreeMap<String, Vec<AttributeValue>>,
+    detail: BTreeMap<String, Vec<AttributeValue>>,
+}
+
+#[derive(Serialize)]
+struct InspectSinglePayload {
+    report: GeoReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spreadsheet_sample: Option<SpreadsheetSample>,
+}
+
+fn parse_focus_bounds_csv(raw: &str) -> Result<Aabb> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 6 {
+        bail!(
+            "--focus-bounds requires 6 comma-separated floats 'min_x,min_y,min_z,max_x,max_y,max_z', got '{}'",
+            raw
+        );
+    }
+    let mut nums = [0.0f32; 6];
+    for (i, p) in parts.iter().enumerate() {
+        nums[i] = p
+            .parse::<f32>()
+            .map_err(|_| anyhow!("invalid float '{}' in --focus-bounds", p))?;
+        if !nums[i].is_finite() {
+            bail!("--focus-bounds values must be finite numbers, got '{}'", p);
+        }
+    }
+    if nums[0] > nums[3] || nums[1] > nums[4] || nums[2] > nums[5] {
+        bail!(
+            "--focus-bounds requires min <= max on every axis, got min=[{}, {}, {}], max=[{}, {}, {}]",
+            nums[0],
+            nums[1],
+            nums[2],
+            nums[3],
+            nums[4],
+            nums[5]
+        );
+    }
+    Ok(Aabb::new(
+        Vec3::new(nums[0], nums[1], nums[2]),
+        Vec3::new(nums[3], nums[4], nums[5]),
+    ))
+}
+
+fn parse_cli_param_value(
+    raw: &str,
+    declared_hint: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let trimmed = raw.trim();
+    if matches!(declared_hint, Some(serde_json::Value::String(_))) && !trimmed.starts_with('"') {
+        return Ok(serde_json::Value::String(trimmed.to_string()));
+    }
+    if trimmed == "true" {
+        return Ok(serde_json::Value::Bool(true));
+    }
+    if trimmed == "false" {
+        return Ok(serde_json::Value::Bool(false));
+    }
+    if (trimmed.starts_with('[') || trimmed.starts_with('{') || trimmed.starts_with('"'))
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        return Ok(v);
+    }
+    if let Ok(i) = trimmed.parse::<i64>() {
+        return Ok(serde_json::Value::Number(i.into()));
+    }
+    if let Ok(f) = trimmed.parse::<f64>()
+        && let Some(n) = serde_json::Number::from_f64(f)
+    {
+        return Ok(serde_json::Value::Number(n));
+    }
+    Ok(serde_json::Value::String(trimmed.to_string()))
+}
+
+pub(crate) fn parse_param_overrides(
+    raw_params: &[String],
+    ir: &GraphIr,
+) -> Result<BTreeMap<String, serde_json::Value>> {
+    let mut map = BTreeMap::new();
+    for entry in raw_params {
+        let Some((k, v)) = entry.split_once('=') else {
+            bail!("invalid --param '{entry}' (expected KEY=VALUE)");
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("empty parameter key in --param '{entry}'");
+        }
+        let parsed = parse_cli_param_value(v, ir.params.get(key))?;
+        map.insert(key.to_string(), parsed);
+    }
+    Ok(map)
+}
+
+fn load_graph_ir(path: &Path) -> Result<GraphIr> {
+    if path == Path::new("-") {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .context("failed to read Graph IR from stdin")?;
+        Ok(GraphIr::parse_auto(&buf)?)
+    } else {
+        Ok(GraphIr::from_file(path)?)
+    }
+}
+
+fn sample_spreadsheet(geo: &Geometry, limit: usize) -> SpreadsheetSample {
+    let mut map = mcp::sample_geometry_spreadsheet(geo, limit);
+    SpreadsheetSample {
+        point: map.remove("point").unwrap_or_default(),
+        vertex: map.remove("vertex").unwrap_or_default(),
+        primitive: map.remove("primitive").unwrap_or_default(),
+        detail: map.remove("detail").unwrap_or_default(),
+    }
+}
+
+fn print_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
+    let text = if compact {
+        serde_json::to_string(value)?
+    } else {
+        serde_json::to_string_pretty(value)?
+    };
+    println!("{text}");
+    Ok(())
+}
+
+fn run() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Eval {
+            graph,
+            params,
+            node,
+            assertions,
+            outputs,
+            target,
+            quantize,
+            gpu_instancing,
+            render,
+            color_mode,
+            render_size,
+            focus_group,
+            focus_bounds,
+            compact,
+            allow_failed_assertions,
+        } => {
+            let mut ir = load_graph_ir(&graph)?;
+            let overrides = parse_param_overrides(&params, &ir)?;
+            ir.set_params(&overrides)?;
+            let engine = DagEngine::new();
+
+            let mut combined_assertions: Vec<String> = match (&node, &ir.output) {
+                (None, Some(out)) => out.assertions.clone(),
+                (Some(n), Some(out)) if &out.target == n => out.assertions.clone(),
+                _ => Vec::new(),
+            };
+            combined_assertions.extend(assertions);
+
+            let eval_out = if let Some(target_node) = node {
+                engine.eval_node(&ir, &target_node, &combined_assertions)?
+            } else if let Some(out_spec) = &ir.output {
+                engine.eval_node(&ir, &out_spec.target, &combined_assertions)?
+            } else {
+                engine.eval_graph(&ir)?
+            };
+
+            let mut glb_opts = match target {
+                Some(t) => GlbExportOptions::for_target(t.into()),
+                None => GlbExportOptions::default(),
+            };
+            if quantize {
+                glb_opts.quantize_mesh = true;
+            }
+            if gpu_instancing {
+                glb_opts.gpu_instancing = true;
+            }
+            for out_path in &outputs {
+                export_geometry_with_options(&eval_out.geometry, out_path, glb_opts)
+                    .with_context(|| format!("failed to export '{}'", out_path.display()))?;
+            }
+
+            if let Some(png_path) = &render {
+                let fb = focus_bounds
+                    .as_deref()
+                    .map(parse_focus_bounds_csv)
+                    .transpose()?;
+                let opts = RenderOptions {
+                    size: render_size,
+                    color_mode: color_mode.into(),
+                    outlines: true,
+                    show_grid: true,
+                    focus_bounds: fb,
+                    focus_group,
+                };
+                render_quad_sheet_to_file(&eval_out.geometry, png_path, &opts)
+                    .with_context(|| format!("failed to render PNG '{}'", png_path.display()))?;
+            }
+
+            print_json(&eval_out.report, compact)?;
+
+            if !eval_out.report.assertions_passed && !allow_failed_assertions {
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Render {
+            graph,
+            output,
+            params,
+            node,
+            color_mode,
+            size,
+            focus_group,
+            focus_bounds,
+            no_outlines,
+        } => {
+            let mut ir = load_graph_ir(&graph)?;
+            let overrides = parse_param_overrides(&params, &ir)?;
+            ir.set_params(&overrides)?;
+            let engine = DagEngine::new();
+
+            let eval_out = if let Some(target_node) = node {
+                engine.eval_node(&ir, &target_node, &[])?
+            } else {
+                engine.eval_graph(&ir)?
+            };
+
+            let fb = focus_bounds
+                .as_deref()
+                .map(parse_focus_bounds_csv)
+                .transpose()?;
+            let opts = RenderOptions {
+                size,
+                color_mode: color_mode.into(),
+                outlines: !no_outlines,
+                show_grid: true,
+                focus_bounds: fb,
+                focus_group,
+            };
+            render_quad_sheet_to_file(&eval_out.geometry, &output, &opts)
+                .with_context(|| format!("failed to render PNG '{}'", output.display()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Inspect {
+            graph,
+            params,
+            node,
+            all_nodes,
+            sample,
+            compact,
+        } => {
+            let mut ir = load_graph_ir(&graph)?;
+            let overrides = parse_param_overrides(&params, &ir)?;
+            ir.set_params(&overrides)?;
+            let engine = DagEngine::new();
+
+            if all_nodes {
+                let eval_out = engine.eval_all_nodes(&ir)?;
+                print_json(&eval_out.node_reports, compact)?;
+            } else {
+                let eval_out = if let Some(target_node) = node {
+                    engine.eval_node(&ir, &target_node, &[])?
+                } else {
+                    engine.eval_graph(&ir)?
+                };
+
+                if sample > 0 {
+                    let payload = InspectSinglePayload {
+                        report: eval_out.report,
+                        spreadsheet_sample: Some(sample_spreadsheet(&eval_out.geometry, sample)),
+                    };
+                    print_json(&payload, compact)?;
+                } else {
+                    print_json(&eval_out.report, compact)?;
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Schema {
+            target,
+            op,
+            category,
+            compact,
+        } => {
+            match target {
+                SchemaTarget::List => {
+                    let entries = list_operators_filtered(category.as_deref())?;
+                    print_json(&entries, compact)?;
+                }
+                SchemaTarget::Graph => print_json(&schema_for!(GraphIr), compact)?,
+                SchemaTarget::Operators => {
+                    if let Some(op_name) = op {
+                        let focused = polyinvoker_ops::operator_schema_for(&op_name)?;
+                        print_json(&focused, compact)?;
+                    } else {
+                        print_json(&schema_for!(OperatorParams), compact)?;
+                    }
+                }
+                SchemaTarget::Report => print_json(&schema_for!(GeoReport), compact)?,
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Mcp { root } => {
+            let root_dir = match root {
+                Some(r) => r,
+                None => std::env::current_dir()
+                    .context("failed to determine current working directory for MCP sandbox")?,
+            };
+            let mut server = mcp::McpServer::with_root(root_dir)?;
+            server.run_stdio()?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Pack {
+            spec,
+            out_dir,
+            target,
+            gpu_instancing,
+            compact,
+            allow_failed_assertions,
+        } => {
+            let passed = pack_cmd::run_pack_command(
+                &spec,
+                &out_dir,
+                target.map(Into::into),
+                gpu_instancing,
+                allow_failed_assertions,
+                compact,
+            )?;
+            if !passed && !allow_failed_assertions {
+                return Ok(ExitCode::from(2));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Serve {
+            input,
+            demo,
+            node,
+            params,
+            host,
+            port,
+            renderer,
+            open,
+            root,
+        } => {
+            serve::run_serve(serve::ServeOptions {
+                input: input.unwrap_or_default(),
+                demo,
+                node,
+                params,
+                host,
+                port,
+                renderer: renderer.into(),
+                open,
+                root,
+            })?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+pub fn main_entry() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn serve_cli_parses_demo_flag_with_and_without_value() {
+        let default_demo = Cli::try_parse_from(["polyinvoker", "serve", "--demo", "--open"])
+            .expect("serve --demo --open should parse");
+        match default_demo.command {
+            Commands::Serve {
+                input, demo, open, ..
+            } => {
+                assert!(input.is_none());
+                assert_eq!(demo.as_deref(), Some("fractured_pillar"));
+                assert!(open);
+            }
+            _ => panic!("expected Serve"),
+        }
+
+        let named_demo = Cli::try_parse_from([
+            "polyinvoker",
+            "serve",
+            "--demo",
+            "rope_bridge",
+            "--port",
+            "4000",
+        ])
+        .expect("serve --demo rope_bridge should parse");
+        match named_demo.command {
+            Commands::Serve {
+                input, demo, port, ..
+            } => {
+                assert!(input.is_none());
+                assert_eq!(demo.as_deref(), Some("rope_bridge"));
+                assert_eq!(port, 4000);
+            }
+            _ => panic!("expected Serve"),
+        }
+
+        assert!(Cli::try_parse_from(["polyinvoker", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["polyinvoker", "serve", "foo.toml", "--demo"]).is_err());
+    }
+}

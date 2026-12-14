@@ -1,0 +1,1599 @@
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use glam::Vec3;
+use polyinvoker_dag::{DagEngine, GraphIr, OutputSpec};
+use polyinvoker_geo::{Aabb, AttributeDomain, AttributeValue, Geometry};
+use polyinvoker_inspect::{
+    GeoReport, RenderColorMode, RenderOptions, render_quad_sheet_png, render_quad_sheet_to_file,
+};
+use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
+use polyinvoker_ops::{OperatorParams, list_operators_filtered, operator_schema_for};
+use schemars::schema_for;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
+const MAX_MCP_HEADER_LINES: usize = 32;
+const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MCP_GRAPH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MCP_SAMPLE_ROWS: usize = 1000;
+const MAX_MCP_SESSIONS: usize = 64;
+const MAX_MCP_GRAPH_NODES: usize = 20_000;
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WireFraming {
+    NewlineJson,
+    ContentLength,
+}
+
+#[derive(Deserialize)]
+struct RpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Value,
+}
+
+struct SessionEntry {
+    ir: GraphIr,
+    last_used_seq: u64,
+}
+
+struct ToolCallOutput {
+    content: Vec<Value>,
+    is_error: bool,
+}
+
+impl ToolCallOutput {
+    fn ok_text(payload: &Value) -> Result<Self> {
+        Ok(Self {
+            content: vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(payload)?
+            })],
+            is_error: false,
+        })
+    }
+
+    fn text_with_error_flag(payload: &Value, is_error: bool) -> Result<Self> {
+        Ok(Self {
+            content: vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(payload)?
+            })],
+            is_error,
+        })
+    }
+}
+
+pub struct McpServer {
+    engine: DagEngine,
+    sessions: HashMap<String, SessionEntry>,
+    session_seq: u64,
+    workspace_root: PathBuf,
+}
+
+impl Default for McpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl McpServer {
+    pub fn new() -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let root = fs::canonicalize(&cwd).unwrap_or(cwd);
+        Self {
+            engine: DagEngine::new(),
+            sessions: HashMap::new(),
+            session_seq: 0,
+            workspace_root: root,
+        }
+    }
+
+    pub fn with_root(root: impl AsRef<Path>) -> Result<Self> {
+        let canon = fs::canonicalize(root.as_ref())
+            .with_context(|| format!("invalid MCP workspace root '{}'", root.as_ref().display()))?;
+        if !canon.is_dir() {
+            bail!(
+                "MCP workspace root '{}' is not a directory",
+                canon.display()
+            );
+        }
+        Ok(Self {
+            engine: DagEngine::new(),
+            sessions: HashMap::new(),
+            session_seq: 0,
+            workspace_root: canon,
+        })
+    }
+
+    fn store_session(&mut self, graph_id: String, ir: GraphIr) -> Result<()> {
+        if ir.nodes.len() > MAX_MCP_GRAPH_NODES {
+            bail!(
+                "graph '{}' has {} nodes, exceeding MCP session node budget ({MAX_MCP_GRAPH_NODES})",
+                graph_id,
+                ir.nodes.len()
+            );
+        }
+        self.session_seq = self.session_seq.saturating_add(1);
+        let seq = self.session_seq;
+        if !self.sessions.contains_key(&graph_id)
+            && self.sessions.len() >= MAX_MCP_SESSIONS
+            && let Some(evict_id) = self
+                .sessions
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_seq)
+                .map(|(k, _)| k.clone())
+        {
+            self.sessions.remove(&evict_id);
+        }
+        self.sessions.insert(
+            graph_id,
+            SessionEntry {
+                ir,
+                last_used_seq: seq,
+            },
+        );
+        Ok(())
+    }
+
+    fn get_session_cloned(&mut self, graph_id: &str) -> Option<GraphIr> {
+        self.session_seq = self.session_seq.saturating_add(1);
+        let seq = self.session_seq;
+        let entry = self.sessions.get_mut(graph_id)?;
+        entry.last_used_seq = seq;
+        Some(entry.ir.clone())
+    }
+
+    pub fn run_stdio(&mut self) -> Result<()> {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        let mut reader = BufReader::new(stdin.lock());
+        let mut writer = stdout.lock();
+
+        while let Some((raw, framing)) = read_rpc_frame(&mut reader)? {
+            let req: RpcRequest = match serde_json::from_str(&raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    let err_resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32700,
+                            "message": format!("Parse error: {e}")
+                        }
+                    });
+                    write_rpc_frame(&mut writer, &err_resp, framing)?;
+                    continue;
+                }
+            };
+
+            // JSON-RPC notifications (no `id`) do not receive a response frame.
+            let Some(id) = req.id else {
+                continue;
+            };
+            let Some(method) = req.method.filter(|m| !m.trim().is_empty()) else {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32600,
+                        "message": "Invalid Request: missing 'method'"
+                    }
+                });
+                write_rpc_frame(&mut writer, &err_resp, framing)?;
+                continue;
+            };
+
+            let resp = match self.dispatch_method(&method, req.params) {
+                Ok(result) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result
+                }),
+                Err((code, message)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": code,
+                        "message": message
+                    }
+                }),
+            };
+            write_rpc_frame(&mut writer, &resp, framing)?;
+        }
+
+        Ok(())
+    }
+
+    fn dispatch_method(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, (i32, String)> {
+        match method {
+            "initialize" => {
+                let client_ver = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                    .unwrap_or("2024-11-05");
+                Ok(json!({
+                    "protocolVersion": client_ver,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "polyinvoker",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "PolyInvoker headless procedural 3D asset compiler (right-handed Y-up, meters). File reads and writes are confined to the configured workspace --root directory. Use list_operators for a lightweight catalog, get_operator_schema(op=...) for focused single-operator parameters, eval_graph to load/evaluate a TOML or JSON GraphIr into an in-memory session cache, patch_node (including action='set_params') for sub-millisecond incremental tweaks, render_sheet for 768x768 4-view (F/R/T/ISO) visual inspection, and export_asset for .glb/.gltf/.usda/.obj export."
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "resources/list" => Ok(json!({ "resources": [] })),
+            "prompts/list" => Ok(json!({ "prompts": [] })),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => {
+                let tool_name = params
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (-32602, "missing 'name' in tools/call".to_string()))?;
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+
+                let tool_result =
+                    crate::run_with_panic_boundary(tool_name, || self.call_tool(tool_name, args));
+                match tool_result {
+                    Ok(out) => Ok(json!({
+                        "content": out.content,
+                        "isError": out.is_error
+                    })),
+                    Err(err) => Ok(json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!("{err:#}")
+                            }
+                        ],
+                        "isError": true
+                    })),
+                }
+            }
+            other => Err((-32601, format!("Method not found: '{other}'"))),
+        }
+    }
+
+    fn extract_param_overrides(args: &Value) -> Result<BTreeMap<String, Value>> {
+        let Some(raw_params) = args.get("params") else {
+            return Ok(BTreeMap::new());
+        };
+        let obj = raw_params.as_object().ok_or_else(|| {
+            anyhow!("'params' must be a JSON object mapping param names to values")
+        })?;
+        Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+
+    fn resolve_sandbox_read_path(&self, raw: &str, allowed_exts: &[&str]) -> Result<PathBuf> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            bail!("invalid empty or NUL-containing path");
+        }
+        let p = Path::new(raw);
+        let combined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.workspace_root.join(p)
+        };
+        let mut normalized = PathBuf::new();
+        for comp in combined.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normalized.pop() {
+                        bail!(
+                            "refusing to read '{}': path escapes MCP workspace root",
+                            raw
+                        );
+                    }
+                }
+                c => normalized.push(c),
+            }
+        }
+        if !normalized.starts_with(&self.workspace_root) {
+            bail!(
+                "refusing to read '{}': path escapes MCP workspace root",
+                raw
+            );
+        }
+        let canon = fs::canonicalize(&normalized)
+            .map_err(|_| anyhow!("graph file '{}' does not exist inside MCP workspace", raw))?;
+        if !canon.starts_with(&self.workspace_root) {
+            bail!(
+                "refusing to read '{}': path escapes MCP workspace root",
+                raw
+            );
+        }
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_file() {
+            bail!("'{}' is not a regular file", raw);
+        }
+        if meta.len() > MAX_MCP_GRAPH_FILE_BYTES {
+            bail!(
+                "graph file '{}' ({} bytes) exceeds safety limit ({MAX_MCP_GRAPH_FILE_BYTES} bytes)",
+                raw,
+                meta.len()
+            );
+        }
+        let ok_ext = canon
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+        if !ok_ext {
+            bail!(
+                "unsupported file extension for '{}' (expected {:?})",
+                raw,
+                allowed_exts
+            );
+        }
+        Ok(canon)
+    }
+
+    fn resolve_sandbox_write_path(
+        &self,
+        raw: &str,
+        allowed_exts: &[&str],
+        overwrite: bool,
+    ) -> Result<PathBuf> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            bail!("invalid empty or NUL-containing output path");
+        }
+        let p = Path::new(raw);
+        let combined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.workspace_root.join(p)
+        };
+        let mut normalized = PathBuf::new();
+        for comp in combined.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !normalized.pop() {
+                        bail!("refusing output path '{}': escapes filesystem root", raw);
+                    }
+                }
+                c => normalized.push(c),
+            }
+        }
+        if !normalized.starts_with(&self.workspace_root) {
+            bail!(
+                "refusing to write '{}': path escapes MCP workspace root '{}'",
+                raw,
+                self.workspace_root.display()
+            );
+        }
+        let ok_ext = normalized
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+        if !ok_ext {
+            bail!(
+                "unsupported output extension for '{}' (expected {:?})",
+                raw,
+                allowed_exts
+            );
+        }
+        let mut ancestor = normalized.parent();
+        while let Some(dir) = ancestor {
+            if dir.as_os_str().is_empty() || dir.exists() {
+                let canon_dir = fs::canonicalize(dir).with_context(|| {
+                    format!("failed to verify output directory '{}'", dir.display())
+                })?;
+                if !canon_dir.starts_with(&self.workspace_root) {
+                    bail!(
+                        "refusing to write '{}': ancestor directory escapes MCP workspace root '{}'",
+                        raw,
+                        self.workspace_root.display()
+                    );
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
+        if let Ok(meta) = fs::symlink_metadata(&normalized) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write through existing symlink '{}'", raw);
+            }
+            if !overwrite {
+                bail!(
+                    "refusing to overwrite existing file '{}' (pass overwrite: true to replace)",
+                    raw
+                );
+            }
+        }
+        Ok(normalized)
+    }
+
+    fn load_graph_candidate(&mut self, args: &Value) -> Result<(String, GraphIr, bool)> {
+        let graph_id = args
+            .get("graph_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+
+        let overrides = Self::extract_param_overrides(args)?;
+
+        if let Some(inline_src) = args.get("graph").and_then(Value::as_str) {
+            if inline_src.len() as u64 > MAX_MCP_GRAPH_FILE_BYTES {
+                bail!(
+                    "inline graph source ({} bytes) exceeds safety limit ({MAX_MCP_GRAPH_FILE_BYTES} bytes)",
+                    inline_src.len()
+                );
+            }
+            let mut ir = GraphIr::parse_auto(inline_src)?;
+            ir.set_sandbox_root(&self.workspace_root);
+            ir.set_params(&overrides)?;
+            return Ok((graph_id, ir, true));
+        }
+        if let Some(graph_obj) = args.get("graph").filter(|v| v.is_object()) {
+            let mut ir: GraphIr = serde_json::from_value(graph_obj.clone())?;
+            ir.set_sandbox_root(&self.workspace_root);
+            ir.set_params(&overrides)?;
+            return Ok((graph_id, ir, true));
+        }
+        if let Some(path_str) = args.get("path").and_then(Value::as_str) {
+            let safe_path = self.resolve_sandbox_read_path(path_str, &["toml", "json"])?;
+            let mut ir = GraphIr::from_file(&safe_path)
+                .with_context(|| format!("failed to parse graph file '{}'", safe_path.display()))?;
+            ir.set_sandbox_root(&self.workspace_root);
+            ir.set_params(&overrides)?;
+            return Ok((graph_id, ir, true));
+        }
+
+        let mut existing = self.get_session_cloned(&graph_id).ok_or_else(|| {
+            anyhow!(
+                "no active graph stored under graph_id '{graph_id}'; call eval_graph with 'graph' or 'path' first"
+            )
+        })?;
+        existing.set_sandbox_root(&self.workspace_root);
+        if !overrides.is_empty() {
+            existing.set_params(&overrides)?;
+        }
+        Ok((graph_id, existing, false))
+    }
+
+    fn call_tool(&mut self, name: &str, args: Value) -> Result<ToolCallOutput> {
+        match name {
+            "eval_graph" => {
+                let (graph_id, ir, _) = self.load_graph_candidate(&args)?;
+                let target_override = args.get("target").and_then(Value::as_str);
+                let allow_failed = args
+                    .get("allow_failed_assertions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let extra_assertions: Vec<String> = args
+                    .get("assertions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut assertions = match (target_override, &ir.output) {
+                    (None, Some(out)) => out.assertions.clone(),
+                    (Some(t), Some(out)) if out.target == t => out.assertions.clone(),
+                    _ => Vec::new(),
+                };
+                assertions.extend(extra_assertions);
+
+                let eval_out = if let Some(t) = target_override {
+                    self.engine.eval_node(&ir, t, &assertions)?
+                } else if let Some(out_spec) = &ir.output {
+                    self.engine.eval_node(&ir, &out_spec.target, &assertions)?
+                } else {
+                    self.engine.eval_graph(&ir)?
+                };
+                self.store_session(graph_id.clone(), ir.clone())?;
+
+                let quantize = args
+                    .get("quantize")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut exported_bytes: Option<u64> = None;
+                if let Some(export_path) = args.get("export_path").and_then(Value::as_str) {
+                    let safe_export = self.resolve_sandbox_write_path(
+                        export_path,
+                        &["glb", "gltf", "obj", "usda"],
+                        overwrite,
+                    )?;
+                    let glb_opts = if quantize {
+                        GlbExportOptions::quantized()
+                    } else {
+                        GlbExportOptions::default()
+                    };
+                    export_geometry_with_options(&eval_out.geometry, &safe_export, glb_opts)?;
+                    exported_bytes = fs::metadata(&safe_export).ok().map(|m| m.len());
+                }
+
+                if let Some(render_path) = args.get("render_path").and_then(Value::as_str) {
+                    let safe_render =
+                        self.resolve_sandbox_write_path(render_path, &["png"], overwrite)?;
+                    let render_opts = parse_render_options(&args)?;
+                    render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
+                }
+
+                let failed = !eval_out.report.assertions_passed && !allow_failed;
+                let payload = json!({
+                    "graph_id": graph_id,
+                    "params": ir.params,
+                    "cache_entries": self.engine.cache_len(),
+                    "exported_bytes": exported_bytes,
+                    "report": eval_out.report
+                });
+                ToolCallOutput::text_with_error_flag(&payload, failed)
+            }
+
+            "patch_node" => {
+                let graph_id = args
+                    .get("graph_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                let mut ir = self.get_session_cloned(&graph_id).ok_or_else(|| {
+                    anyhow!(
+                        "graph_id '{graph_id}' does not exist yet; call eval_graph first or initialize a session"
+                    )
+                })?;
+
+                let allow_failed = args
+                    .get("allow_failed_assertions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upsert");
+
+                match action {
+                    "upsert" => {
+                        let node_name = args
+                            .get("node")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow!("patch_node 'upsert' requires 'node' name"))?;
+                        let raw_def = args.get("node_def").ok_or_else(|| {
+                            anyhow!("patch_node 'upsert' requires 'node_def' (JSON object or TOML string)")
+                        })?;
+                        let raw_val: Value = if let Some(toml_s) = raw_def.as_str() {
+                            if toml_s.trim_start().starts_with('{') {
+                                serde_json::from_str(toml_s)?
+                            } else {
+                                toml::from_str(toml_s)?
+                            }
+                        } else {
+                            raw_def.clone()
+                        };
+                        ir.upsert_node_value(node_name.to_string(), raw_val)?;
+                    }
+                    "remove" => {
+                        let node_name = args
+                            .get("node")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow!("patch_node 'remove' requires 'node' name"))?;
+                        if !ir.remove_node(node_name) {
+                            bail!("node '{node_name}' does not exist in graph '{graph_id}'");
+                        }
+                    }
+                    "set_output" => {
+                        if args.get("output").is_none() {
+                            bail!("patch_node 'set_output' requires 'output' object");
+                        }
+                    }
+                    "set_params" => {
+                        if args.get("params").is_none() {
+                            bail!("patch_node 'set_params' requires 'params' object");
+                        }
+                    }
+                    other => bail!(
+                        "unknown patch_node action '{other}' (expected 'upsert', 'remove', 'set_output', or 'set_params')"
+                    ),
+                }
+
+                let param_overrides = Self::extract_param_overrides(&args)?;
+                if !param_overrides.is_empty() {
+                    ir.set_params(&param_overrides)?;
+                }
+
+                if let Some(out_val) = args.get("output") {
+                    let out_spec: OutputSpec = serde_json::from_value(out_val.clone())?;
+                    ir.set_output_spec(out_spec);
+                }
+
+                let should_eval = args
+                    .get("evaluate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                if !should_eval {
+                    ir.expand_subgraphs()?.topological_order()?;
+                    self.store_session(graph_id.clone(), ir)?;
+                    return ToolCallOutput::ok_text(&json!({
+                        "graph_id": graph_id,
+                        "patched": true,
+                        "evaluated": false
+                    }));
+                }
+
+                // Evaluate all ancestor/graph nodes to report exact cached vs recomputed breakdown!
+                let eval_out = self.engine.eval_all_nodes(&ir)?;
+                let params_snapshot = ir.params.clone();
+                self.store_session(graph_id.clone(), ir)?;
+
+                let mut cached_nodes = Vec::new();
+                let mut recomputed_nodes = Vec::new();
+                for (n, rep) in &eval_out.node_reports {
+                    if rep.cache_hit {
+                        cached_nodes.push(n.clone());
+                    } else {
+                        recomputed_nodes.push(n.clone());
+                    }
+                }
+
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(render_path) = args.get("render_path").and_then(Value::as_str) {
+                    let safe_render =
+                        self.resolve_sandbox_write_path(render_path, &["png"], overwrite)?;
+                    let render_opts = parse_render_options(&args)?;
+                    render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
+                }
+                if let Some(export_path) = args.get("export_path").and_then(Value::as_str) {
+                    let safe_export = self.resolve_sandbox_write_path(
+                        export_path,
+                        &["glb", "gltf", "obj", "usda"],
+                        overwrite,
+                    )?;
+                    let quantize = args
+                        .get("quantize")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let opts = if quantize {
+                        GlbExportOptions::quantized()
+                    } else {
+                        GlbExportOptions::default()
+                    };
+                    export_geometry_with_options(&eval_out.geometry, &safe_export, opts)?;
+                }
+
+                let failed = !eval_out.report.assertions_passed && !allow_failed;
+                let payload = json!({
+                    "graph_id": graph_id,
+                    "params": params_snapshot,
+                    "cached_nodes": cached_nodes,
+                    "recomputed_nodes": recomputed_nodes,
+                    "cache_entries": self.engine.cache_len(),
+                    "report": eval_out.report
+                });
+                ToolCallOutput::text_with_error_flag(&payload, failed)
+            }
+
+            "inspect_node" => {
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
+                let all_nodes = args
+                    .get("all_nodes")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let allow_failed = args
+                    .get("allow_failed_assertions")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let sample_rows = args
+                    .get("sample_rows")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .min(MAX_MCP_SAMPLE_ROWS as u64) as usize;
+
+                if all_nodes {
+                    let eval_out = self.engine.eval_all_nodes(&ir)?;
+                    if is_new_source {
+                        self.store_session(graph_id.clone(), ir)?;
+                    }
+                    let failed = !eval_out.node_reports.values().all(|r| r.assertions_passed)
+                        && !allow_failed;
+                    let payload = json!({
+                        "graph_id": graph_id,
+                        "node_reports": eval_out.node_reports
+                    });
+                    return ToolCallOutput::text_with_error_flag(&payload, failed);
+                }
+
+                let assertions: Vec<String> = args
+                    .get("assertions")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
+                    self.engine.eval_node(&ir, node_name, &assertions)?
+                } else {
+                    self.engine.eval_graph(&ir)?
+                };
+                if is_new_source {
+                    self.store_session(graph_id.clone(), ir)?;
+                }
+
+                let sample = if sample_rows > 0 {
+                    Some(sample_geometry_spreadsheet(&eval_out.geometry, sample_rows))
+                } else {
+                    None
+                };
+                let failed = !eval_out.report.assertions_passed && !allow_failed;
+                let payload = json!({
+                    "graph_id": graph_id,
+                    "report": eval_out.report,
+                    "spreadsheet_sample": sample
+                });
+                ToolCallOutput::text_with_error_flag(&payload, failed)
+            }
+
+            "render_sheet" => {
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
+                let output_path = args
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("render_sheet requires 'output_path'"))?;
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let safe_output =
+                    self.resolve_sandbox_write_path(output_path, &["png"], overwrite)?;
+                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
+                    self.engine.eval_node(&ir, node_name, &[])?
+                } else {
+                    self.engine.eval_graph(&ir)?
+                };
+                if is_new_source {
+                    self.store_session(graph_id.clone(), ir)?;
+                }
+
+                let render_opts = parse_render_options(&args)?;
+                let actual_size_px = render_opts.size.clamp(128, 4096) & !1;
+                let png_bytes = render_quad_sheet_png(&eval_out.geometry, &render_opts)?;
+                if let Some(parent) = safe_output.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&safe_output, &png_bytes)?;
+
+                let summary = json!({
+                    "graph_id": graph_id,
+                    "node": eval_out.target,
+                    "output_path": safe_output.display().to_string(),
+                    "size_px": actual_size_px,
+                    "png_bytes": png_bytes.len(),
+                    "focused": render_opts.focus_bounds.is_some() || render_opts.focus_group.is_some()
+                });
+
+                let mut content = vec![json!({
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&summary)?
+                })];
+
+                if args
+                    .get("inline_base64")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    content.push(json!({
+                        "type": "image",
+                        "data": encode_base64(&png_bytes),
+                        "mimeType": "image/png"
+                    }));
+                }
+
+                Ok(ToolCallOutput {
+                    content,
+                    is_error: false,
+                })
+            }
+
+            "export_asset" => {
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
+                let output_path = args
+                    .get("output_path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("export_asset requires 'output_path'"))?;
+                let target = match args.get("target").and_then(Value::as_str) {
+                    Some(raw) => Some(EngineTarget::parse(raw).ok_or_else(|| {
+                        anyhow!(
+                            "export_asset invalid target '{raw}' (expected 'web', 'godot', or 'unity')"
+                        )
+                    })?),
+                    None => None,
+                };
+                let quantize = args
+                    .get("quantize")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let gpu_instancing = args
+                    .get("gpu_instancing")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let safe_output = self.resolve_sandbox_write_path(
+                    output_path,
+                    &["glb", "gltf", "obj", "usda"],
+                    overwrite,
+                )?;
+
+                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
+                    self.engine.eval_node(&ir, node_name, &[])?
+                } else {
+                    self.engine.eval_graph(&ir)?
+                };
+                if is_new_source {
+                    self.store_session(graph_id.clone(), ir)?;
+                }
+
+                let mut opts = match target {
+                    Some(t) => GlbExportOptions::for_target(t),
+                    None => GlbExportOptions::default(),
+                };
+                if quantize {
+                    opts.quantize_mesh = true;
+                }
+                if gpu_instancing {
+                    opts.gpu_instancing = true;
+                }
+                let fmt = export_geometry_with_options(&eval_out.geometry, &safe_output, opts)?;
+                let file_bytes = fs::metadata(&safe_output).map(|m| m.len()).unwrap_or(0);
+
+                let summary = json!({
+                    "graph_id": graph_id,
+                    "node": eval_out.target,
+                    "output_path": safe_output.display().to_string(),
+                    "format": format!("{fmt:?}"),
+                    "target": target.map(EngineTarget::as_str),
+                    "quantized": opts.quantize_mesh,
+                    "gpu_instancing": opts.gpu_instancing,
+                    "bytes": file_bytes,
+                    "content_hash": eval_out.report.content_hash
+                });
+                ToolCallOutput::ok_text(&summary)
+            }
+
+            "close_session" => {
+                let clear_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                let closed = if clear_all {
+                    let count = self.sessions.len();
+                    self.sessions.clear();
+                    json!({ "cleared_all": true, "closed_count": count })
+                } else {
+                    let graph_id = args
+                        .get("graph_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_string();
+                    let removed = self.sessions.remove(&graph_id).is_some();
+                    json!({ "graph_id": graph_id, "closed": removed })
+                };
+                ToolCallOutput::ok_text(&json!({
+                    "result": closed,
+                    "active_sessions": self.sessions.len()
+                }))
+            }
+
+            "list_operators" => {
+                let category = args.get("category").and_then(Value::as_str);
+                let entries = list_operators_filtered(category)?;
+                let payload = json!({
+                    "count": entries.len(),
+                    "operators": entries
+                });
+                ToolCallOutput::ok_text(&payload)
+            }
+
+            "get_operator_schema" => {
+                if let Some(op_name) = args
+                    .get("op")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let focused = operator_schema_for(op_name)?;
+                    return ToolCallOutput::ok_text(&focused);
+                }
+                let target = args
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("operators");
+                let schema_val = match target {
+                    "graph" => serde_json::to_value(schema_for!(GraphIr))?,
+                    "report" => serde_json::to_value(schema_for!(GeoReport))?,
+                    _ => serde_json::to_value(schema_for!(OperatorParams))?,
+                };
+                ToolCallOutput::ok_text(&schema_val)
+            }
+
+            other => bail!("unknown PolyInvoker MCP tool '{other}'"),
+        }
+    }
+}
+
+fn parse_render_options(args: &Value) -> Result<RenderOptions> {
+    let size = args
+        .get("size")
+        .or_else(|| args.get("render_size"))
+        .and_then(Value::as_u64)
+        .unwrap_or(768) as u32;
+
+    let color_mode = match args
+        .get("color_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("material")
+    {
+        "material" => RenderColorMode::Material,
+        "cd_rgb" | "cd-rgb" => RenderColorMode::CdRgb,
+        "cd_a" | "cd-a" => RenderColorMode::CdA,
+        "normal" => RenderColorMode::Normal,
+        other => bail!(
+            "invalid color_mode '{other}' (expected 'material', 'cd_rgb', 'cd_a', or 'normal')"
+        ),
+    };
+
+    let focus_group = args
+        .get("focus_group")
+        .and_then(Value::as_str)
+        .map(String::from);
+
+    let focus_bounds = if let Some(arr) = args.get("focus_bounds").and_then(Value::as_array) {
+        if arr.len() != 6 {
+            bail!(
+                "focus_bounds must be an array of 6 numbers [min_x, min_y, min_z, max_x, max_y, max_z]"
+            );
+        }
+        let mut vals = [0.0f32; 6];
+        for (i, v) in arr.iter().enumerate() {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| anyhow!("focus_bounds[{i}] must be a number"))?
+                as f32;
+            if !f.is_finite() {
+                bail!("focus_bounds[{i}] must be a finite number");
+            }
+            vals[i] = f;
+        }
+        if vals[0] > vals[3] || vals[1] > vals[4] || vals[2] > vals[5] {
+            bail!("focus_bounds requires min <= max on every axis");
+        }
+        Some(Aabb::new(
+            Vec3::new(vals[0], vals[1], vals[2]),
+            Vec3::new(vals[3], vals[4], vals[5]),
+        ))
+    } else {
+        None
+    };
+
+    Ok(RenderOptions {
+        size,
+        color_mode,
+        outlines: true,
+        show_grid: true,
+        focus_bounds,
+        focus_group,
+    })
+}
+
+pub fn sample_geometry_spreadsheet(
+    geo: &Geometry,
+    limit: usize,
+) -> BTreeMap<&'static str, BTreeMap<String, Vec<AttributeValue>>> {
+    let sample_domain = |domain: AttributeDomain| -> BTreeMap<String, Vec<AttributeValue>> {
+        let count = geo.domain_len(domain).min(limit);
+        let mut map = BTreeMap::new();
+        for (name, col) in geo.attribs(domain) {
+            let mut vals = Vec::with_capacity(count);
+            for i in 0..count {
+                if let Some(v) = col.get_value(i) {
+                    vals.push(v);
+                }
+            }
+            map.insert(name.clone(), vals);
+        }
+        map
+    };
+
+    let mut out = BTreeMap::new();
+    out.insert("point", sample_domain(AttributeDomain::Point));
+    out.insert("vertex", sample_domain(AttributeDomain::Vertex));
+    out.insert("primitive", sample_domain(AttributeDomain::Primitive));
+    out.insert("detail", sample_domain(AttributeDomain::Detail));
+    out
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn read_line_bounded<R: BufRead + Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut line = String::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > max_bytes {
+        bail!("MCP RPC frame line exceeds safety limit ({max_bytes} bytes)");
+    }
+    Ok(Some(line))
+}
+
+fn read_rpc_frame<R: BufRead + Read>(reader: &mut R) -> Result<Option<(String, WireFraming)>> {
+    loop {
+        let Some(line) = read_line_bounded(reader, MAX_MCP_MESSAGE_BYTES)? else {
+            return Ok(None);
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') {
+            return Ok(Some((trimmed.to_string(), WireFraming::NewlineJson)));
+        }
+        if let Some((first_name, first_val)) = trimmed.split_once(':') {
+            let mut content_len: Option<usize> = None;
+            if first_name.trim().eq_ignore_ascii_case("content-length") {
+                let parsed: usize = first_val
+                    .trim()
+                    .parse()
+                    .context("invalid Content-Length header")?;
+                content_len = Some(parsed);
+            }
+            let mut header_count: usize = 1;
+            loop {
+                if header_count > MAX_MCP_HEADER_LINES {
+                    bail!(
+                        "MCP RPC header count exceeds safety limit ({MAX_MCP_HEADER_LINES} lines)"
+                    );
+                }
+                let Some(hdr) = read_line_bounded(reader, MAX_MCP_HEADER_LINE_BYTES)? else {
+                    bail!("unexpected EOF in MCP RPC headers");
+                };
+                if hdr.trim().is_empty() {
+                    break;
+                }
+                header_count += 1;
+                if let Some((k, v)) = hdr.trim().split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    let parsed: usize =
+                        v.trim().parse().context("invalid Content-Length header")?;
+                    if let Some(prev) = content_len
+                        && prev != parsed
+                    {
+                        bail!("conflicting Content-Length headers in MCP RPC frame");
+                    }
+                    content_len = Some(parsed);
+                }
+            }
+            let content_len = content_len
+                .ok_or_else(|| anyhow!("missing Content-Length header in MCP RPC frame"))?;
+            if content_len > MAX_MCP_MESSAGE_BYTES {
+                bail!(
+                    "MCP Content-Length ({content_len} bytes) exceeds safety limit ({MAX_MCP_MESSAGE_BYTES} bytes)"
+                );
+            }
+            let mut body = Vec::with_capacity(content_len.min(64 * 1024));
+            reader
+                .by_ref()
+                .take(content_len as u64)
+                .read_to_end(&mut body)?;
+            if body.len() != content_len {
+                bail!("unexpected EOF while reading MCP RPC body");
+            }
+            let text = String::from_utf8(body).context("invalid UTF-8 in JSON-RPC payload")?;
+            return Ok(Some((text, WireFraming::ContentLength)));
+        }
+        bail!("unsupported MCP RPC frame prefix");
+    }
+}
+
+fn write_rpc_frame<W: Write>(writer: &mut W, payload: &Value, framing: WireFraming) -> Result<()> {
+    let serialized = serde_json::to_string(payload)?;
+    match framing {
+        WireFraming::NewlineJson => {
+            writeln!(writer, "{serialized}")?;
+        }
+        WireFraming::ContentLength => {
+            write!(
+                writer,
+                "Content-Length: {}\r\n\r\n{}",
+                serialized.len(),
+                serialized
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "eval_graph",
+            "description": "Load and evaluate a declarative TOML or JSON PolyInvoker GraphIr into an in-memory content-addressed session cache, run topology/bounds assertions, and optionally export .glb/.gltf/.usda/.obj or render a 4-view .png snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "description": "Session identifier for in-memory DAG caching (default: 'default')." },
+                    "graph": { "type": "string", "description": "Inline TOML or JSON GraphIr source." },
+                    "path": { "type": "string", "description": "Path to a .toml or .json GraphIr file inside --root." },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides (e.g. {\"width\": 2.4, \"steps\": 12})." },
+                    "target": { "type": "string", "description": "Optional target node override." },
+                    "assertions": { "type": "array", "items": { "type": "string" } },
+                    "export_path": { "type": "string", "description": "Optional asset export path inside --root (.glb, .gltf, .usda, .obj)." },
+                    "quantize": { "type": "boolean", "description": "Enable KHR_mesh_quantization 4-byte normals on .glb export." },
+                    "render_path": { "type": "string", "description": "Optional 2x2 four-view PNG snapshot path inside --root." },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at export_path/render_path." },
+                    "allow_failed_assertions": { "type": "boolean", "default": false, "description": "Keep isError=false even when assertions fail." },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"] },
+                    "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
+                    "focus_bounds": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 6,
+                        "maxItems": 6,
+                        "description": "[min_x, min_y, min_z, max_x, max_y, max_z] 3D section-box for close-up rendering."
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "patch_node",
+            "description": "Incrementally add, update, or remove a single node (or output spec) in an active session graph and re-evaluate using the persistent content-addressed cache so unchanged upstream branches skip execution in <0.1ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "action": { "type": "string", "enum": ["upsert", "remove", "set_output", "set_params"], "default": "upsert" },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides applied to the active session." },
+                    "node": { "type": "string", "description": "Node name to upsert or remove." },
+                    "node_def": { "description": "Node definition object (containing 'op', optional 'inputs', and operator parameters) or TOML snippet." },
+                    "output": { "type": "object", "description": "Optional updated OutputSpec ({ target, assertions, extras })." },
+                    "evaluate": { "type": "boolean", "default": true },
+                    "export_path": { "type": "string" },
+                    "quantize": { "type": "boolean" },
+                    "render_path": { "type": "string" },
+                    "overwrite": { "type": "boolean", "default": false },
+                    "allow_failed_assertions": { "type": "boolean", "default": false },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"] },
+                    "focus_group": { "type": "string" },
+                    "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 }
+                }
+            }
+        }),
+        json!({
+            "name": "inspect_node",
+            "description": "Return structured GeoReport telemetry (element counts, AABB bounds, manifold/watertight/floating-component health, groups, assertions) and optional 4-domain Geometry Spreadsheet row samples.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "path": { "type": "string" },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides." },
+                    "node": { "type": "string" },
+                    "all_nodes": { "type": "boolean", "default": false },
+                    "sample_rows": { "type": "integer", "default": 0 },
+                    "assertions": { "type": "array", "items": { "type": "string" } },
+                    "allow_failed_assertions": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "render_sheet",
+            "description": "Render a zero-GPU 768x768 2x2 four-view (F/R/T/ISO) Z-buffer PNG snapshot with silhouette outlines and optional 3D section-box close-up focus.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_path"],
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "path": { "type": "string" },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides." },
+                    "node": { "type": "string" },
+                    "output_path": { "type": "string" },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"], "default": "material" },
+                    "size": { "type": "integer", "default": 768 },
+                    "focus_group": { "type": "string" },
+                    "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at output_path." },
+                    "inline_base64": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "export_asset",
+            "description": "Export an evaluated session node inside --root to .glb (multi-material, packed shared-mesh instancing, node.extras), .gltf, .usda, or .obj.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["output_path"],
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "path": { "type": "string" },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides." },
+                    "node": { "type": "string" },
+                    "output_path": { "type": "string" },
+                    "target": { "type": "string", "enum": ["web", "godot", "unity"], "description": "Engine export preset configuring quantization, GPU instancing, and physics collider naming (-convcolonly for Godot, UCX_ for Unity)." },
+                    "quantize": { "type": "boolean", "default": false },
+                    "gpu_instancing": { "type": "boolean", "default": false },
+                    "overwrite": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "close_session",
+            "description": "Discard a cached GraphIr session by `graph_id` (or pass `all: true` to clear all stored sessions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "all": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "list_operators",
+            "description": "Progressive discovery catalog: list all registered PolyInvoker operators (or filter by category) with plain-language summaries, aliases, input counts, and minimal examples — much lighter than fetching the full schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "enum": ["all", "primitives", "modeling", "selection", "attributes", "curves", "spatial", "hard_surface", "organic", "composition"],
+                        "default": "all"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "get_operator_schema",
+            "description": "Retrieve focused JSON Schema for a single operator/alias via `op` (recommended to save tokens), or the full GraphIr / OperatorParams / GeoReport schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string", "description": "Optional canonical operator name or alias (e.g. 'bevel', 'delete', 'array') to extract only its focused schema." },
+                    "target": { "type": "string", "enum": ["operators", "graph", "report"], "default": "operators" }
+                }
+            }
+        }),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_server_isolates_panic_and_keeps_session_alive() {
+        let mut srv = McpServer::new();
+        let ok = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph": "[nodes.b]\nop = \"box\"\n",
+                        "target": "b"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(ok["isError"], false);
+
+        // Unknown operator / bad call returns `isError: true` cleanly without crashing
+        let err_res = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "get_operator_schema",
+                    "arguments": { "op": "nonexistent_op_xyz" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(err_res["isError"], true);
+
+        // Direct panic inside boundary converts to Err rather than aborting caller
+        let recovered = crate::run_with_panic_boundary("eval_graph", || -> Result<()> {
+            panic!("boom inside mcp op");
+        });
+        assert!(recovered.is_err());
+
+        // Session still intact and responsive afterward
+        let follow = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": { "node": "b" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(follow["isError"], false);
+    }
+
+    #[test]
+    fn mcp_returns_is_error_true_with_report_on_failed_assertions() {
+        let mut srv = McpServer::new();
+        let bad_eval = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph": "[nodes.b]\nop = \"box\"\n[output]\ntarget = \"b\"\nassertions = [\"prim_count > 99999\"]\n"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_eval["isError"], true);
+        let payload: Value =
+            serde_json::from_str(bad_eval["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["report"]["assertions_passed"], false);
+
+        // Passing allow_failed_assertions=true opts out while still reporting assertions_passed=false
+        let opted_out = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": {
+                        "allow_failed_assertions": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(opted_out["isError"], false);
+
+        // patch_node on failing output assertions also flags isError: true with report
+        let patched_fail = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "action": "upsert",
+                        "node": "b",
+                        "node_def": { "op": "box", "size": [2.0, 2.0, 2.0] }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(patched_fail["isError"], true);
+        let patched_payload: Value =
+            serde_json::from_str(patched_fail["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(patched_payload["report"]["assertions_passed"], false);
+    }
+
+    #[test]
+    fn mcp_bounds_sessions_with_lru_and_supports_close_session() {
+        let mut srv = McpServer::new();
+        for i in 0..(MAX_MCP_SESSIONS + 6) {
+            // Re-touch s_0 periodically so it remains MRU while older untouched sessions evict
+            if i == MAX_MCP_SESSIONS {
+                let touch = srv
+                    .dispatch_method(
+                        "tools/call",
+                        json!({
+                            "name": "inspect_node",
+                            "arguments": { "graph_id": "s_0" }
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(touch["isError"], false);
+            }
+            let res = srv
+                .dispatch_method(
+                    "tools/call",
+                    json!({
+                        "name": "eval_graph",
+                        "arguments": {
+                            "graph_id": format!("s_{i}"),
+                            "graph": "[nodes.b]\nop = \"box\"\n[output]\ntarget = \"b\"\n"
+                        }
+                    }),
+                )
+                .unwrap();
+            assert_eq!(res["isError"], false);
+        }
+        assert!(srv.sessions.len() <= MAX_MCP_SESSIONS);
+        assert!(srv.sessions.contains_key("s_0"), "MRU session retained");
+        assert!(
+            !srv.sessions.contains_key("s_1"),
+            "oldest LRU session evicted"
+        );
+
+        let close_res = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "close_session",
+                    "arguments": { "graph_id": "s_0" }
+                }),
+            )
+            .unwrap();
+        assert_eq!(close_res["isError"], false);
+        let close_payload: Value =
+            serde_json::from_str(close_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(close_payload["result"]["closed"], true);
+        assert!(!srv.sessions.contains_key("s_0"));
+    }
+
+    #[test]
+    fn mcp_rejects_deep_chained_binary_expression_without_overflow() {
+        let mut srv = McpServer::new();
+        let long_chain = format!("1{}", " + 1".repeat(2500));
+        let graph = format!(
+            "[nodes.b]\nop = \"box\"\n[nodes.e]\nop = \"attrib_expr\"\ninputs = [\"b\"]\nname = \"x\"\nexpr = \"{long_chain}\"\n[output]\ntarget = \"e\"\n"
+        );
+        let res = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph": graph
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(res["isError"], true);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("maximum depth"),
+            "expected maximum depth error, got: {text}"
+        );
+    }
+
+    #[test]
+    fn mcp_preserves_session_on_failed_eval_and_readonly_overrides_and_parses_multi_header_frames()
+    {
+        let mut srv = McpServer::new();
+        let init = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph_id": "atomic_s",
+                        "graph": "[params]\nw = 2.0\n[nodes.b]\nop = \"box\"\nsize = [\"$w\", 1.0, 1.0]\n[output]\ntarget = \"b\"\n"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(init["isError"], false);
+
+        // 1. Failing `eval_graph` (cyclic graph) on existing `graph_id` must NOT overwrite `atomic_s`
+        let bad_reload = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph_id": "atomic_s",
+                        "graph": "[nodes.a]\nop = \"transform\"\ninputs = [\"b\"]\n[nodes.b]\nop = \"transform\"\ninputs = [\"a\"]\n[output]\ntarget = \"a\"\n"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_reload["isError"], true);
+
+        // 2. One-off `inspect_node` override (`w = 7.0`) evaluates at 7.0 without mutating stored session `w = 2.0`
+        let temp_insp = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": {
+                        "graph_id": "atomic_s",
+                        "params": { "w": 7.0 }
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(temp_insp["isError"], false);
+        let temp_json: Value =
+            serde_json::from_str(temp_insp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!((temp_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 7.0).abs() < 1e-4);
+
+        let base_insp = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": { "graph_id": "atomic_s" }
+                }),
+            )
+            .unwrap();
+        let base_json: Value =
+            serde_json::from_str(base_insp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!((base_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+        // 3. Inverted focus_bounds rejected
+        assert!(
+            parse_render_options(&json!({ "focus_bounds": [2.0, 0.0, 0.0, 1.0, 1.0, 1.0] }))
+                .is_err()
+        );
+
+        // 4. Multi-header RPC frame with Content-Type before Content-Length parses cleanly; mid-header EOF errors
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let wire = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut cursor = std::io::Cursor::new(wire.into_bytes());
+        let (parsed_body, framing) = read_rpc_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(parsed_body, body);
+        assert!(framing == WireFraming::ContentLength);
+
+        let truncated_hdr = b"Content-Length: 10\r\n".to_vec();
+        let mut trunc_cursor = std::io::Cursor::new(truncated_hdr);
+        assert!(read_rpc_frame(&mut trunc_cursor).is_err());
+    }
+}

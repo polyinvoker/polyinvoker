@@ -1,0 +1,96 @@
+# PolyInvoker Graph IR Specification
+
+PolyInvoker graphs are declarative `.toml` or `.json` documents evaluated deterministically by `polyinvoker-dag`. Inspect the machine-readable schema at any time with:
+
+```bash
+polyi schema graph
+```
+
+## Top-Level Structure
+
+A Graph IR file contains four optional top-level sections:
+
+```toml
+[params]
+width = 1.6
+material = "oak"
+
+[subgraphs.weathered_box]
+input_ports = ["geo"]
+params = { bevel = 0.04, material = "stone" }
+output = { target = "out" }
+
+[subgraphs.weathered_box.nodes.b]
+op = "bevel"
+inputs = ["$geo"]
+width = "$bevel"
+
+[subgraphs.weathered_box.nodes.out]
+op = "tag"
+inputs = ["b"]
+domain = "primitive"
+name = "material"
+value = "$material"
+
+[nodes.base]
+op = "box"
+size = ["$width", 1.0, 1.0]
+
+[nodes.styled]
+op = "subgraph"
+subgraph = "weathered_box"
+inputs = ["base"]
+args = { bevel = 0.06, material = "$material" }
+
+[output]
+target = "styled"
+assertions = [
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0",
+]
+```
+
+### 1. `[params]` and Substitution Syntax
+
+- `[params]` declares flat key-value defaults (numbers, booleans, strings, arrays).
+- Overridden cleanly via CLI (`-p key=val` / `--param key=val`), HTTP `POST /api/eval`, or MCP `eval_graph(params=...)` / `patch_node(action="set_params")`.
+- Unknown override keys fail fast with diagnostics rather than being silently ignored.
+- `"$param"` substitutes an entire typed TOML/JSON value (e.g., float, int, bool, array).
+- `"${param}"` performs string interpolation inside expression fields (`expr = "@P.y * ${height}"`).
+
+### 2. `[nodes.<name>]`
+
+Each node specifies:
+
+- `op`: Any canonical operator name or plain-language alias defined in [operator-reference.md](operator-reference.md).
+- `inputs`: Optional ordered array of upstream node names (defaults to `[]`).
+- Remaining fields belong strictly to that operator (`#[serde(deny_unknown_fields)]`).
+
+### 3. `[subgraphs.<name>]` & External Subgraphs
+
+Subgraphs enable modular parameterized kits and utility channels without touching Rust:
+
+- Each subgraph defines optional `input_ports = ["geo", ...]` (referenced inside internal node `inputs` as `"$geo"`, positional `"$0"`, or default `"$in"` for port `0`), optional `[params]` / `params = { ... }` defaults overridden by caller `args = { ... }`, internal `nodes`, and `output = { target = "<node>" }` (or `[output]` with `target = "<node>"`).
+- Inline subgraphs live under `[subgraphs.<name>]` and are invoked with `op = "subgraph"`, `subgraph = "<name>"`, `inputs = [...]`, `args = { ... }`.
+- External `.toml`/`.json` subgraphs are invoked with `op = "subgraph"`, `path = "relative/module.toml"`, `inputs = [...]`, `args = { ... }`.
+- Inside `polyinvoker mcp --root <DIR>`, all external `subgraph.path` and `import_glb.path` references are canonicalized and confined inside `<DIR>`.
+- Expansion is capped at `20,000` expanded nodes cleanly to prevent recursive expansion DoS.
+
+### 4. `[output]` & Verification Assertions
+
+- `target`: Default node name evaluated by `eval`, `inspect`, `render`, and `serve`.
+- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`).
+  - Note: `is_manifold` requires a non-empty polygon surface (`polygon_count > 0`) free of degenerate faces, non-manifold edges, pinch vertices, and NaNs; point clouds and polylines report `is_manifold = false`.
+  - Failing assertions exit with status `2` on CLI (unless `--allow-failed-assertions` is set) and return `"isError": true` alongside the full `GeoReport` JSON payload in MCP `eval_graph` / `patch_node` / `inspect_node` (unless `allow_failed_assertions: true` is set).
+
+## Standard Attributes & Generic Engine Pass-Through
+
+`polyinvoker-io` stays strictly engine-agnostic while preserving explicit structural, shading, and custom metadata across `.glb` / `.gltf` and `.usda`:
+
+- `Point` `@P`, `@N`, `@Cd`, `@pscale`, `@orient`, `@marker` (exported as glTF empty nodes / OpenUSD `Xform` anchors).
+- `Vertex` `@uv`, `@N`.
+- `Primitive` `@material`, `@node_name`, `@piece_id`.
+- Physics colliders: `convex_decomposition` tags `@collider` and `@collider_part`, exported to glTF `node.extras` and OpenUSD `PhysicsCollisionAPI` + `PhysicsMeshCollisionAPI`.
+- Generic custom metadata: any Primitive attribute prefixed with `extra_`, `extras_`, `extra:`, or `extras:` passes through generically as `<key>` in glTF `node.extras` and `custom ... polyinvoker:<key>` in OpenUSD `.usda` (round-tripped cleanly via `import_glb`).

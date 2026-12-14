@@ -1,0 +1,125 @@
+# Carved Octagonal Stone Courtyard Lantern (revolve + $eval + boolean windows + emissive flame core)
+[params]
+seed = 73
+lantern_h = 1.65
+base_r = 0.42
+
+[nodes.lantern_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  ["$base_r", 0.0, 0.0],
+  ["$base_r", 0.12, 0.0],
+  ["$eval(base_r * 0.72)", 0.20, 0.0],
+  ["$eval(base_r * 0.38)", 0.28, 0.0],
+  ["$eval(base_r * 0.34)", "$eval(lantern_h * 0.42)", 0.0],
+  ["$eval(base_r * 0.64)", "$eval(lantern_h * 0.48)", 0.0],
+  ["$eval(base_r * 0.64)", "$eval(lantern_h * 0.74)", 0.0],
+  ["$eval(base_r * 1.15)", "$eval(lantern_h * 0.78)", 0.0],
+  ["$eval(base_r * 1.05)", "$eval(lantern_h * 0.83)", 0.0],
+  ["$eval(base_r * 0.34)", "$eval(lantern_h * 0.92)", 0.0],
+  ["$eval(base_r * 0.14)", "$eval(lantern_h * 0.96)", 0.0],
+  [0.00, "$lantern_h", 0.0]
+]
+
+[nodes.lantern_body]
+op = "revolve"
+inputs = ["lantern_profile"]
+segments = 8
+caps = true
+crease_angle_deg = 30.0
+material = "stone"
+
+[nodes.window_x]
+op = "box"
+size = ["$eval(base_r * 1.65)", "$eval(lantern_h * 0.18)", "$eval(base_r * 0.38)"]
+center = [0.0, "$eval(lantern_h * 0.61)", 0.0]
+
+[nodes.window_z]
+op = "box"
+size = ["$eval(base_r * 0.38)", "$eval(lantern_h * 0.18)", "$eval(base_r * 1.65)"]
+center = [0.0, "$eval(lantern_h * 0.61)", 0.0]
+
+[nodes.window_cross]
+op = "boolean"
+inputs = ["window_x", "window_z"]
+mode = "union"
+
+[nodes.lantern_carved]
+op = "boolean"
+inputs = ["lantern_body", "window_cross"]
+mode = "subtract"
+cut_material = "concrete_interior"
+
+[nodes.flame_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.072
+subdivisions = 2
+
+[nodes.flame_pos]
+op = "transform"
+inputs = ["flame_raw"]
+translate = [0.0, "$eval(lantern_h * 0.54)", 0.0]
+
+[nodes.flame_mat]
+op = "attrib_create"
+inputs = ["flame_pos"]
+domain = "primitive"
+name = "material"
+value = "lantern_glow"
+
+[nodes.flame_emissive]
+op = "attrib_create"
+inputs = ["flame_mat"]
+domain = "primitive"
+name = "emissive"
+value = [1.0, 0.72, 0.26]
+
+[nodes.lantern_merged]
+op = "merge"
+inputs = ["lantern_carved", "flame_emissive"]
+
+[nodes.lantern_ao]
+op = "attrib_occlusion"
+inputs = ["lantern_merged"]
+samples = 14
+max_distance = 1.0
+
+[nodes.lantern_curv]
+op = "measure"
+inputs = ["lantern_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.lantern_cd_stone]
+op = "attrib_expr"
+inputs = ["lantern_curv"]
+domain = "point"
+expr = "ao = clamp(0.36 + 0.64 * (1.0 - @ao), 0.25, 1.0); wear = clamp(@curvature * 0.22, -0.07, 0.16); n = fbm(@P * 2.6, 3, ${seed}) * 0.08; moss = smoothstep(0.55, 0.0, @P.y) * smoothstep(0.35, 0.80, fbm(@P * 2.1, 3, ${seed} + 9) * 0.5 + 0.5) * 0.52; base = mix(vec3(0.54 + n, 0.52 + n * 0.9, 0.47 + n * 0.8), vec3(0.16, 0.28, 0.12), moss); @Cd = vec4(clamp(base * ao + vec3(wear * 0.52), 0.05, 1.0), 1.0);"
+
+[nodes.grp_glow]
+op = "group_by_expr"
+inputs = ["lantern_cd_stone"]
+domain = "primitive"
+group_name = "is_glow"
+expr = "@material == \"lantern_glow\""
+
+[nodes.lantern_final]
+op = "attrib_expr"
+inputs = ["grp_glow"]
+domain = "point"
+group = "is_glow"
+expr = "@Cd = vec4(1.0, 0.84, 0.44, 1.0);"
+
+[output]
+target = "lantern_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0",
+  "floating_components == 0"
+]

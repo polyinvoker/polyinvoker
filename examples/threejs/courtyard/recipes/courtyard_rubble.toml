@@ -1,0 +1,103 @@
+[params]
+seed = 41
+size_x = 0.86
+size_y = 0.54
+size_z = 0.72
+r_style = "ridge"
+clip_tilt = 0.52
+
+# Weathered beveled stone block snapped with two sharp cleavage planes (fallen column drum / fractured rubble)
+[nodes.block_raw]
+op = "box"
+size = ["$size_x", "$size_y", "$size_z"]
+center = [0.0, 0.14, 0.0]
+divisions = [4, 3, 4]
+
+[nodes.block_bev]
+op = "bevel"
+inputs = ["block_raw"]
+width = 0.032
+segments = 2
+
+[nodes.block_eroded]
+op = "attrib_expr"
+inputs = ["block_bev"]
+domain = "point"
+expr = "w = smoothstep(0.02, 0.12, @P.y); @P = @P + normalize(@N) * (fbm(@P * 3.0, 3, ${seed}) * 0.035 * w);"
+
+[nodes.block_mat]
+op = "attrib_create"
+inputs = ["block_eroded"]
+domain = "primitive"
+name = "material"
+value = "concrete_outer"
+
+[nodes.block_cut_1]
+op = "clip"
+inputs = ["block_mat"]
+origin = [0.12, 0.34, 0.06]
+normal = ["$clip_tilt", 0.82, 0.28]
+keep = "back"
+roughness_amplitude = 0.085
+roughness_frequency = 3.4
+roughness_style = "$r_style"
+roughness_detail = 2
+seed = "$seed"
+cut_material = "concrete_interior"
+
+[nodes.block_grounded]
+op = "clip"
+inputs = ["block_cut_1"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+cut_material = "concrete_outer"
+
+[nodes.ground_occ]
+op = "grid"
+size = [3.2, 3.2]
+rows = 2
+cols = 2
+
+[nodes.block_ao]
+op = "attrib_occlusion"
+inputs = ["block_grounded", "ground_occ"]
+samples = 12
+max_distance = 0.85
+
+[nodes.block_curv]
+op = "measure"
+inputs = ["block_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.block_cd]
+op = "attrib_expr"
+inputs = ["block_curv"]
+domain = "point"
+expr = "vis = clamp(1.0 - 0.62 * @ao, 0.28, 1.0); wear = clamp(@curvature * 0.18, -0.06, 0.14); n = fbm(@P * 3.2, 3, ${seed} + 13) * 0.5 + 0.5; moss = smoothstep(0.24, 0.0, @P.y) * smoothstep(0.35, 0.78, n) * 0.62; base = mix(vec3(0.48 + n * 0.08, 0.46 + n * 0.07, 0.42 + n * 0.06), vec3(0.15, 0.27, 0.11), moss); @Cd = vec4(clamp(base * vis + vec3(wear * 0.42), 0.05, 1.0), 1.0);"
+
+[nodes.block_int_grp]
+op = "group_by_expr"
+inputs = ["block_cd"]
+domain = "primitive"
+group_name = "is_int"
+expr = "@material == \"concrete_interior\""
+
+[nodes.block_final]
+op = "attrib_expr"
+inputs = ["block_int_grp"]
+domain = "point"
+group = "is_int"
+expr = "vis = clamp(1.0 - 0.65 * @ao, 0.24, 1.0); g = (worley(@P * 6.0, ${seed} + 29) - 0.5) * 0.14; @Cd = vec4(clamp(vec3(0.34 + g, 0.32 + g, 0.29 + g) * vis, 0.05, 1.0), 1.0);"
+
+[output]
+target = "block_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

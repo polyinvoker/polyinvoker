@@ -1,0 +1,721 @@
+[pack]
+name = "ruined_courtyard"
+quantize = true
+gpu_instancing = true
+
+# ==============================================================================
+# 20 Parameterized Archetypes Compiled from ONLY 8 .toml Recipes (31.4 KiB total; 47.9 KiB with pack layout)
+# ==============================================================================
+
+[[assets]]
+id = "courtyard_ground"
+graph = "recipes/courtyard_ground.toml"
+params = { seed = 101 }
+
+# 3 Hero Foliage-Card Tree Archetypes (ALL 3 share the exact same 2 foliage card prototypes!)
+[[assets]]
+id = "tree_gnarled"
+graph = "recipes/courtyard_tree.toml"
+params = { seed = 77, trunk_height = 1.65, curl_amp = 0.36, wind_bias = 0.55, card_count = 128 }
+
+[[assets]]
+id = "tree_windswept"
+graph = "recipes/courtyard_tree.toml"
+params = { seed = 19, trunk_height = 1.50, curl_amp = 0.54, wind_bias = -0.80, card_count = 122 }
+
+[[assets]]
+id = "tree_tall"
+graph = "recipes/courtyard_tree.toml"
+params = { seed = 104, trunk_height = 2.05, curl_amp = 0.28, wind_bias = 0.25, card_count = 134 }
+
+# 4 Sharp-Cleavage Fractured Colonnade Pillar Archetypes (ridge & stepped detail=2)
+[[assets]]
+id = "pillar_tall_cracked"
+graph = "recipes/courtyard_pillar.toml"
+params = { seed = 11, snap_y = 3.10, impact_y = 2.55, chip_thresh = 0.55, explode = 0.025, tilt_deg = 4.0, r_style = "ridge", r_detail = 2 }
+
+[[assets]]
+id = "pillar_ridge_snapped"
+graph = "recipes/courtyard_pillar.toml"
+params = { seed = 53, snap_y = 2.55, impact_y = 2.05, chip_thresh = 0.28, explode = 0.045, tilt_deg = 9.0, r_style = "ridge", r_detail = 2 }
+
+[[assets]]
+id = "pillar_stepped_breach"
+graph = "recipes/courtyard_pillar.toml"
+params = { seed = 99, snap_y = 2.25, impact_y = 1.85, chip_thresh = 0.18, explode = 0.040, tilt_deg = 11.0, r_style = "stepped", r_detail = 2 }
+
+[[assets]]
+id = "pillar_low_stump"
+graph = "recipes/courtyard_pillar.toml"
+params = { seed = 31, snap_y = 1.55, impact_y = 1.30, chip_thresh = 0.10, explode = 0.035, tilt_deg = 8.0, r_style = "ridge", r_detail = 2 }
+
+# 2 Fluted Classical Broken Temple Columns (revolve + $eval + ridge/stepped)
+[[assets]]
+id = "column_fluted_tall"
+graph = "recipes/courtyard_column.toml"
+params = { seed = 47, col_r = 0.34, col_h = 2.85, snap_ratio = 0.80, r_style = "ridge" }
+
+[[assets]]
+id = "column_fluted_broken"
+graph = "recipes/courtyard_column.toml"
+params = { seed = 89, col_r = 0.36, col_h = 2.40, snap_ratio = 0.62, r_style = "stepped" }
+
+# 2 Hollow Thin-Walled Terracotta Amphorae (revolve thickness + $eval + chipped ridge lip)
+[[assets]]
+id = "amphora_tall"
+graph = "recipes/courtyard_amphora.toml"
+params = { seed = 61, amphora_r = 0.31, amphora_h = 0.92, amphora_wall = 0.030, chip_ratio = 0.82 }
+
+[[assets]]
+id = "amphora_wide"
+graph = "recipes/courtyard_amphora.toml"
+params = { seed = 137, amphora_r = 0.40, amphora_h = 0.78, amphora_wall = 0.034, chip_ratio = 0.74 }
+
+# 2 Carved Octagonal Stone Courtyard Lanterns (revolve + $eval + boolean windows + emissive core)
+[[assets]]
+id = "lantern_gate"
+graph = "recipes/courtyard_lantern.toml"
+params = { seed = 73, lantern_h = 1.85, base_r = 0.44 }
+
+[[assets]]
+id = "lantern_dais"
+graph = "recipes/courtyard_lantern.toml"
+params = { seed = 119, lantern_h = 1.48, base_r = 0.38 }
+
+# 2 Breached Stone Gateway Archways
+[[assets]]
+id = "arch_ridge"
+graph = "recipes/courtyard_arch.toml"
+params = { seed = 29, breach_x = 0.85, breach_y = 3.55, r_style = "ridge" }
+
+[[assets]]
+id = "arch_stepped"
+graph = "recipes/courtyard_arch.toml"
+params = { seed = 67, breach_x = -0.65, breach_y = 3.15, r_style = "stepped" }
+
+# 4 Fractured Rubble / Fallen Column Drum Archetypes
+[[assets]]
+id = "rubble_slab"
+graph = "recipes/courtyard_rubble.toml"
+params = { seed = 41, size_x = 1.05, size_y = 0.52, size_z = 0.78, r_style = "ridge", clip_tilt = 0.52 }
+
+[[assets]]
+id = "rubble_block"
+graph = "recipes/courtyard_rubble.toml"
+params = { seed = 83, size_x = 0.76, size_y = 0.62, size_z = 0.70, r_style = "stepped", clip_tilt = -0.45 }
+
+[[assets]]
+id = "rubble_shard"
+graph = "recipes/courtyard_rubble.toml"
+params = { seed = 127, size_x = 0.62, size_y = 0.36, size_z = 0.48, r_style = "ridge", clip_tilt = 0.72 }
+
+[[assets]]
+id = "rubble_drum"
+graph = "recipes/courtyard_rubble.toml"
+params = { seed = 151, size_x = 0.92, size_y = 0.78, size_z = 0.90, r_style = "stepped", clip_tilt = 0.36 }
+
+# ==============================================================================
+# 96 Differentiated Scene Placements (+ ~1,645 GPU-Instanced Foliage Clusters!)
+# ==============================================================================
+
+# 1. Ground & Sanctuary Dais (1)
+[[placements]]
+asset = "courtyard_ground"
+translate = [0.0, 0.0, 0.0]
+
+# 2. Four Cardinal Breached Stone Gateways (4)
+[[placements]]
+asset = "arch_ridge"
+translate = [0.0, 0.0, -7.8]
+rotate_y_deg = 0.0
+scale = [1.05, 1.05, 1.05]
+
+[[placements]]
+asset = "arch_stepped"
+translate = [0.0, 0.0, 7.8]
+rotate_y_deg = 180.0
+scale = [1.0, 0.96, 1.0]
+tint = [0.96, 0.97, 0.95, 1.0]
+
+[[placements]]
+asset = "arch_stepped"
+translate = [-7.8, 0.0, 0.0]
+rotate_y_deg = 90.0
+scale = [0.95, 0.92, 0.95]
+tint = [0.92, 0.95, 0.90, 1.0]
+
+[[placements]]
+asset = "arch_ridge"
+translate = [7.8, 0.0, 0.0]
+rotate_y_deg = -90.0
+scale = [0.98, 1.02, 0.98]
+tint = [1.0, 0.98, 0.94, 1.0]
+
+# 3. Twelve Outer Colonnade Fractured Square Pillars (12)
+[[placements]]
+asset = "pillar_tall_cracked"
+translate = [-6.2, 0.0, -6.2]
+rotate_y_deg = 18.0
+scale = [1.04, 1.08, 1.04]
+
+[[placements]]
+asset = "pillar_ridge_snapped"
+translate = [-3.4, 0.0, -6.2]
+rotate_y_deg = 74.0
+scale = [0.96, 0.98, 0.96]
+tint = [0.95, 0.96, 0.93, 1.0]
+
+[[placements]]
+asset = "pillar_stepped_breach"
+translate = [-6.2, 0.0, -3.4]
+rotate_y_deg = 132.0
+scale = [1.0, 0.94, 1.0]
+
+[[placements]]
+asset = "pillar_ridge_snapped"
+translate = [3.4, 0.0, -6.2]
+rotate_y_deg = -42.0
+scale = [1.02, 1.02, 1.02]
+
+[[placements]]
+asset = "pillar_tall_cracked"
+translate = [6.2, 0.0, -6.2]
+rotate_y_deg = 110.0
+scale = [1.0, 1.05, 1.0]
+tint = [0.98, 0.96, 0.92, 1.0]
+
+[[placements]]
+asset = "pillar_low_stump"
+translate = [6.2, 0.0, -3.4]
+rotate_y_deg = 25.0
+scale = [1.05, 1.0, 1.05]
+
+[[placements]]
+asset = "pillar_low_stump"
+translate = [-6.2, 0.0, 3.4]
+rotate_y_deg = 195.0
+scale = [0.98, 0.96, 0.98]
+
+[[placements]]
+asset = "pillar_stepped_breach"
+translate = [-6.2, 0.0, 6.2]
+rotate_y_deg = 48.0
+scale = [1.04, 1.02, 1.04]
+tint = [0.93, 0.96, 0.91, 1.0]
+
+[[placements]]
+asset = "pillar_ridge_snapped"
+translate = [-3.4, 0.0, 6.2]
+rotate_y_deg = -115.0
+scale = [0.95, 0.92, 0.95]
+
+[[placements]]
+asset = "pillar_tall_cracked"
+translate = [6.2, 0.0, 3.4]
+rotate_y_deg = -64.0
+scale = [1.0, 1.0, 1.0]
+
+[[placements]]
+asset = "pillar_ridge_snapped"
+translate = [6.2, 0.0, 6.2]
+rotate_y_deg = 152.0
+scale = [1.06, 1.04, 1.06]
+tint = [0.96, 0.94, 0.90, 1.0]
+
+[[placements]]
+asset = "pillar_stepped_breach"
+translate = [3.4, 0.0, 6.2]
+rotate_y_deg = 88.0
+scale = [0.94, 0.96, 0.94]
+
+# 4. Six Revolved Fluted Classical Temple Columns Framing Inner Dais & North Approach (6)
+[[placements]]
+asset = "column_fluted_tall"
+translate = [-2.65, 0.0, -2.65]
+rotate_y_deg = 28.0
+scale = [1.0, 1.04, 1.0]
+
+[[placements]]
+asset = "column_fluted_broken"
+translate = [2.65, 0.0, -2.65]
+rotate_y_deg = -62.0
+scale = [1.0, 0.98, 1.0]
+tint = [0.96, 0.95, 0.91, 1.0]
+
+[[placements]]
+asset = "column_fluted_broken"
+translate = [-2.65, 0.0, 2.65]
+rotate_y_deg = 142.0
+scale = [0.98, 0.96, 0.98]
+
+[[placements]]
+asset = "column_fluted_tall"
+translate = [2.65, 0.0, 2.65]
+rotate_y_deg = -118.0
+scale = [1.02, 1.0, 1.02]
+tint = [0.99, 0.97, 0.93, 1.0]
+
+[[placements]]
+asset = "column_fluted_tall"
+translate = [-2.10, 0.0, -5.20]
+rotate_y_deg = 12.0
+scale = [0.92, 0.95, 0.92]
+
+[[placements]]
+asset = "column_fluted_broken"
+translate = [2.10, 0.0, -5.20]
+rotate_y_deg = 185.0
+scale = [0.94, 0.92, 0.94]
+
+# 5. Six Hollow Thin-Walled Terracotta Amphorae Beside Dais & Columns (6)
+[[placements]]
+asset = "amphora_tall"
+translate = [-1.85, 0.22, 1.55]
+rotate_y_deg = 32.0
+scale = [1.02, 1.02, 1.02]
+
+[[placements]]
+asset = "amphora_wide"
+translate = [-1.25, 0.22, 1.88]
+rotate_y_deg = -74.0
+scale = [0.94, 0.94, 0.94]
+tint = [0.95, 0.92, 0.88, 1.0]
+
+[[placements]]
+asset = "amphora_tall"
+translate = [1.75, 0.22, -1.65]
+rotate_y_deg = 148.0
+scale = [0.96, 0.98, 0.96]
+
+[[placements]]
+asset = "amphora_wide"
+translate = [2.25, 0.0, 3.45]
+rotate_y_deg = 44.0
+scale = [1.06, 1.02, 1.06]
+tint = [1.0, 0.95, 0.90, 1.0]
+
+[[placements]]
+asset = "amphora_tall"
+translate = [-2.35, 0.0, -3.55]
+rotate_y_deg = -125.0
+scale = [1.0, 0.94, 1.0]
+
+[[placements]]
+asset = "amphora_wide"
+translate = [1.15, 0.44, -1.05]
+rotate_y_deg = 88.0
+scale = [0.82, 0.84, 0.82]
+
+# 6. Four Carved Octagonal Stone Courtyard Lanterns with Emissive Cores (4)
+[[placements]]
+asset = "lantern_gate"
+translate = [-1.85, 0.0, 6.20]
+rotate_y_deg = 15.0
+
+[[placements]]
+asset = "lantern_gate"
+translate = [1.85, 0.0, 6.20]
+rotate_y_deg = -18.0
+tint = [0.97, 0.96, 0.93, 1.0]
+
+[[placements]]
+asset = "lantern_dais"
+translate = [-1.85, 0.22, -1.85]
+rotate_y_deg = 45.0
+
+[[placements]]
+asset = "lantern_dais"
+translate = [1.85, 0.22, 1.85]
+rotate_y_deg = -45.0
+tint = [0.98, 0.97, 0.94, 1.0]
+
+# 7. Fifteen Overgrown Courtyard & Perimeter Grove Trees (15)
+[[placements]]
+asset = "tree_gnarled"
+translate = [-9.4, 0.0, -8.8]
+rotate_y_deg = 22.0
+scale = [1.14, 1.18, 1.14]
+tint = [0.96, 1.0, 0.92, 1.0]
+
+[[placements]]
+asset = "tree_tall"
+translate = [-4.2, 0.0, -10.8]
+rotate_y_deg = 85.0
+scale = [1.18, 1.24, 1.18]
+tint = [0.92, 0.98, 0.90, 1.0]
+
+[[placements]]
+asset = "tree_windswept"
+translate = [4.8, 0.0, -10.4]
+rotate_y_deg = -35.0
+scale = [1.08, 1.10, 1.08]
+tint = [1.0, 0.96, 0.88, 1.0]
+
+[[placements]]
+asset = "tree_tall"
+translate = [9.8, 0.0, -8.4]
+rotate_y_deg = 140.0
+scale = [1.22, 1.26, 1.22]
+tint = [0.90, 0.97, 0.88, 1.0]
+
+[[placements]]
+asset = "tree_gnarled"
+translate = [10.6, 0.0, -2.2]
+rotate_y_deg = 58.0
+scale = [1.05, 1.08, 1.05]
+
+[[placements]]
+asset = "tree_windswept"
+translate = [10.4, 0.0, 4.4]
+rotate_y_deg = -112.0
+scale = [1.12, 1.12, 1.12]
+tint = [0.98, 0.95, 0.86, 1.0]
+
+[[placements]]
+asset = "tree_tall"
+translate = [8.8, 0.0, 9.6]
+rotate_y_deg = 12.0
+scale = [1.16, 1.20, 1.16]
+
+[[placements]]
+asset = "tree_gnarled"
+translate = [3.6, 0.0, 10.8]
+rotate_y_deg = 175.0
+scale = [1.02, 1.04, 1.02]
+tint = [0.94, 1.0, 0.90, 1.0]
+
+[[placements]]
+asset = "tree_windswept"
+translate = [-4.6, 0.0, 10.6]
+rotate_y_deg = 64.0
+scale = [1.10, 1.08, 1.10]
+
+[[placements]]
+asset = "tree_tall"
+translate = [-9.6, 0.0, 8.9]
+rotate_y_deg = -78.0
+scale = [1.20, 1.24, 1.20]
+tint = [0.90, 0.96, 0.89, 1.0]
+
+[[placements]]
+asset = "tree_gnarled"
+translate = [-10.8, 0.0, 2.8]
+rotate_y_deg = 126.0
+scale = [1.08, 1.10, 1.08]
+
+[[placements]]
+asset = "tree_windswept"
+translate = [-10.6, 0.0, -3.6]
+rotate_y_deg = -14.0
+scale = [1.04, 1.06, 1.04]
+tint = [0.99, 0.97, 0.89, 1.0]
+
+[[placements]]
+asset = "tree_windswept"
+translate = [-4.6, 0.0, -4.4]
+rotate_y_deg = 40.0
+scale = [0.88, 0.92, 0.88]
+tint = [1.0, 1.0, 0.92, 1.0]
+
+[[placements]]
+asset = "tree_gnarled"
+translate = [4.7, 0.0, -4.5]
+rotate_y_deg = -125.0
+scale = [0.84, 0.88, 0.84]
+tint = [0.95, 1.0, 0.90, 1.0]
+
+[[placements]]
+asset = "tree_gnarled"
+translate = [4.6, 0.0, 4.7]
+rotate_y_deg = 98.0
+scale = [0.90, 0.93, 0.90]
+tint = [0.98, 0.98, 0.88, 1.0]
+
+# 8. Forty-Eight Fractured Rubble Chunks, Fallen Drums & Debris Clusters (48)
+[[placements]]
+asset = "rubble_drum"
+translate = [-2.6, 0.0, -5.8]
+rotate_deg = [12.0, 28.0, 8.0]
+scale = [1.05, 0.96, 1.02]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-4.1, 0.0, -5.8]
+rotate_y_deg = 62.0
+scale = [1.10, 0.90, 1.00]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-3.1, 0.0, -6.9]
+rotate_y_deg = 142.0
+scale = [1.15, 1.05, 1.10]
+
+[[placements]]
+asset = "rubble_block"
+translate = [-5.4, 0.0, -2.7]
+rotate_y_deg = 35.0
+scale = [0.96, 1.02, 0.92]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-6.8, 0.0, -4.2]
+rotate_y_deg = 195.0
+scale = [1.22, 0.94, 1.15]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-5.9, 0.0, -1.8]
+rotate_y_deg = -44.0
+scale = [0.92, 0.88, 0.96]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [5.5, 0.0, -3.1]
+rotate_deg = [8.0, -68.0, 14.0]
+scale = [0.98, 1.04, 0.95]
+
+[[placements]]
+asset = "rubble_block"
+translate = [6.8, 0.0, -2.6]
+rotate_y_deg = 112.0
+scale = [1.08, 0.92, 1.05]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [5.9, 0.0, -4.4]
+rotate_y_deg = 16.0
+scale = [1.05, 0.98, 1.12]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [3.9, 0.0, -5.4]
+rotate_y_deg = -82.0
+scale = [1.12, 0.86, 1.04]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [2.6, 0.0, -6.8]
+rotate_y_deg = 78.0
+scale = [0.95, 1.10, 0.92]
+
+[[placements]]
+asset = "rubble_block"
+translate = [1.7, 0.0, -7.2]
+rotate_y_deg = -15.0
+scale = [1.02, 0.94, 1.08]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-1.9, 0.0, -7.4]
+rotate_y_deg = 46.0
+scale = [0.98, 0.84, 1.02]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [-5.6, 0.0, 3.8]
+rotate_deg = [10.0, 128.0, -6.0]
+scale = [1.04, 0.94, 1.00]
+
+[[placements]]
+asset = "rubble_block"
+translate = [-6.7, 0.0, 2.5]
+rotate_y_deg = 210.0
+scale = [1.12, 1.00, 1.04]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-5.4, 0.0, 5.2]
+rotate_y_deg = -32.0
+scale = [1.18, 0.96, 1.06]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-3.9, 0.0, 5.6]
+rotate_y_deg = 94.0
+scale = [1.06, 0.92, 0.98]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-2.8, 0.0, 6.9]
+rotate_y_deg = 164.0
+scale = [1.10, 1.08, 1.15]
+
+[[placements]]
+asset = "rubble_block"
+translate = [-1.2, 0.0, 7.2]
+rotate_y_deg = 52.0
+scale = [0.94, 0.88, 1.02]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [2.8, 0.0, 5.7]
+rotate_deg = [-8.0, 42.0, 12.0]
+scale = [0.96, 0.92, 1.02]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [4.3, 0.0, 6.7]
+rotate_y_deg = -118.0
+scale = [1.14, 0.95, 1.06]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [5.5, 0.0, 5.5]
+rotate_y_deg = 28.0
+scale = [1.20, 1.00, 1.10]
+
+[[placements]]
+asset = "rubble_block"
+translate = [6.9, 0.0, 4.5]
+rotate_y_deg = 148.0
+scale = [0.98, 1.06, 0.94]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [7.1, 0.0, 1.8]
+rotate_y_deg = -64.0
+scale = [1.08, 0.90, 1.14]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [7.3, 0.0, -1.6]
+rotate_y_deg = 12.0
+scale = [1.02, 0.88, 0.96]
+
+[[placements]]
+asset = "rubble_block"
+translate = [-7.3, 0.0, 1.7]
+rotate_y_deg = 84.0
+scale = [1.06, 0.96, 1.00]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-7.4, 0.0, -1.4]
+rotate_y_deg = -102.0
+scale = [1.15, 0.92, 1.08]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-1.9, 0.0, -2.9]
+rotate_y_deg = 44.0
+scale = [0.92, 0.86, 0.96]
+
+[[placements]]
+asset = "rubble_block"
+translate = [2.9, 0.0, -1.9]
+rotate_y_deg = 132.0
+scale = [0.88, 0.84, 0.92]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [2.1, 0.0, -3.2]
+rotate_deg = [14.0, 74.0, -10.0]
+scale = [0.84, 0.78, 0.84]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-3.1, 0.0, 2.2]
+rotate_y_deg = -26.0
+scale = [0.90, 0.80, 0.88]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-1.8, 0.0, 3.1]
+rotate_y_deg = 118.0
+scale = [0.98, 0.90, 0.94]
+
+[[placements]]
+asset = "rubble_block"
+translate = [3.2, 0.0, 2.9]
+rotate_y_deg = 66.0
+scale = [0.86, 0.82, 0.90]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-0.9, 0.44, 0.9]
+rotate_y_deg = -76.0
+scale = [0.74, 0.60, 0.68]
+
+[[placements]]
+asset = "rubble_block"
+translate = [0.2, 0.44, 0.1]
+rotate_y_deg = 18.0
+scale = [1.05, 0.92, 1.00]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [-0.6, 0.0, -4.5]
+rotate_y_deg = 14.0
+scale = [1.18, 0.76, 0.92]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [0.9, 0.0, 4.7]
+rotate_y_deg = 172.0
+scale = [1.12, 0.72, 0.96]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-4.4, 0.0, 0.6]
+rotate_y_deg = 88.0
+scale = [1.04, 0.92, 1.00]
+
+[[placements]]
+asset = "rubble_block"
+translate = [4.5, 0.0, -0.8]
+rotate_y_deg = -48.0
+scale = [0.94, 0.88, 0.98]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [-8.4, 0.0, -5.6]
+rotate_deg = [6.0, 35.0, 12.0]
+scale = [1.12, 1.02, 1.08]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [8.6, 0.0, 6.2]
+rotate_y_deg = -62.0
+scale = [1.16, 0.96, 1.04]
+
+[[placements]]
+asset = "rubble_block"
+translate = [8.5, 0.0, -5.4]
+rotate_y_deg = 122.0
+scale = [1.08, 1.02, 1.12]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-8.2, 0.0, 5.8]
+rotate_y_deg = 198.0
+scale = [1.24, 1.04, 1.18]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-3.6, 0.0, -1.6]
+rotate_y_deg = 22.0
+scale = [0.88, 0.82, 0.90]
+
+[[placements]]
+asset = "rubble_block"
+translate = [3.8, 0.0, 1.4]
+rotate_y_deg = -112.0
+scale = [0.92, 0.86, 0.90]
+
+[[placements]]
+asset = "rubble_slab"
+translate = [0.4, 0.0, -6.4]
+rotate_y_deg = 8.0
+scale = [1.22, 0.68, 0.88]
+
+[[placements]]
+asset = "rubble_shard"
+translate = [-0.5, 0.0, 6.4]
+rotate_y_deg = -38.0
+scale = [1.14, 0.78, 0.92]
+
+[[placements]]
+asset = "rubble_drum"
+translate = [-4.2, 0.0, 3.8]
+rotate_deg = [8.0, 56.0, -12.0]
+scale = [0.90, 0.86, 0.92]

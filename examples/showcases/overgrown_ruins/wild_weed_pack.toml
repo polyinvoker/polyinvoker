@@ -1,0 +1,246 @@
+# Procedural Showcase: Multi-Variant Wild Weed Pack (`duplicate` Arrays + `@node_name` Root Splitting)
+# Demonstrates multi-variant asset packaging into a single `.glb`:
+#   1. `duplicate` (`cumulative = true`) generates dense spiral broadleaf whorls, arched mugwort clumps,
+#      and tall golden seed-panicle stalks driven directly by `@copynum` and `@copyratio`.
+#   2. `modules/foliage_vertex_channels.toml` packs 4-channel botanical attributes (`R=AO`, `G=ecotype_spectrum`,
+#      `B=root_locked_wind_sway`, `A=panicle/vein_accent`) for foliage shaders.
+#   3. Primitive attribute `@node_name` (`"variant_0"`, `"variant_1"`, `"variant_2"`) automatically splits
+#      all 3 variants into distinct top-level named glTF nodes inside ONE multi-variant `.glb`.
+#
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/wild_weed_pack.toml \
+#     --out out/wild_weed_pack.glb \
+#     --render out/wild_weed_pack.png
+
+# ============================================================================
+# 1. Shared Arched Botanical Blade Template
+# ============================================================================
+
+[nodes.blade_base]
+op = "grid"
+size = [0.14, 0.72]
+rows = 6
+cols = 3
+orientation = "xy"
+
+[nodes.blade_arched]
+op = "attrib_expr"
+inputs = ["blade_base"]
+domain = "point"
+expr = """
+let h = clamp((@P.y + 0.36) / 0.72, 0.0, 1.0);
+let width_taper = sin(h * 3.14159) * (1.0 - 0.38 * h) + 0.10 * (1.0 - h);
+@P.x = @P.x * max(0.05, width_taper);
+@P.y = h * 0.72;
+@P.z = 0.22 * (h * h);
+@root_dist = h;
+"""
+
+# ============================================================================
+# 2. Variant 0: Low Broadleaf Rosette Clump (`ecotype G ~ 0.08..0.32`)
+# ============================================================================
+
+[nodes.rosette_blade]
+op = "transform"
+inputs = ["blade_arched"]
+rotate_deg = [42.0, 0.0, 0.0]
+scale = [1.25, 0.58, 1.0]
+
+[nodes.rosette_ring]
+op = "duplicate"
+inputs = ["rosette_blade"]
+count = 7
+rotate_deg = [0.0, 51.4285, 0.0]
+cumulative = true
+
+[nodes.rosette_varied]
+op = "attrib_expr"
+inputs = ["rosette_ring"]
+domain = "point"
+expr = """
+let h = clamp(@P.y / 0.45, 0.0, 1.0);
+@P.y = @P.y * (0.80 + 0.35 * sin(@copyratio * 3.14159));
+@root_dist = clamp(h * 0.65, 0.0, 1.0);
+"""
+
+[nodes.rosette_occ]
+op = "attrib_occlusion"
+inputs = ["rosette_varied"]
+samples = 14
+max_distance = 0.6
+compute_sky_occlusion = true
+
+[nodes.rosette_4ch]
+op = "subgraph"
+path = "../../modules/foliage_vertex_channels.toml"
+inputs = ["rosette_occ"]
+args = { ecotype_base = 0.06, ecotype_span = 0.26, wind_scale = 0.55, height_scale = 0.50 }
+
+[nodes.rosette_mat]
+op = "attrib_create"
+inputs = ["rosette_4ch"]
+domain = "primitive"
+name = "material"
+value = "foliage_weed"
+
+[nodes.variant_0]
+op = "attrib_create"
+inputs = ["rosette_mat"]
+domain = "primitive"
+name = "node_name"
+value = "variant_0"
+
+# ============================================================================
+# 3. Variant 1: Windswept Olive/Sage Mugwort Tuft (`ecotype G ~ 0.28..0.62`)
+# ============================================================================
+
+[nodes.mugwort_blade]
+op = "transform"
+inputs = ["blade_arched"]
+rotate_deg = [18.0, 0.0, 0.0]
+scale = [0.85, 1.18, 1.0]
+
+[nodes.mugwort_whorl]
+op = "duplicate"
+inputs = ["mugwort_blade"]
+count = 9
+rotate_deg = [0.0, 40.0, 0.0]
+scale = [0.98, 0.99, 0.98]
+cumulative = true
+
+[nodes.mugwort_curved]
+op = "attrib_expr"
+inputs = ["mugwort_whorl"]
+domain = "point"
+expr = """
+let sway = pow(clamp(@root_dist, 0.0, 1.0), 1.8) * 0.14;
+@P.x = @P.x + sway * cos(@copynum * 2.1);
+@P.z = @P.z + sway * sin(@copynum * 1.7);
+"""
+
+[nodes.mugwort_occ]
+op = "attrib_occlusion"
+inputs = ["mugwort_curved"]
+samples = 14
+max_distance = 0.8
+compute_sky_occlusion = true
+
+[nodes.mugwort_4ch]
+op = "subgraph"
+path = "../../modules/foliage_vertex_channels.toml"
+inputs = ["mugwort_occ"]
+args = { ecotype_base = 0.28, ecotype_span = 0.36, wind_scale = 0.85, height_scale = 0.95 }
+
+[nodes.mugwort_mat]
+op = "attrib_create"
+inputs = ["mugwort_4ch"]
+domain = "primitive"
+name = "material"
+value = "foliage_weed"
+
+[nodes.variant_1]
+op = "attrib_create"
+inputs = ["mugwort_mat"]
+domain = "primitive"
+name = "node_name"
+value = "variant_1"
+
+# ============================================================================
+# 4. Variant 2: Tall Golden Seed-Panicle Stalks (`ecotype G ~ 0.58..0.95`)
+# ============================================================================
+
+[nodes.stalk_spine]
+op = "curve"
+mode = "catmull_rom"
+points = [
+    [0.0, 0.0, 0.0],
+    [0.03, 0.42, 0.02],
+    [0.08, 0.92, 0.07],
+    [0.14, 1.32, 0.14]
+]
+samples = 10
+
+[nodes.stalk_mesh]
+op = "sweep"
+inputs = ["stalk_spine"]
+radius = 0.015
+sides = 5
+scale_start = 1.0
+scale_end = 0.25
+caps = true
+material = "foliage_weed"
+
+[nodes.panicle_tuft]
+op = "sphere"
+radius = 0.045
+center = [0.14, 1.32, 0.14]
+subdivisions = 1
+
+[nodes.panicle_stretched]
+op = "transform"
+inputs = ["panicle_tuft"]
+scale = [0.75, 2.4, 0.75]
+pivot = [0.14, 1.32, 0.14]
+
+[nodes.panicle_mat]
+op = "attrib_create"
+inputs = ["panicle_stretched"]
+domain = "primitive"
+name = "material"
+value = "foliage_weed"
+
+[nodes.single_panicle_culm]
+op = "merge"
+inputs = ["stalk_mesh", "panicle_mat"]
+
+[nodes.culm_clump]
+op = "duplicate"
+inputs = ["single_panicle_culm"]
+count = 6
+rotate_deg = [4.0, 60.0, 0.0]
+translate = [0.03, 0.0, 0.0]
+cumulative = true
+
+[nodes.culm_tagged]
+op = "attrib_expr"
+inputs = ["culm_clump"]
+domain = "point"
+expr = """
+@root_dist = clamp(@P.y / 1.45, 0.0, 1.0);
+"""
+
+[nodes.culm_occ]
+op = "attrib_occlusion"
+inputs = ["culm_tagged"]
+samples = 14
+max_distance = 0.9
+compute_sky_occlusion = true
+
+[nodes.culm_4ch]
+op = "subgraph"
+path = "../../modules/foliage_vertex_channels.toml"
+inputs = ["culm_occ"]
+args = { ecotype_base = 0.56, ecotype_span = 0.42, wind_scale = 0.96, height_scale = 1.45, accent_base = 0.35, accent_span = 0.65 }
+
+[nodes.variant_2]
+op = "attrib_create"
+inputs = ["culm_4ch"]
+domain = "primitive"
+name = "node_name"
+value = "variant_2"
+
+# ============================================================================
+# 5. Packaged Multi-Variant Root Output
+# ============================================================================
+
+[nodes.weed_pack]
+op = "merge"
+inputs = ["variant_0", "variant_1", "variant_2"]
+
+[output]
+target = "weed_pack"
+assertions = [
+    "has_nan == false",
+    "prim_count > 100",
+    "bbox.max.y > 1.2"
+]

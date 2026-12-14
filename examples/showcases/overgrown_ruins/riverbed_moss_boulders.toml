@@ -1,0 +1,246 @@
+# Procedural Showcase: Undulating Mossy Riverbed with 96+ Packed Instanced Boulders & Fallen Logs
+# Validates scatter + ray_project + copy_to_points (pack_instances = true) -> shared-mesh multi-node .glb!
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/riverbed_moss_boulders.toml --out out/riverbed_moss_boulders.glb --render out/riverbed_moss_boulders.png
+
+# 1. Undulating 16m x 16m riverbed terrain (channel carved along Z, rocky banks on +-X)
+[nodes.bed_grid]
+op = "grid"
+size = [16.0, 16.0]
+rows = 44
+cols = 44
+
+[nodes.bed_channel]
+op = "attrib_expr"
+inputs = ["bed_grid"]
+domain = "point"
+expr = """
+let bank = smoothstep(1.2, 6.8, abs(@P.x + 0.9 * sin(@P.z * 0.35)));
+@P.y = bank * 1.15 - 0.25;
+@boulder_density = 0.25 + 0.75 * smoothstep(0.2, 4.5, abs(@P.x));
+"""
+
+[nodes.bed_displaced]
+op = "attrib_noise"
+inputs = ["bed_channel"]
+domain = "point"
+name = "P"
+noise_type = "fbm"
+frequency = 0.38
+octaves = 4
+amplitude = 0.42
+seed = 19
+
+[nodes.bed_mat]
+op = "attrib_create"
+inputs = ["bed_displaced"]
+domain = "primitive"
+name = "material"
+value = "ground"
+
+[nodes.bed_measured]
+op = "measure"
+inputs = ["bed_mat"]
+
+[nodes.bed_occluded]
+op = "attrib_occlusion"
+inputs = ["bed_measured"]
+samples = 16
+max_distance = 2.2
+compute_sky_occlusion = false
+
+[nodes.riverbed]
+op = "attrib_expr"
+inputs = ["bed_occluded"]
+domain = "point"
+expr = """
+let r = clamp(@ao * 0.9, 0.0, 1.0);
+let b = clamp(max(0.0, @curvature) * 0.8, 0.0, 1.0);
+let a = clamp(smoothstep(-0.2, 0.85, @P.y) * 0.65, 0.0, 1.0);
+@Cd = vec4(r, 0.0, b, a);
+"""
+
+# 2. Shared Prototype A: Organic Ridge-Noise River Cobblestone / Boulder (material = "concrete")
+[nodes.boulder_sphere]
+op = "sphere"
+kind = "icosphere"
+radius = 0.48
+subdivisions = 2
+
+[nodes.boulder_squashed]
+op = "transform"
+inputs = ["boulder_sphere"]
+scale = [1.18, 0.72, 0.96]
+
+[nodes.boulder_noisy]
+op = "attrib_noise"
+inputs = ["boulder_squashed"]
+domain = "point"
+name = "P"
+noise_type = "ridge"
+frequency = 1.9
+octaves = 3
+amplitude = 0.13
+bias = -0.05
+seed = 503
+
+[nodes.boulder_mat]
+op = "attrib_create"
+inputs = ["boulder_noisy"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.boulder_measured]
+op = "measure"
+inputs = ["boulder_mat"]
+
+[nodes.boulder_proto]
+op = "attrib_expr"
+inputs = ["boulder_measured"]
+domain = "point"
+expr = """
+let underside = clamp(smoothstep(0.05, -0.32, @P.y), 0.0, 1.0);
+let wear = clamp(max(0.0, @curvature) * 1.1, 0.0, 1.0);
+let moss_skirt = clamp(smoothstep(0.08, -0.28, @P.y) * 0.75, 0.0, 1.0);
+@Cd = vec4(underside * 0.75, clamp((1.0 - abs(@N.y)) * 0.22, 0.0, 1.0), wear, moss_skirt);
+"""
+
+# 3. Shared Prototype B: Bent Weathered Fallen Driftwood Log (material = "bark")
+[nodes.log_backbone]
+op = "curve"
+mode = "catmull_rom"
+points = [
+    [-1.45, 0.04, -0.10],
+    [-0.45, 0.11,  0.08],
+    [ 0.55, 0.08, -0.06],
+    [ 1.45, 0.02,  0.12]
+]
+samples = 18
+
+[nodes.log_swept]
+op = "sweep"
+inputs = ["log_backbone"]
+radius = 0.19
+sides = 10
+scale_start = 1.15
+scale_end = 0.62
+twist_deg = 45.0
+caps = true
+material = "bark"
+
+[nodes.log_bark_noise]
+op = "attrib_noise"
+inputs = ["log_swept"]
+domain = "point"
+name = "P"
+noise_type = "ridge"
+frequency = [2.2, 6.0, 6.0]
+octaves = 2
+amplitude = 0.024
+bias = -0.01
+seed = 907
+
+[nodes.log_measured]
+op = "measure"
+inputs = ["log_bark_noise"]
+
+[nodes.log_proto]
+op = "attrib_expr"
+inputs = ["log_measured"]
+domain = "point"
+expr = """
+let belly = clamp(smoothstep(0.05, -0.16, @P.y), 0.0, 1.0);
+let bark_ridge = clamp(max(0.0, @curvature) * 0.9, 0.0, 1.0);
+let moss = clamp(smoothstep(0.02, 0.18, @P.y) * 0.45, 0.0, 1.0);
+@Cd = vec4(belly * 0.7, 0.15, bark_ridge, moss);
+"""
+
+# 4. Scatter 86 boulders + lift + BVH ray_project onto riverbed + packed instancing
+[nodes.boulder_pts_raw]
+op = "scatter"
+inputs = ["riverbed"]
+count = 86
+density_attrib = "boulder_density"
+relax_iterations = 6
+seed = 42
+
+[nodes.boulder_pts_lifted]
+op = "transform"
+inputs = ["boulder_pts_raw"]
+translate = [0.0, 3.0, 0.0]
+
+[nodes.boulder_pts_snapped]
+op = "ray_project"
+inputs = ["boulder_pts_lifted", "riverbed"]
+direction = [0.0, -1.0, 0.0]
+offset = -0.05
+align_normal = true
+
+[nodes.boulder_pts_varied]
+op = "attrib_expr"
+inputs = ["boulder_pts_snapped"]
+domain = "point"
+expr = """
+@pscale = 0.42 + 1.05 * pow(hash(@ptnum, 13.0), 1.7);
+let yaw = hash(@ptnum, 37.0) * TAU;
+@up = vec3(cos(yaw), 0.15, sin(yaw));
+"""
+
+[nodes.boulders_instanced]
+op = "copy_to_points"
+inputs = ["boulder_proto", "boulder_pts_varied"]
+align_to_normal = true
+pack_instances = true
+
+# 5. Scatter 10 fallen driftwood logs + BVH ray_project + packed instancing
+[nodes.log_pts_raw]
+op = "scatter"
+inputs = ["riverbed"]
+count = 10
+relax_iterations = 8
+seed = 2026
+
+[nodes.log_pts_lifted]
+op = "transform"
+inputs = ["log_pts_raw"]
+translate = [0.0, 3.0, 0.0]
+
+[nodes.log_pts_snapped]
+op = "ray_project"
+inputs = ["log_pts_lifted", "riverbed"]
+direction = [0.0, -1.0, 0.0]
+offset = 0.08
+align_normal = true
+
+[nodes.log_pts_varied]
+op = "attrib_expr"
+inputs = ["log_pts_snapped"]
+domain = "point"
+expr = """
+@pscale = 0.72 + 0.55 * hash(@ptnum, 71.0);
+let yaw = hash(@ptnum, 101.0) * TAU;
+@up = vec3(cos(yaw), 0.0, sin(yaw));
+"""
+
+[nodes.logs_instanced]
+op = "copy_to_points"
+inputs = ["log_proto", "log_pts_varied"]
+align_to_normal = true
+pack_instances = true
+
+# 6. Merge terrain + 86 boulder instances + 10 log instances (96 instances sharing 2 prototype GltfMeshes!)
+[nodes.riverbed_scene]
+op = "merge"
+inputs = ["riverbed", "boulders_instanced", "logs_instanced"]
+
+[output]
+target = "riverbed_scene"
+assertions = [
+    "instance_count == 96",
+    "prototype_count == 2",
+    "connected_components == 1",
+    "is_manifold == true",
+    "has_nan == false",
+    "degenerate_faces == 0"
+]

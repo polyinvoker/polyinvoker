@@ -1,0 +1,297 @@
+# Procedural Showcase: Colonized Botanical Tree with `@root_dist`/`@branch_depth` Propagation & Crown-Occluded Leaf Sprays
+# Demonstrates the complete organic botanical tree pipeline end-to-end:
+#   1. `space_colonization` grows a gnarled courtyard tree around a ruined concrete curb obstacle
+#      with Murray's Law pipe radii, automatically emitting `@root_dist` (`0.0..1.0`), `@branch_depth`,
+#      and the `branch_twigs` outer twig group.
+#   2. `sweep` generically inherits `@root_dist`, `@branch_depth`, and `branch_twigs` directly onto
+#      every station ring vertex of the watertight bark mesh.
+#   3. `scatter(group = "branch_twigs")` scatters leaf attachment frames exclusively along outer twigs
+#      while barycentrically interpolating `@root_dist` onto every spawn point.
+#   4. Multi-prototype `copy_to_points` mixes 2 distinct 3-blade leaf spray clusters onto the twig
+#      points, automatically carrying `@root_dist` into the copied foliage vertices.
+#   5. Dual-input `attrib_occlusion` (`inputs = ["foliage_raw", "bark_and_curb"]`, `compute_contact_dist = true`)
+#      darkens inner shaded crown cores relative to woody bark without merging bark polygons into foliage,
+#      then feeds `modules/foliage_vertex_channels.toml` (`COLOR_0.r` = crown shadow, `g` = young shoot, `b` = root-locked wind sway).
+#   6. `points_to_markers` emits the `tree_canopy_bus` crown anchor at the highest `branch_tips` node.
+#
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/colonized_foliage_tree.toml \
+#     --out out/colonized_foliage_tree.glb \
+#     --render out/colonized_foliage_tree.png
+
+# ============================================================================
+# 1. Fractured Courtyard Planter Curb & Soil Bed
+# ============================================================================
+
+[nodes.plinth_slab]
+op = "box"
+size = [3.6, 0.24, 3.6]
+center = [0.0, 0.12, 0.0]
+
+[nodes.plinth_mat]
+op = "attrib_create"
+inputs = ["plinth_slab"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.curb_rim_raw]
+op = "box"
+size = [2.6, 0.48, 0.42]
+center = [-0.85, 0.36, 0.95]
+
+[nodes.curb_rim_rot]
+op = "transform"
+inputs = ["curb_rim_raw"]
+rotate_deg = [6.0, 22.0, -8.0]
+pivot = [-0.85, 0.36, 0.95]
+
+[nodes.curb_rim_mat]
+op = "attrib_create"
+inputs = ["curb_rim_rot"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.plinth_merged]
+op = "merge"
+inputs = ["plinth_mat", "curb_rim_mat"]
+
+[nodes.plinth_subdiv]
+op = "subdivide"
+inputs = ["plinth_merged"]
+mode = "linear"
+iterations = 2
+
+[nodes.plinth_weathered]
+op = "subgraph"
+path = "../../modules/weathering_vertex_channels.toml"
+inputs = ["plinth_subdiv"]
+args = { ao_samples = 18, ao_distance = 1.6, blur_iterations = 2 }
+
+# ============================================================================
+# 2. Space Colonization Trunk & Crown Skeleton (`avoid` Obstacle + Murray's Law)
+# ============================================================================
+
+[nodes.seed_grid]
+op = "grid"
+size = [0.10, 0.10]
+rows = 2
+cols = 2
+center = [0.0, 0.18, 0.0]
+
+[nodes.seed_pts]
+op = "scatter"
+inputs = ["seed_grid"]
+count = 1
+seed = 7
+relax_iterations = 0
+
+[nodes.seed_oriented]
+op = "attrib_expr"
+inputs = ["seed_pts"]
+domain = "point"
+expr = """
+@P = vec3(0.0, 0.18, 0.0);
+@N = vec3(0.0, 1.0, 0.0);
+"""
+
+[nodes.canopy_sphere_raw]
+op = "sphere"
+radius = 2.05
+center = [0.12, 3.25, -0.05]
+subdivisions = 2
+
+[nodes.canopy_sphere_warped]
+op = "attrib_expr"
+inputs = ["canopy_sphere_raw"]
+domain = "point"
+expr = """
+@P.y = 3.25 + (@P.y - 3.25) * 0.72 + sin(@P.x * 1.4 + @P.z * 1.1) * 0.28;
+"""
+
+[nodes.canopy_attractors]
+op = "scatter"
+inputs = ["canopy_sphere_warped"]
+count = 260
+relax_iterations = 2
+seed = 91
+
+[nodes.tree_skeleton]
+op = "space_colonization"
+inputs = ["seed_oriented", "canopy_attractors", "plinth_subdiv"]
+iterations = 52
+step_size = 0.20
+influence_radius = 2.20
+kill_distance = 0.34
+inertia = 0.42
+tropism = [0.02, 0.08, -0.01]
+gnarl_amplitude = 0.18
+gnarl_frequency = 0.75
+seed = 123
+murray_exponent = 2.35
+tip_radius = 0.024
+max_radius = 0.24
+basal_flare = 0.45
+obstacle_mode = "avoid"
+obstacle_clearance = 0.06
+smooth_iterations = 2
+taper_tips = true
+
+# ============================================================================
+# 3. Watertight Bark Sweep Inheriting `@root_dist`, `@branch_depth`, and `branch_twigs`
+# ============================================================================
+
+[nodes.bark_swept]
+op = "sweep"
+inputs = ["tree_skeleton"]
+radius = 1.0
+sides = 8
+caps = true
+material = "bark"
+
+[nodes.bark_weathered]
+op = "subgraph"
+path = "../../modules/weathering_vertex_channels.toml"
+inputs = ["bark_swept"]
+args = { ao_samples = 18, ao_distance = 1.4, blur_iterations = 1 }
+
+# Scatter foliage anchor points exclusively along fine outer `branch_twigs`!
+[nodes.twig_leaf_pts_raw]
+op = "scatter"
+inputs = ["bark_swept"]
+group = "branch_twigs"
+count = 300
+relax_iterations = 2
+seed = 505
+
+[nodes.twig_leaf_pts]
+op = "attrib_expr"
+inputs = ["twig_leaf_pts_raw"]
+domain = "point"
+expr = """
+let jx = (hash(@ptnum * 13 + 1) - 0.5) * 0.65;
+let jy = (hash(@ptnum * 17 + 3) - 0.25) * 0.45;
+let jz = (hash(@ptnum * 23 + 7) - 0.5) * 0.65;
+@N = normalize(vec3(@N.x + jx, max(0.25, @N.y + jy), @N.z + jz));
+@pscale = 0.75 + 0.55 * hash(@ptnum * 31 + 11);
+"""
+
+# ============================================================================
+# 4. Two Botanical 3-Blade Foliage Spray Prototypes + Multi-Prototype Copy
+# ============================================================================
+
+[nodes.blade_grid]
+op = "grid"
+size = [0.22, 0.36]
+rows = 4
+cols = 3
+orientation = "xz"
+
+[nodes.blade_shaped]
+op = "attrib_expr"
+inputs = ["blade_grid"]
+domain = "point"
+expr = """
+let u = @P.x / 0.11;
+let v = (@P.z + 0.18) / 0.36;
+let taper = sin(clamp(v, 0.0, 1.0) * 3.14159) * (1.0 - 0.28 * v);
+@P.x = @P.x * max(0.06, taper);
+@P.y = 0.04 * sin(v * 3.14159) - 0.03 * (v * v) + 0.018 * abs(u);
+@P.z = v * 0.36;
+"""
+
+[nodes.blade_tilted]
+op = "transform"
+inputs = ["blade_shaped"]
+rotate_deg = [22.0, 0.0, 0.0]
+
+[nodes.spray_proto_a_raw]
+op = "duplicate"
+inputs = ["blade_tilted"]
+count = 3
+rotate_deg = [0.0, 120.0, 0.0]
+scale = [1.0, 1.0, 1.0]
+cumulative = true
+
+[nodes.spray_proto_a]
+op = "attrib_create"
+inputs = ["spray_proto_a_raw"]
+domain = "primitive"
+name = "material"
+value = "foliage_ivy"
+
+[nodes.blade_tilted_b]
+op = "transform"
+inputs = ["blade_shaped"]
+rotate_deg = [34.0, 15.0, 10.0]
+scale = [0.85, 0.85, 0.90]
+
+[nodes.spray_proto_b_raw]
+op = "duplicate"
+inputs = ["blade_tilted_b"]
+count = 4
+rotate_deg = [0.0, 90.0, 0.0]
+scale = [0.96, 0.96, 0.96]
+cumulative = true
+
+[nodes.spray_proto_b]
+op = "attrib_create"
+inputs = ["spray_proto_b_raw"]
+domain = "primitive"
+name = "material"
+value = "foliage_ivy"
+
+[nodes.leaves_merged]
+op = "copy_to_points"
+inputs = ["spray_proto_a", "spray_proto_b", "twig_leaf_pts"]
+align_to_normal = true
+pack_instances = false
+seed = 808
+
+# Dual-input occlusion against trunk/bark/plinth so inner crown leaves darken cleanly
+[nodes.wood_and_plinth]
+op = "merge"
+inputs = ["bark_swept", "plinth_subdiv"]
+
+[nodes.leaves_occluded]
+op = "attrib_occlusion"
+inputs = ["leaves_merged", "wood_and_plinth"]
+samples = 18
+max_distance = 1.8
+bias = 0.008
+compute_sky_occlusion = true
+compute_contact_dist = true
+
+[nodes.leaves_4ch]
+op = "subgraph"
+path = "../../modules/foliage_vertex_channels.toml"
+inputs = ["leaves_occluded"]
+args = { ecotype_base = 0.16, ecotype_span = 0.80, ao_boost = 0.95, wind_scale = 0.92, use_contact_dist = 1.0, contact_max_dist = 0.45 }
+
+# ============================================================================
+# 5. Crown Anchor Marker & Final Tree Assembly
+# ============================================================================
+
+[nodes.canopy_marker]
+op = "points_to_markers"
+inputs = ["tree_skeleton"]
+prefix = "tree_canopy_bus"
+numbered = false
+group = "branch_tips"
+max_points = 1
+pick_highest_y = true
+orient_mode = "upright"
+
+[nodes.final_colonized_tree]
+op = "merge"
+inputs = ["plinth_weathered", "bark_weathered", "leaves_4ch", "canopy_marker"]
+
+[output]
+target = "final_colonized_tree"
+assertions = [
+    "has_nan == false",
+    "prim_count > 1500",
+    "marker_count == 1",
+    "bbox.max.y > 3.5"
+]

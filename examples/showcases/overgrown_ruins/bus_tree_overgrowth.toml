@@ -1,0 +1,595 @@
+# Procedural Showcase: Ancient Tree Lifting Tilted Transit Bus
+# Demonstrates end-to-end botanical, weathering, and anchor-marker capabilities:
+#   1. `space_colonization` (`obstacle_mode = "avoid"` + Murray's Law pipe radii) growing a ~9 m tall,
+#      ~2.5 m basal-diameter ancient tree from a breached asphalt street crack, wrapping gnarled `bark`
+#      boughs around a hollowed, canted transit bus (~3 m above street level) without piercing its hull.
+#   2. `space_colonization` (`obstacle_mode = "cling"`) growing a climbable vine lattice (`@extra_climb = "vine"`
+#      -> generic GltfNode `extras: {"climb": "vine"}`) up the root buttress to the bus doorway.
+#   3. `subgraph` (`path = "../../modules/weathering_vertex_channels.toml"`) encapsulating the 5-node 4-channel `COLOR_0`
+#      physical weathering pipeline into a single parameterized module call.
+#   4. `points_to_markers` emitting meshless anchor empty nodes (`tree_canopy_bus` at the 9 m crown apex,
+#      `ivy_seed_0..3` aligned with local `-Y` into curb/root walls, and `interior_anchor` inside the bus),
+#      exported simultaneously to `.glb` and lightweight OpenUSD `.usda`.
+#
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/bus_tree_overgrowth.toml \
+#     --out out/bus_tree_overgrowth.glb \
+#     --out out/bus_tree_overgrowth.usda \
+#     --render out/bus_tree_overgrowth.png
+
+# ============================================================================
+# 1. Breached Boulevard Asphalt Roadway, Curb & SDF Root-Heave Soil Mound
+# ============================================================================
+
+[nodes.road_slab_raw]
+op = "box"
+size = [8.40, 0.26, 10.60]
+center = [0.0, 0.13, 0.0]
+
+[nodes.road_slab_mat]
+op = "attrib_create"
+inputs = ["road_slab_raw"]
+domain = "primitive"
+name = "material"
+value = "asphalt"
+
+[nodes.curb_west_raw]
+op = "box"
+size = [1.45, 0.40, 10.60]
+center = [-4.65, 0.20, 0.0]
+
+[nodes.curb_west_mat]
+op = "attrib_create"
+inputs = ["curb_west_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.street_blank]
+op = "merge"
+inputs = ["road_slab_mat", "curb_west_mat"]
+
+[nodes.fissure_cutter_sphere]
+op = "sphere"
+radius = 1.75
+center = [0.0, 0.20, 0.0]
+subdivisions = 3
+
+[nodes.fissure_cutter_scaled]
+op = "transform"
+inputs = ["fissure_cutter_sphere"]
+scale = [1.15, 0.65, 1.45]
+
+[nodes.fissure_cutter]
+op = "attrib_noise"
+inputs = ["fissure_cutter_scaled"]
+domain = "point"
+name = "P"
+frequency = 1.4
+amplitude = 0.28
+seed = 404
+
+[nodes.street_breached_raw]
+op = "boolean"
+inputs = ["street_blank", "fissure_cutter"]
+mode = "subtract"
+cut_material = "concrete"
+crease_angle_deg = 38.0
+
+[nodes.street_breached]
+op = "subdivide"
+inputs = ["street_breached_raw"]
+mode = "linear"
+iterations = 2
+
+# Exposed rusted road-mesh rebar sprouting from the fractured asphalt/concrete fissure rim
+[nodes.road_rebar_curve]
+op = "curve"
+mode = "catmull_rom"
+points = [
+    [0.0, -0.06, 0.0],
+    [0.0, 0.12, 0.0],
+    [0.02, 0.24, 0.05],
+    [0.04, 0.34, 0.12]
+]
+samples = 8
+
+[nodes.road_rebar_swept]
+op = "sweep"
+inputs = ["road_rebar_curve"]
+radius = 0.014
+sides = 6
+scale_end = 0.80
+material = "rust"
+
+[nodes.road_rebar_proto]
+op = "attrib_create"
+inputs = ["road_rebar_swept"]
+domain = "primitive"
+name = "extra_nocollide"
+value = 1
+
+[nodes.road_rebar_pts_raw]
+op = "scatter"
+inputs = ["street_breached"]
+group = "boolean_cut"
+count = 14
+relax_iterations = 2
+seed = 12
+
+[nodes.road_rebar_pts]
+op = "attrib_expr"
+inputs = ["road_rebar_pts_raw"]
+domain = "point"
+expr = """
+@P.y = max(@P.y, 0.14);
+@N = normalize(vec3(@N.x, max(@N.y, 0.12), @N.z));
+"""
+
+[nodes.road_rebar]
+op = "copy_to_points"
+inputs = ["road_rebar_proto", "road_rebar_pts"]
+align_to_normal = true
+pack_instances = false
+
+# Upturned humus/soil & broken concrete heave mound erupting around the 2.5 m trunk collar
+[nodes.mound_lobe_1]
+op = "sphere"
+radius = 1.72
+center = [0.0, 0.12, 0.0]
+subdivisions = 2
+
+[nodes.mound_lobe_1_flat]
+op = "transform"
+inputs = ["mound_lobe_1"]
+scale = [1.38, 0.52, 1.52]
+
+[nodes.mound_lobe_2]
+op = "box"
+size = [1.65, 0.58, 1.35]
+center = [-1.15, 0.22, 0.85]
+
+[nodes.mound_lobe_2_rot]
+op = "transform"
+inputs = ["mound_lobe_2"]
+rotate_deg = [18.0, 26.0, -16.0]
+pivot = [-1.15, 0.22, 0.85]
+
+[nodes.mound_lobe_3]
+op = "box"
+size = [1.55, 0.54, 1.25]
+center = [1.18, 0.20, -0.92]
+
+[nodes.mound_lobe_3_rot]
+op = "transform"
+inputs = ["mound_lobe_3"]
+rotate_deg = [-16.0, -32.0, 19.0]
+pivot = [1.18, 0.20, -0.92]
+
+[nodes.soil_heave_inputs]
+op = "merge"
+inputs = ["mound_lobe_1_flat", "mound_lobe_2_rot", "mound_lobe_3_rot"]
+
+[nodes.root_soil_mound]
+op = "sdf_remesh"
+inputs = ["soil_heave_inputs"]
+voxel_size = 0.085
+blend_radius = 0.30
+noise_amplitude = 0.048
+noise_frequency = 1.85
+noise_seed = 63
+ground_clip_y = 0.0
+skirt_height = 0.58
+material = "ground"
+crease_angle_deg = 50.0
+
+# ============================================================================
+# 2. Hollowed Ruined Transit Bus Tilted & Lifted ~3.1 m Above Boulevard
+# ============================================================================
+
+[nodes.bus_hull_raw]
+op = "box"
+size = [2.42, 2.22, 7.30]
+center = [0.0, 1.36, 0.0]
+
+[nodes.bus_roof_raw]
+op = "box"
+size = [2.16, 0.22, 6.96]
+center = [0.0, 2.52, 0.0]
+
+[nodes.bus_painted_shell]
+op = "attrib_create"
+inputs = ["bus_body_merged"]
+domain = "primitive"
+name = "material"
+value = "painted_rust"
+
+[nodes.bus_body_merged]
+op = "merge"
+inputs = ["bus_hull_raw", "bus_roof_raw"]
+
+[nodes.bus_chassis_raw]
+op = "box"
+size = [2.48, 0.34, 7.52]
+center = [0.0, 0.34, 0.0]
+
+[nodes.bus_axle_front_raw]
+op = "cylinder"
+radius = 0.42
+height = 2.58
+center = [0.0, 0.34, 2.15]
+segments = 16
+
+[nodes.bus_axle_front]
+op = "transform"
+inputs = ["bus_axle_front_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+pivot = [0.0, 0.34, 2.15]
+
+[nodes.bus_axle_rear_raw]
+op = "cylinder"
+radius = 0.42
+height = 2.58
+center = [0.0, 0.34, -2.15]
+segments = 16
+
+[nodes.bus_axle_rear]
+op = "transform"
+inputs = ["bus_axle_rear_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+pivot = [0.0, 0.34, -2.15]
+
+[nodes.bus_undercarriage_merged]
+op = "merge"
+inputs = ["bus_chassis_raw", "bus_axle_front", "bus_axle_rear"]
+
+[nodes.bus_undercarriage]
+op = "attrib_create"
+inputs = ["bus_undercarriage_merged"]
+domain = "primitive"
+name = "material"
+value = "rust"
+
+[nodes.bus_solid_multi]
+op = "merge"
+inputs = ["bus_painted_shell", "bus_undercarriage"]
+
+# Carve hollow passenger cabin + real open side windows, windshield, and side door
+[nodes.bus_cabin_void]
+op = "box"
+size = [2.08, 1.78, 6.84]
+center = [0.0, 1.46, 0.0]
+
+[nodes.bus_win_bay_1]
+op = "box"
+size = [3.00, 0.92, 1.28]
+center = [0.0, 1.76, 2.10]
+
+[nodes.bus_win_bay_2]
+op = "box"
+size = [3.00, 0.92, 1.28]
+center = [0.0, 1.76, 0.55]
+
+[nodes.bus_win_bay_3]
+op = "box"
+size = [3.00, 0.92, 1.28]
+center = [0.0, 1.76, -1.00]
+
+[nodes.bus_win_bay_4]
+op = "box"
+size = [3.00, 0.92, 1.22]
+center = [0.0, 1.76, -2.50]
+
+[nodes.bus_windshields]
+op = "box"
+size = [1.88, 0.96, 8.00]
+center = [0.0, 1.78, 0.0]
+
+[nodes.bus_door_open]
+op = "box"
+size = [1.60, 1.68, 0.98]
+center = [0.95, 1.38, 2.95]
+
+[nodes.bus_voids]
+op = "merge"
+inputs = [
+    "bus_cabin_void",
+    "bus_win_bay_1",
+    "bus_win_bay_2",
+    "bus_win_bay_3",
+    "bus_win_bay_4",
+    "bus_windshields",
+    "bus_door_open"
+]
+
+[nodes.bus_hollow_raw]
+op = "boolean"
+inputs = ["bus_solid_multi", "bus_voids"]
+mode = "subtract"
+cut_material = "rust"
+crease_angle_deg = 38.0
+
+[nodes.bus_hollow_subdiv]
+op = "subdivide"
+inputs = ["bus_hollow_raw"]
+mode = "linear"
+iterations = 2
+
+# Lift bus ~3 m off the cracked street and tilt dramatically as cradled by the ancient tree
+[nodes.tilted_bus]
+op = "transform"
+inputs = ["bus_hollow_subdiv"]
+rotate_deg = [16.0, -14.0, 21.0]
+translate = [0.18, 2.72, 0.08]
+pivot = [0.0, 1.20, 0.0]
+
+# Closed solid obstacle hull matching the tilted bus pose for `space_colonization` BVH deflection
+[nodes.bus_obstacle_box]
+op = "box"
+size = [2.40, 2.34, 7.36]
+center = [0.0, 1.38, 0.0]
+
+[nodes.bus_obstacle]
+op = "transform"
+inputs = ["bus_obstacle_box"]
+rotate_deg = [16.0, -14.0, 21.0]
+translate = [0.18, 2.72, 0.08]
+pivot = [0.0, 1.20, 0.0]
+
+# ============================================================================
+# 3. 9 m Ancient Tree & 2.5 m Root Buttress Wrapping the Bus (`space_colonization`)
+# ============================================================================
+
+[nodes.tree_seeds]
+op = "curve"
+mode = "arc"
+center = [0.0, 0.78, 0.0]
+radius = 0.74
+samples = 7
+closed = true
+
+[nodes.cradle_attractor_shell]
+op = "sphere"
+radius = 2.15
+center = [0.15, 3.65, 0.08]
+subdivisions = 2
+
+[nodes.cradle_attractors]
+op = "scatter"
+inputs = ["cradle_attractor_shell"]
+count = 34
+seed = 201
+
+[nodes.crown_attractor_shell]
+op = "sphere"
+radius = 2.85
+center = [0.0, 7.55, 0.0]
+subdivisions = 2
+
+[nodes.crown_attractors]
+op = "scatter"
+inputs = ["crown_attractor_shell"]
+count = 72
+seed = 202
+
+[nodes.tree_attractors]
+op = "merge"
+inputs = ["cradle_attractors", "crown_attractors"]
+
+[nodes.tree_skeleton]
+op = "space_colonization"
+inputs = ["tree_seeds", "tree_attractors", "bus_obstacle"]
+iterations = 76
+step_size = 0.28
+influence_radius = 4.8
+kill_distance = 0.44
+inertia = 0.42
+tropism = [0.0, 0.11, 0.0]
+gnarl_amplitude = 0.16
+gnarl_frequency = 0.65
+seed = 808
+murray_exponent = 2.35
+tip_radius = 0.055
+max_radius = 0.46
+basal_flare = 0.45
+obstacle_mode = "avoid"
+obstacle_clearance = 0.08
+smooth_iterations = 2
+taper_tips = true
+
+[nodes.ancient_tree_branches]
+op = "sweep"
+inputs = ["tree_skeleton"]
+radius = 1.0
+sides = 10
+caps = true
+material = "bark"
+
+# Massive ~2.5 m diameter fused lower trunk bole & root buttresses anchoring the 7 ascending boughs
+[nodes.bole_core]
+op = "cylinder"
+radius = 1.26
+radius_top = 0.92
+height = 2.55
+center = [0.0, 1.25, 0.0]
+segments = 18
+
+[nodes.buttress_a]
+op = "box"
+size = [2.65, 1.35, 0.78]
+center = [0.0, 0.58, 0.0]
+
+[nodes.buttress_b]
+op = "transform"
+inputs = ["buttress_a"]
+rotate_deg = [0.0, 62.0, 0.0]
+
+[nodes.buttress_c]
+op = "transform"
+inputs = ["buttress_a"]
+rotate_deg = [0.0, -58.0, 0.0]
+
+[nodes.bole_raw]
+op = "merge"
+inputs = ["bole_core", "buttress_a", "buttress_b", "buttress_c"]
+
+[nodes.ancient_tree_bole]
+op = "sdf_remesh"
+inputs = ["bole_raw"]
+voxel_size = 0.095
+blend_radius = 0.32
+noise_amplitude = 0.065
+noise_frequency = 1.65
+noise_seed = 33
+ground_clip_y = 0.0
+skirt_height = 0.68
+material = "bark"
+crease_angle_deg = 52.0
+
+# ============================================================================
+# 4. Wall/Trunk-Clinging Climbable Vine Lattice (`obstacle_mode = "cling"`, `climb = "vine"`)
+# ============================================================================
+
+[nodes.vine_support]
+op = "merge"
+inputs = ["ancient_tree_bole", "bus_obstacle"]
+
+[nodes.vine_seeds]
+op = "curve"
+mode = "polyline"
+points = [
+    [0.95, 0.35, 0.75],
+    [1.10, 0.35, 0.15]
+]
+samples = 3
+
+[nodes.vine_target_box]
+op = "box"
+size = [0.95, 2.75, 1.85]
+center = [1.28, 1.95, 0.65]
+
+[nodes.vine_attractors]
+op = "scatter"
+inputs = ["vine_target_box"]
+count = 32
+seed = 509
+
+[nodes.climb_vine_skeleton]
+op = "space_colonization"
+inputs = ["vine_seeds", "vine_attractors", "vine_support"]
+iterations = 45
+step_size = 0.16
+influence_radius = 2.2
+kill_distance = 0.22
+inertia = 0.30
+tropism = [0.0, 0.16, 0.0]
+murray_exponent = 2.4
+tip_radius = 0.022
+max_radius = 0.055
+obstacle_mode = "cling"
+obstacle_clearance = 0.015
+smooth_iterations = 2
+
+[nodes.climb_vine_swept]
+op = "sweep"
+inputs = ["climb_vine_skeleton"]
+radius = 1.0
+sides = 6
+caps = true
+material = "bark"
+
+[nodes.climb_vine_mesh]
+op = "attrib_create"
+inputs = ["climb_vine_swept"]
+domain = "primitive"
+name = "extra_climb"
+value = "vine"
+
+# ============================================================================
+# 5. Parameterized Weathering Subgraph Call (`op = "subgraph"`) & Gameplay Markers
+# ============================================================================
+
+[nodes.geometry_merged]
+op = "merge"
+inputs = [
+    "street_breached",
+    "road_rebar",
+    "root_soil_mound",
+    "tilted_bus",
+    "ancient_tree_bole",
+    "ancient_tree_branches",
+    "climb_vine_mesh"
+]
+
+[nodes.weathered_geometry]
+op = "subgraph"
+inputs = ["geometry_merged"]
+path = "../../modules/weathering_vertex_channels.toml"
+args = { ao_samples = 20, ao_distance = 2.6, wear_boost = 1.15, base_skirt_height = 0.38, max_skirt_y = 1.15 }
+
+# Marker 1: `tree_canopy_bus` anchored at the ~9 m procedural crown apex
+[nodes.marker_canopy]
+op = "points_to_markers"
+inputs = ["tree_skeleton"]
+group = "branch_tips"
+prefix = "tree_canopy_bus"
+numbered = false
+pick_highest_y = true
+max_points = 1
+scale = [1.35, 1.35, 1.35]
+
+# Marker 2..5: `ivy_seed_0..3` along the west curb vertical face with local `-Y` pointing into the curb wall
+[nodes.curb_side_grp]
+op = "group_by_expr"
+inputs = ["curb_west_mat"]
+domain = "primitive"
+group_name = "curb_east_face"
+expr = "@N.x > 0.85"
+
+[nodes.ivy_seed_pts]
+op = "scatter"
+inputs = ["curb_side_grp"]
+group = "curb_east_face"
+count = 4
+relax_iterations = 3
+seed = 901
+
+[nodes.markers_ivy]
+op = "points_to_markers"
+inputs = ["ivy_seed_pts"]
+prefix = "ivy_seed"
+numbered = true
+orient_mode = "align_normal"
+normal_offset = 0.05
+
+# Marker 6: `interior_anchor` empty marker inside the canted bus cabin
+[nodes.anchor_pt_raw]
+op = "curve"
+mode = "polyline"
+points = [[0.22, 3.85, 0.25], [0.22, 3.95, 0.25]]
+samples = 2
+
+[nodes.marker_anchor]
+op = "points_to_markers"
+inputs = ["anchor_pt_raw"]
+prefix = "interior_anchor"
+numbered = false
+max_points = 1
+
+[nodes.bus_tree_landmark]
+op = "merge"
+inputs = ["weathered_geometry", "marker_canopy", "markers_ivy", "marker_anchor"]
+
+[output]
+target = "bus_tree_landmark"
+assertions = [
+    "prim_count > 4000",
+    "marker_count == 6",
+    "bbox.min.y >= -0.05",
+    "bbox.max.y > 8.5",
+    "has_nan == false",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0",
+    "floating_components == 0"
+]

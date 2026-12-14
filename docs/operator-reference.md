@@ -1,0 +1,91 @@
+# PolyInvoker Operator Reference
+
+**English** | [简体中文](zh-CN/operator-reference.md)
+
+All 42 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
+
+Inspect live schemas incrementally without dumping the full union:
+
+```bash
+polyi schema list                       # Compact directory of all 42 operators + examples
+polyi schema list --category modeling   # Filter catalog by category
+polyi schema operators --op bevel       # Focused JSON Schema for a single operator (accepts aliases too)
+polyi schema operators                  # Full OperatorParams JSON Schema
+```
+
+## Primitives & I/O
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `box` | — | Welded outward-oriented hexahedron | `size`, `center`, `divisions` |
+| `grid` | — | Planar subdivided quad grid (`xz`, `xy`, `yz`) | `size`, `rows`, `cols`, `orientation`, `center` |
+| `sphere` | — | Outward icosphere or UV sphere | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
+| `cylinder` | `tube` | Vertical cylinder or tapered frustum/cone | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
+| `import_glb` | — | Pure-Rust `.glb` / `.gltf` importer decoding `EXT_meshopt_compression` & `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
+
+## Modeling, Selection & Arrays
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `transform` | — | CoW TRS & normal transform (supports `group` point mask & `@orient`) | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group` |
+| `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults & unioning prototypes | *(none)* |
+| `duplicate` | `array` | Linear, **fitted** (`total_translate`), **radial** (`radial_total_deg`), or spiral array writing `@copynum` & `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
+| `triangulate` | — | Fan-triangulates n-gon polygons while preserving all attributes & groups | *(none)* |
+| `fuse` | — | Spatial hash vertex welding & collapsed-face cleanup | `distance` |
+| `blast` | `delete`, `filter` | Deletes or isolates (`keep_selected`) elements with full attribute/group/topology compaction | `group`, `expr`, `domain`, `keep_selected`, `remove_unused_points` |
+| `extrude` | — | Watertight polygon shell extrusion with `extrude_front` & `extrude_side` groups and per-face/point field modulation | `group`, `mode`, `distance`, `distance_attrib`, `inset`, `inset_attrib`, `divisions`, `direction`, `individual_faces` |
+| `subdivide` | — | Linear or Catmull-Clark quad surface subdivision preserving materials & groups | `mode`, `iterations`, `crease_boundaries` |
+| `group_by_bounds` | `select_by_bounds`, `select_box` | Spatial AABB selection group (`point`, `vertex`, `primitive`) | `group_name`, `domain`, `min`, `max`, `invert` |
+| `group_by_expr` | `select_by_expr`, `select` | Boolean predicate selection group via expression AST | `group_name`, `domain`, `expr` |
+| `group_combine` | `select_combine` | Boolean set algebra (`union`, `intersect`, `subtract`, `invert`) & element domain promotion | `group`, `mode`, `source_a`, `source_b`, `domain`, `promote_domain`, `promote_require_all` |
+
+## Attributes, Expressions & Fields
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `attrib_create` | `set_attribute`, `tag` | Creates or overwrites typed `Point`/`Vertex`/`Primitive`/`Detail` constants (optional `group`) | `name`, `domain`, `value`, `attr_type`, `group` |
+| `attrib_promote` | `transfer_attribute`, `promote_attribute` | Promotes & aggregates attributes across domains (`average`, `sum`, `min`, `max`, `first`) | `name`, `from_domain`, `to_domain`, `new_name`, `method`, `delete_original` |
+| `attrib_expr` | `compute_attribute`, `math`, `wrangle` | Vector/scalar `@attrib` AST math evaluator (supports `fbm(pos, octaves)` with strict `octaves` in `1..=12`, `perlin`, `worley`, `curl`) | `domain`, `name`, `expr`, `group` |
+| `attrib_noise` | `displace_noise`, `noise` | Deterministic 3D `fbm` / `simplex` (`perlin`) / `ridge` / `worley` (`cellular`) displacement or attribute field | `domain`, `name`, `noise_type`, `frequency`, `amplitude`, `octaves`, `lacunarity`, `gain`, `offset`, `bias`, `seed`, `displace_along_normal`, `vector`, `remap_zero_to_one`, `group`, `mask_attrib` |
+| `measure` | — | Computes face `area`, `perimeter`, and signed 3D dihedral vertex `curvature` | `curvature_scale`, `compute_area`, `compute_perimeter`, `compute_curvature` |
+| `attrib_blur` | `smooth_attribute` | Laplacian topological smoothing over attributes respecting `@material` seams | `name`, `domain`, `iterations`, `weight`, `respect_material_seams` |
+| `attrib_occlusion` | `bake_ao`, `compute_ao`, `occlusion` | 1- or 2-input BVH multi-ray hemisphere occlusion (`@ao` & `@sky_occlusion`: `0.0` = open, `1.0` = occluded; pass ground/context mesh on input 1 for convex props) and `@contact_dist` | `samples`, `max_distance`, `bias`, `compute_sky_occlusion`, `compute_contact_dist`, `seed` |
+| `attrib_falloff` | `attrib_proximity`, `proximity_mask`, `semantic_mask` | 1- or 2-input 3D distance-falloff mask blending (`set`, `add`, `subtract`, `max`, `min`, `multiply`) from a mesh, polyline curve, point set, or `source_group` with optional noise breakup | `name`, `domain`, `mode`, `inner_radius`, `radius`, `strength`, `exponent`, `noise_amplitude`, `noise_frequency`, `seed`, `clamp_zero_to_one`, `group`, `source_group`, `distance_attrib` |
+
+## Curves, Sweeps & Surface Routing
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `curve` | `line`, `path` | Procedural polyline, Catmull-Rom, Bezier, Arc, Helix, or **Catenary** curves | `mode`, `points`, `start`, `end`, `sag`, `samples`, `closed`, `radius`, `turns` |
+| `resample` | — | Uniform arc-length resampling interpolating custom Point attributes & updating `@curveu`/`@tangent` | `segment_length`, `segments`, `group` |
+| `sweep` | — | Parallel-transport Bishop frame sweep driven by `@pscale`/`radius_attrib` and `twist_attrib`, inheriting custom Point attribs & groups | `radius`, `radius_attrib`, `sides`, `scale_start`, `scale_end`, `twist_deg`, `twist_attrib`, `caps`, `material` |
+| `revolve` | `lathe` | Revolve a 2D/3D profile curve around an axis into watertight columns, vessels, domes, or hollow shells (`thickness > 0`) | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
+| `shortest_path` | — | Surface-mesh Dijkstra geodesic path with `prerefine_max_edge` coarse tessellation & seam bridging | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
+
+## Spatial Placement & Instancing
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `scatter` | — | Stratified triangle sampling + blue-noise relaxation with built-in yaw/tilt/scale variation | `count`, `density`, `density_attrib`, `seed`, `group`, `relax_iterations`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range` |
+| `ray_project` | — | BVH raycast point snapping onto target geometry surfaces | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset` |
+| `copy_to_points` | `instance_on_points`, `scatter_copy` | Single- or multi-prototype instancing (`pack_instances` & merged) driven by `@orient`/`@N`/`@pscale`/`@scale`, `scale_attrib`, `color_attrib` (`_COLOR_0`), & `variant_attrib` | `align_to_normal`, `pack_instances`, `group`, `variant_attrib`, `seed`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range`, `scale_attrib`, `color_attrib` |
+
+## Hard-Surface, Booleans & Physics Colliders
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `bevel` | — | Manifold dihedral edge chamfer/fillet outputting `bevel_faces` & `@material` with optional per-vertex/face `width_attrib` modulation | `width`, `width_attrib`, `segments`, `angle_threshold_deg`, `group`, `bevel_material`, `clamp_overlap` |
+| `uv_project` | — | Seamless continuous `Box`, `Triplanar`, or `Planar` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
+| `boolean` | — | Exact closed 2-manifold CSG (`union`, `subtract`, `intersect`) with `boolean_cut`/`boolean_keep` | `mode`, `cut_material`, `crease_angle_deg` |
+| `clip` | — | Watertight half-space planar / rough (`fbm`/`ridge`/`stepped`) cut & split (`front`, `back`, `both`) outputting `clip_cut` | `origin`, `normal`, `keep`, `roughness_amplitude`, `roughness_frequency`, `roughness_style`, `roughness_detail`, `cut_material` |
+| `voronoi_fracture` | `fracture`, `shatter` | Watertight interlocking Voronoi fracture chunks (`target_solid`, `seed_points`) with `@piece_id`, `@piece_centroid`, `@piece_extent` & `fracture_interior` | `cell_gap`, `roughness_amplitude`, `roughness_frequency`, `roughness_style`, `roughness_detail`, `seed`, `cut_material`, `crease_angle_deg` |
+| `sdf_remesh` | `voxel_remesh` | Oriented BVH SDF smooth-minimum fusion, volumetric FBM noise, ground clip & BCC surface nets | `voxel_size`, `blend_radius`, `iso_offset`, `noise_amplitude`, `ground_clip_y`, `skirt_height`, `material` |
+| `convex_decomposition` | `colliders`, `vhacd` | Concavity-guided recursive hull decomposition tagging `@collider`, `@collider_part`, and `@node_name = "collider_i"` | `max_hulls`, `concavity_threshold`, `max_vertices_per_hull`, `prefix`, `tag_node_names` |
+
+## Botanical Growth, Anchors & Starter Kits
+
+| Operator | Aliases | Description | Key Parameters |
+| :--- | :--- | :--- | :--- |
+| `space_colonization` | — | 3D branching with Murray's Law radii, attractor `@weight`, 3D curl flow, guided `trunk_height` & BVH `avoid`/`cling`, emitting `@root_dist`, `@branch_depth`, `@branch_tangent`, `branch_roots`, `branch_tips`, `branch_twigs` | `iterations`, `step_size`, `influence_radius`, `kill_distance`, `curl_amplitude`, `curl_frequency`, `attractor_weight_attrib`, `trunk_height`, `murray_exponent`, `obstacle_mode`, `taper_tips` |
+| `points_to_markers` | `markers`, `anchors` | Converts points into meshless glTF/USD anchor empties (`@marker`, `@orient`) | `prefix`, `numbered`, `group`, `max_points`, `pick_highest_y`, `orient_mode` |
+| `subgraph` | `kit`, `macro` | Reusable parameterized module (`inline` or external `.toml`/`.json`) expanded & cached per node | `path`, `subgraph`, `args` |

@@ -1,0 +1,195 @@
+# Parameterized Starter Kit: Stylized Canopy Tree
+#
+# A space-colonization branch skeleton swept into a flared trunk, crowned with lumpy
+# low-poly leaf clumps placed on the branch tips. Bark and canopy colours come from
+# ambient occlusion + height + low-frequency noise, so no textures are needed.
+#
+#   polyi eval examples/kits/stylized_tree.toml --out out/tree.glb --render out/tree.png
+#   polyi eval examples/kits/stylized_tree.toml -p seed=8 -p crown_radius=1.9 -p clumps=22 --out out/wide_tree.glb
+#   polyi eval examples/kits/stylized_tree.toml -p seed=31 -p autumn=1.0 --out out/autumn_tree.glb
+
+[params]
+seed = 19
+trunk_height = 1.30
+crown_radius = 1.55
+crown_height = 3.05
+clumps = 34
+clump_size = 0.46
+autumn = 0.0
+
+# ------------------------------------------------------------------------------
+# 1. Branch skeleton grown toward a weighted crown volume
+# ------------------------------------------------------------------------------
+[nodes.root_pair]
+op = "curve"
+mode = "polyline"
+points = [[0.0, -0.15, 0.0], [0.0, -0.10, 0.0]]
+
+[nodes.root]
+op = "blast"
+inputs = ["root_pair"]
+domain = "point"
+expr = "@ptnum == 0"
+keep_selected = true
+
+[nodes.crown_shell_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 1.0
+subdivisions = 2
+
+[nodes.crown_shell]
+op = "transform"
+inputs = ["crown_shell_raw"]
+scale = ["$crown_radius", "$eval(crown_radius * 0.72)", "$crown_radius"]
+translate = [0.0, "$crown_height", 0.0]
+
+[nodes.attractors_raw]
+op = "scatter"
+inputs = ["crown_shell"]
+count = 110
+relax_iterations = 3
+seed = "$seed"
+
+[nodes.attractors]
+op = "attrib_expr"
+inputs = ["attractors_raw"]
+domain = "point"
+expr = "n = fbm(@P * 0.8, 3, ${seed}) * 0.5 + 0.5; @weight = clamp(0.2 + 1.6 * smoothstep(0.3, 0.8, n), 0.05, 2.5);"
+
+[nodes.skeleton]
+op = "space_colonization"
+inputs = ["root", "attractors"]
+trunk_height = "$trunk_height"
+curl_amplitude = 0.30
+curl_frequency = 0.45
+attractor_weight_attrib = "weight"
+influence_radius = 3.0
+kill_distance = 0.45
+step_size = 0.22
+iterations = 46
+inertia = 0.5
+tropism = [0.0, 0.12, 0.0]
+gnarl_amplitude = 0.10
+gnarl_frequency = 0.6
+murray_exponent = 2.4
+tip_radius = 0.035
+max_radius = 0.24
+basal_flare = 0.85
+smooth_iterations = 2
+taper_tips = true
+seed = "$seed"
+
+[nodes.wood_swept]
+op = "sweep"
+inputs = ["skeleton"]
+radius = 1.0
+sides = 8
+caps = true
+material = "bark"
+
+[nodes.wood_flared]
+op = "attrib_expr"
+inputs = ["wood_swept"]
+domain = "point"
+expr = "t = clamp(1.0 - (@P.y + 0.05) / 0.7, 0.0, 1.0); ang = atan2(@P.z, @P.x); flute = 0.5 + 0.5 * sin(ang * 5.0 + noise(@P * 1.7, ${seed}) * 2.0); f = 1.0 + 0.5 * t * t * (0.4 + 0.6 * flute); @P = vec3(@P.x * f, @P.y, @P.z * f);"
+
+[nodes.wood]
+op = "clip"
+inputs = ["wood_flared"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+cut_material = "bark"
+
+# ------------------------------------------------------------------------------
+# 2. Lumpy leaf clumps on the outer branch tips
+# ------------------------------------------------------------------------------
+[nodes.tip_field]
+op = "attrib_expr"
+inputs = ["wood"]
+domain = "point"
+expr = "hi = smoothstep(${trunk_height} + 0.4, ${crown_height}, @P.y); tip = smoothstep(0.45, 0.85, @root_dist); @clump_density = hi * tip;"
+
+[nodes.clump_anchors]
+op = "scatter"
+inputs = ["tip_field"]
+count = "$clumps"
+density_attrib = "clump_density"
+relax_iterations = 6
+seed = "$seed"
+
+[nodes.clump_proto]
+op = "sphere"
+kind = "icosphere"
+radius = "$clump_size"
+subdivisions = 2
+
+[nodes.clumps_placed]
+op = "copy_to_points"
+inputs = ["clump_proto", "clump_anchors"]
+scale_range = [0.72, 1.28]
+yaw_jitter_deg = 180.0
+seed = "$seed"
+
+[nodes.clumps_lumpy]
+op = "attrib_expr"
+inputs = ["clumps_placed"]
+domain = "point"
+expr = "l = fbm(@P * 2.3, 3, ${seed} + 41) * 0.30 + worley(@P * 3.6, ${seed} + 43) * 0.10; @P = @P + normalize(@N) * l * ${clump_size};"
+
+[nodes.clumps_mat]
+op = "tag"
+inputs = ["clumps_lumpy"]
+domain = "primitive"
+name = "material"
+value = "foliage"
+
+# ------------------------------------------------------------------------------
+# 3. Occlusion-driven colour for bark and canopy
+# ------------------------------------------------------------------------------
+[nodes.tree_raw]
+op = "merge"
+inputs = ["wood", "clumps_mat"]
+
+[nodes.tree_ao]
+op = "attrib_occlusion"
+inputs = ["tree_raw"]
+samples = 16
+max_distance = 1.4
+compute_sky_occlusion = true
+
+[nodes.leaf_grp]
+op = "group_by_expr"
+inputs = ["tree_ao"]
+domain = "primitive"
+group_name = "is_leaf"
+expr = "@material == \"foliage\""
+
+[nodes.bark_colored]
+op = "attrib_expr"
+inputs = ["leaf_grp"]
+domain = "point"
+expr = "ao = clamp(1.0 - 0.65 * @ao, 0.3, 1.0); n = fbm(@P * 2.6, 3, ${seed} + 3) * 0.05; c = clamp(vec3(0.44 + n, 0.30 + n * 0.6, 0.19 + n * 0.4) * ao, 0.04, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.tree_colored]
+op = "attrib_expr"
+inputs = ["bark_colored"]
+domain = "point"
+group = "is_leaf"
+expr = "ao = clamp(1.0 - 0.70 * @ao, 0.25, 1.0); sky = clamp(1.0 - @sky_occlusion, 0.0, 1.0); top = clamp(@N.y * 0.5 + 0.5, 0.0, 1.0); hue = fbm(@P * 0.55, 2, ${seed} + 51) * 0.5 + 0.5; summer = mix(vec3(0.30, 0.52, 0.20), vec3(0.56, 0.74, 0.28), hue); fall = mix(vec3(0.80, 0.38, 0.14), vec3(0.94, 0.70, 0.22), hue); base = mix(summer, fall, ${autumn}); lit = base * (0.72 + 0.38 * top) * (0.55 + 0.45 * sky); c = clamp(lit * ao, 0.03, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["tree_colored"]
+mode = "box"
+scale = 1.0
+
+[output]
+target = "textured"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "bbox.max.y > ${crown_height}",
+    "has_nan == false",
+    "degenerate_faces == 0",
+]

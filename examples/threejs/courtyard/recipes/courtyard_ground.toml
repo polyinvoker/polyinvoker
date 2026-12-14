@@ -1,0 +1,136 @@
+[params]
+seed = 101
+
+# Broad mossy woodland ground skirt (outer rim gently rolling, central 15x15m plaza strictly flat at Y=0)
+[nodes.earth_raw]
+op = "box"
+size = [32.0, 0.45, 32.0]
+center = [0.0, -0.225, 0.0]
+divisions = [20, 1, 20]
+
+[nodes.earth_shaped]
+op = "attrib_expr"
+inputs = ["earth_raw"]
+domain = "point"
+expr = "r = max(abs(@P.x), abs(@P.z)); rim = smoothstep(8.2, 14.5, r); top = @P.y > -0.05 ? 1.0 : 0.0; h = (fbm(@P * 0.18, 3, ${seed}) * 0.55 + 0.25) * rim * top; @P = vec3(@P.x, @P.y + h, @P.z);"
+
+[nodes.earth_mat]
+op = "attrib_create"
+inputs = ["earth_shaped"]
+domain = "primitive"
+name = "material"
+value = "moss_ground"
+
+[nodes.earth_rough]
+op = "attrib_create"
+inputs = ["earth_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.94
+
+[nodes.earth_cd]
+op = "attrib_expr"
+inputs = ["earth_rough"]
+domain = "point"
+expr = "n = fbm(@P * 0.45, 4, ${seed} + 7) * 0.5 + 0.5; r = length(vec3(@P.x, 0.0, @P.z)); moss = smoothstep(5.5, 13.0, r) * (0.45 + 0.55 * n); dirt = vec3(0.18, 0.16, 0.13); turf = vec3(0.12, 0.21, 0.10); col = mix(dirt, turf, clamp(moss, 0.0, 1.0)) * (0.78 + 0.35 * n); @Cd = vec4(clamp(col, 0.04, 1.0), 1.0);"
+
+# Paved weathered flagstone courtyard apron (flush at Y=0.0 so pillars & steps sit cleanly!)
+[nodes.plaza_slab]
+op = "box"
+size = [15.4, 0.16, 15.4]
+center = [0.0, -0.08, 0.0]
+divisions = [14, 1, 14]
+
+[nodes.plaza_bev]
+op = "bevel"
+inputs = ["plaza_slab"]
+width = 0.08
+segments = 2
+
+[nodes.plaza_mat]
+op = "attrib_create"
+inputs = ["plaza_bev"]
+domain = "primitive"
+name = "material"
+value = "flagstone"
+
+[nodes.plaza_rough]
+op = "attrib_create"
+inputs = ["plaza_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.88
+
+[nodes.plaza_cd]
+op = "attrib_expr"
+inputs = ["plaza_rough"]
+domain = "point"
+expr = "tile = worley(@P * 0.72, ${seed} + 19); gr = fbm(@P * 0.55, 3, ${seed} + 23) * 0.5 + 0.5; edge_moss = smoothstep(5.8, 7.6, max(abs(@P.x), abs(@P.z))) * gr; stone = vec3(0.36, 0.35, 0.33) * (0.76 + 0.32 * tile + 0.12 * gr); moss_c = vec3(0.14, 0.24, 0.11); @Cd = vec4(clamp(mix(stone, moss_c, clamp(edge_moss * 0.75, 0.0, 0.75)), 0.05, 1.0), 1.0);"
+
+# Central stepped stone sanctuary dais (2 beveled tiers at center)
+[nodes.dais_low]
+op = "box"
+size = [4.6, 0.22, 4.6]
+center = [0.0, 0.11, 0.0]
+divisions = [4, 1, 4]
+
+[nodes.dais_low_bev]
+op = "bevel"
+inputs = ["dais_low"]
+width = 0.045
+segments = 2
+
+[nodes.dais_high]
+op = "box"
+size = [3.1, 0.22, 3.1]
+center = [0.0, 0.33, 0.0]
+divisions = [4, 1, 4]
+
+[nodes.dais_high_bev]
+op = "bevel"
+inputs = ["dais_high"]
+width = 0.04
+segments = 2
+
+[nodes.dais_merged]
+op = "merge"
+inputs = ["dais_low_bev", "dais_high_bev"]
+
+[nodes.dais_weathered]
+op = "attrib_expr"
+inputs = ["dais_merged"]
+domain = "point"
+expr = "w = smoothstep(0.03, 0.18, @P.y); @P = @P + normalize(@N) * (fbm(@P * 2.2, 3, ${seed} + 31) * 0.014 * w);"
+
+[nodes.dais_mat]
+op = "attrib_create"
+inputs = ["dais_weathered"]
+domain = "primitive"
+name = "material"
+value = "concrete_outer"
+
+[nodes.dais_rough]
+op = "attrib_create"
+inputs = ["dais_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.85
+
+[nodes.dais_cd]
+op = "attrib_expr"
+inputs = ["dais_rough"]
+domain = "point"
+expr = "n = fbm(@P * 1.4, 3, ${seed} + 41) * 0.5 + 0.5; h = smoothstep(0.0, 0.44, @P.y); moss = (1.0 - h) * smoothstep(0.45, 0.85, n) * 0.55; stone = vec3(0.47, 0.45, 0.42) * (0.78 + 0.26 * n); @Cd = vec4(clamp(mix(stone, vec3(0.16, 0.26, 0.12), moss), 0.05, 1.0), 1.0);"
+
+[nodes.ground_all]
+op = "merge"
+inputs = ["earth_cd", "plaza_cd", "dais_cd"]
+
+[output]
+target = "ground_all"
+assertions = [
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

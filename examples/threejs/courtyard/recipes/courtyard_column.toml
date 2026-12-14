@@ -1,0 +1,94 @@
+# Fluted Classical Temple Column (revolve + $eval derived profile + sharp ridge snap)
+[params]
+seed = 47
+col_r = 0.34
+col_h = 2.75
+snap_ratio = 0.78
+r_style = "ridge"
+
+[nodes.col_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  ["$eval(col_r * 1.48)", 0.0, 0.0],
+  ["$eval(col_r * 1.48)", 0.14, 0.0],
+  ["$eval(col_r * 1.32)", 0.21, 0.0],
+  ["$eval(col_r * 1.18)", 0.30, 0.0],
+  ["$eval(col_r * 1.04)", 0.38, 0.0],
+  ["$eval(col_r * 1.00)", "$eval(col_h * 0.45)", 0.0],
+  ["$eval(col_r * 0.88)", "$eval(col_h * 0.88)", 0.0],
+  ["$eval(col_r * 1.12)", "$eval(col_h * 0.93)", 0.0],
+  ["$eval(col_r * 1.38)", "$eval(col_h * 0.97)", 0.0],
+  ["$eval(col_r * 1.38)", "$col_h", 0.0]
+]
+
+[nodes.col_lathe]
+op = "revolve"
+inputs = ["col_profile"]
+segments = 20
+caps = true
+crease_angle_deg = 34.0
+material = "stone"
+
+[nodes.col_fluted]
+op = "attrib_expr"
+inputs = ["col_lathe"]
+domain = "point"
+expr = "shaft = smoothstep(0.36, 0.52, @P.y) * (1.0 - smoothstep(${col_h} * 0.82, ${col_h} * 0.90, @P.y)); ang = atan2(@P.z, @P.x); flute = -0.017 * (0.5 + 0.5 * cos(ang * 12.0)) * shaft; wear = fbm(@P * 2.6, 3, ${seed}) * 0.010 * smoothstep(0.04, 0.22, @P.y); r_xz = vec3(@P.x, 0.0, @P.z); r_dir = length(r_xz) > 0.001 ? normalize(r_xz) : vec3(0.0, 0.0, 0.0); @P = @P + r_dir * (flute + wear);"
+
+[nodes.col_snapped]
+op = "clip"
+inputs = ["col_fluted"]
+origin = [0.0, "$eval(col_h * snap_ratio)", 0.0]
+normal = [0.42, 0.90, 0.16]
+keep = "back"
+roughness_amplitude = 0.10
+roughness_frequency = 2.8
+roughness_style = "$r_style"
+roughness_detail = 2
+seed = "$seed"
+cut_material = "concrete_interior"
+
+[nodes.col_ao]
+op = "attrib_occlusion"
+inputs = ["col_snapped"]
+samples = 14
+max_distance = 1.2
+compute_sky_occlusion = true
+
+[nodes.col_curv]
+op = "measure"
+inputs = ["col_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.col_cd_outer]
+op = "attrib_expr"
+inputs = ["col_curv"]
+domain = "point"
+expr = "ao = clamp(0.36 + 0.64 * (1.0 - @ao), 0.26, 1.0); wear = clamp(@curvature * 0.22, -0.07, 0.16); n = fbm(@P * 2.4, 3, ${seed} + 7) * 0.08; moss = smoothstep(0.70, 0.0, @P.y) * smoothstep(0.35, 0.78, fbm(@P * 2.0, 3, ${seed} + 13) * 0.5 + 0.5) * 0.52; base = mix(vec3(0.58 + n, 0.56 + n * 0.9, 0.51 + n * 0.8), vec3(0.16, 0.28, 0.12), moss); @Cd = vec4(clamp(base * ao + vec3(wear * 0.52), 0.05, 1.0), 1.0);"
+
+[nodes.col_int_grp]
+op = "group_by_expr"
+inputs = ["col_cd_outer"]
+domain = "primitive"
+group_name = "is_int"
+expr = "@material == \"concrete_interior\""
+
+[nodes.col_final]
+op = "attrib_expr"
+inputs = ["col_int_grp"]
+domain = "point"
+group = "is_int"
+expr = "ao = clamp(0.34 + 0.66 * (1.0 - @ao), 0.24, 1.0); g = (worley(@P * 5.0, ${seed} + 23) - 0.5) * 0.14; @Cd = vec4(clamp(vec3(0.38 + g, 0.36 + g, 0.33 + g) * ao, 0.05, 1.0), 1.0);"
+
+[output]
+target = "col_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

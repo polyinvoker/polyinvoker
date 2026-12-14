@@ -1,0 +1,300 @@
+[params]
+seed = 77
+trunk_height = 1.65
+curl_amp = 0.36
+wind_bias = 0.55
+clump_freq = 0.72
+card_count = 128
+trunk_max_radius = 0.25
+basal_flare = 0.80
+alpha_cutoff = 0.45
+
+# --- 1. Watertight Curl-Guided Bark Trunk & Branches ---
+[nodes.seed_root_pair]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.0, -0.15, 0.0],
+  [0.0, -0.10, 0.0]
+]
+
+[nodes.seed_root]
+op = "blast"
+inputs = ["seed_root_pair"]
+domain = "point"
+expr = "@ptnum == 0"
+keep_selected = true
+
+[nodes.crown_outer_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 1.0
+subdivisions = 2
+
+[nodes.crown_outer]
+op = "transform"
+inputs = ["crown_outer_raw"]
+scale = [2.05, 1.20, 1.95]
+translate = [0.0, 3.35, 0.0]
+
+[nodes.crown_inner]
+op = "transform"
+inputs = ["crown_outer_raw"]
+scale = [1.25, 0.78, 1.20]
+translate = [0.0, 3.05, 0.0]
+
+[nodes.attr_outer_pts]
+op = "scatter"
+inputs = ["crown_outer"]
+count = 120
+relax_iterations = 3
+seed = "$seed"
+
+[nodes.attr_inner_pts]
+op = "scatter"
+inputs = ["crown_inner"]
+count = 55
+relax_iterations = 3
+seed = 202
+
+[nodes.attractors_raw]
+op = "merge"
+inputs = ["attr_outer_pts", "attr_inner_pts"]
+
+[nodes.attractors_weighted]
+op = "attrib_expr"
+inputs = ["attractors_raw"]
+domain = "point"
+expr = "n = fbm(@P * 0.65, 3, ${seed}) * 0.5 + 0.5; wind = clamp((@P.x / 2.0) * ${wind_bias}, -0.35, 0.85); @weight = clamp(0.10 + 1.85 * smoothstep(0.28, 0.80, n) + wind, 0.05, 3.0);"
+
+[nodes.tree_skeleton]
+op = "space_colonization"
+inputs = ["seed_root", "attractors_weighted"]
+trunk_height = "$trunk_height"
+curl_amplitude = "$curl_amp"
+curl_frequency = 0.44
+attractor_weight_attrib = "weight"
+influence_radius = 3.2
+kill_distance = 0.42
+step_size = 0.23
+iterations = 54
+inertia = 0.46
+tropism = [0.0, 0.14, 0.0]
+gnarl_amplitude = 0.12
+gnarl_frequency = 0.62
+murray_exponent = 2.38
+tip_radius = 0.036
+max_radius = "$trunk_max_radius"
+basal_flare = "$basal_flare"
+smooth_iterations = 2
+taper_tips = true
+seed = "$seed"
+
+[nodes.wood_swept]
+op = "sweep"
+inputs = ["tree_skeleton"]
+radius = 1.0
+sides = 8
+caps = true
+material = "bark"
+
+[nodes.wood_buttress]
+op = "attrib_expr"
+inputs = ["wood_swept"]
+domain = "point"
+expr = "t_root = clamp(1.0 - (@P.y + 0.05) / 0.85, 0.0, 1.0); ang = atan2(@P.z, @P.x); flute = 0.5 + 0.5 * sin(ang * 5.0 + noise(@P * 1.8, ${seed}) * 2.4); flare = 1.0 + 0.42 * t_root * t_root * (0.45 + 0.55 * flute); bark_n = fbm(@P * 3.8, 3, ${seed} + 11) * 0.014 * (1.0 - 0.5 * @root_dist); r_xz = vec3(@P.x, 0.0, @P.z); r_dir = length(r_xz) > 0.001 ? normalize(r_xz) : vec3(0.0, 0.0, 0.0); @P = vec3(@P.x * flare, @P.y, @P.z * flare) + r_dir * bark_n;"
+
+[nodes.wood_grounded]
+op = "clip"
+inputs = ["wood_buttress"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+cut_material = "bark"
+
+[nodes.wood_ao]
+op = "attrib_occlusion"
+inputs = ["wood_grounded"]
+samples = 12
+max_distance = 1.1
+
+[nodes.wood_curv]
+op = "measure"
+inputs = ["wood_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.wood_colored]
+op = "attrib_expr"
+inputs = ["wood_curv"]
+domain = "point"
+expr = "ao = clamp(0.42 + 0.58 * (1.0 - @ao), 0.34, 1.0); ridge = clamp(@curvature * 0.16, -0.08, 0.12); n = fbm(@P * 2.4, 3, ${seed} + 3) * 0.06; moss = clamp((1.0 - @P.y / 0.90) * (fbm(@P * 2.1, 3, ${seed} + 9) * 0.5 + 0.5), 0.0, 0.65); base = mix(vec3(0.32 + n, 0.21 + n * 0.6, 0.13 + n * 0.4), vec3(0.17, 0.27, 0.11), moss); @Cd = vec4(clamp(base * ao + vec3(ridge * 0.35), 0.04, 1.0), 1.0);"
+
+# --- 2. Open Double-Sided MASK Umbrella-Rosette Foliage Prototypes (Seed-Independent so ALL Trees Share 2 Meshes!) ---
+[nodes.card_grid_raw]
+op = "grid"
+size = [0.66, 0.78]
+rows = 3
+cols = 3
+
+[nodes.card_unit_rot]
+op = "transform"
+inputs = ["card_grid_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 0.34, 0.0]
+
+[nodes.card_unit_cupped]
+op = "attrib_expr"
+inputs = ["card_unit_rot"]
+domain = "point"
+expr = "u = @P.x / 0.33; v = clamp((@P.y + 0.05) / 0.78, 0.0, 1.0); width_taper = 0.86 + 0.22 * sin(v * 2.65); arch = sin(v * 3.14159) * 0.11 - u * u * 0.085; @P = vec3(@P.x * width_taper, @P.y, @P.z + arch);"
+
+[nodes.sprig_a]
+op = "transform"
+inputs = ["card_unit_cupped"]
+rotate_deg = [40.0, 0.0, 4.0]
+translate = [0.0, 0.02, 0.05]
+
+[nodes.sprig_b]
+op = "transform"
+inputs = ["card_unit_cupped"]
+rotate_deg = [44.0, 122.0, -5.0]
+scale = [0.94, 0.95, 0.94]
+translate = [-0.04, 0.04, -0.03]
+
+[nodes.sprig_c]
+op = "transform"
+inputs = ["card_unit_cupped"]
+rotate_deg = [46.0, -116.0, 6.0]
+scale = [0.90, 0.92, 0.90]
+translate = [0.04, 0.05, -0.03]
+
+[nodes.sprig_top]
+op = "transform"
+inputs = ["card_unit_cupped"]
+rotate_deg = [66.0, 28.0, -7.0]
+scale = [0.82, 0.82, 0.82]
+translate = [0.0, 0.16, 0.0]
+
+[nodes.card_cluster_0_raw]
+op = "merge"
+inputs = ["sprig_a", "sprig_b", "sprig_c", "sprig_top"]
+
+[nodes.card_cluster_0_shaded]
+op = "attrib_expr"
+inputs = ["card_cluster_0_raw"]
+domain = "point"
+expr = "v = clamp((@P.y + 0.04) / 0.66, 0.0, 1.0); radial = clamp(length(@P - vec3(0.0, 0.22, 0.0)) / 0.56, 0.0, 1.0); @N = normalize(@P - vec3(0.0, -0.08, 0.0)); shade = vec3(0.065, 0.19, 0.065); lit = vec3(0.24, 0.46, 0.13); @Cd = vec4(mix(shade, lit, clamp(0.18 + 0.82 * v, 0.0, 1.0)) * (0.74 + 0.28 * radial), 1.0);"
+
+# Promote spherical puff normals onto Vertex domain so glTF export replaces flat grid normals!
+[nodes.card_cluster_0_vnorm]
+op = "attrib_promote"
+inputs = ["card_cluster_0_shaded"]
+name = "N"
+from_domain = "point"
+to_domain = "vertex"
+method = "first"
+delete_original = true
+
+[nodes.card_cluster_0_mat]
+op = "attrib_create"
+inputs = ["card_cluster_0_vnorm"]
+domain = "primitive"
+name = "material"
+value = "foliage_cards"
+
+[nodes.card_cluster_0_ds]
+op = "attrib_create"
+inputs = ["card_cluster_0_mat"]
+domain = "primitive"
+name = "double_sided"
+value = true
+
+[nodes.card_cluster_0_cut]
+op = "attrib_create"
+inputs = ["card_cluster_0_ds"]
+domain = "primitive"
+name = "alpha_cutoff"
+value = "$alpha_cutoff"
+
+[nodes.card_cluster_0]
+op = "attrib_create"
+inputs = ["card_cluster_0_cut"]
+domain = "primitive"
+name = "roughness"
+value = 0.74
+
+[nodes.card_cluster_1_xf]
+op = "transform"
+inputs = ["card_cluster_0"]
+scale = [1.22, 0.86, 1.18]
+rotate_deg = [0.0, 35.0, 0.0]
+
+[nodes.card_cluster_1]
+op = "attrib_expr"
+inputs = ["card_cluster_1_xf"]
+domain = "point"
+expr = "@Cd = vec4(clamp(@Cd.x * 1.10, 0.04, 1.0), clamp(@Cd.y * 1.08, 0.04, 1.0), clamp(@Cd.z * 0.92, 0.04, 1.0), 1.0);"
+
+# --- 3. Branch-Tangent-Aligned Instanced Foliage Cards (pack_instances = true) ---
+[nodes.canopy_field]
+op = "attrib_expr"
+inputs = ["wood_grounded"]
+domain = "point"
+expr = "hi = smoothstep(1.95, 2.75, @P.y); tip = smoothstep(0.34, 0.68, @root_dist); cl = fbm(@P * ${clump_freq}, 3, ${seed} + 31) * 0.5 + 0.5; @foliage_density = hi * tip * smoothstep(0.22, 0.72, cl); @pscale = 0.78 + 0.56 * cl; @variant = cl > 0.55 ? 1 : 0;"
+
+[nodes.foliage_anchors_raw]
+op = "scatter"
+inputs = ["canopy_field"]
+count = "$card_count"
+density_attrib = "foliage_density"
+relax_iterations = 4
+seed = "$seed"
+
+[nodes.foliage_anchors]
+op = "attrib_expr"
+inputs = ["foliage_anchors_raw"]
+domain = "point"
+expr = """
+t_dir = length(@branch_tangent) > 0.01 ? normalize(@branch_tangent) : vec3(0.0, 1.0, 0.0);
+crown_vec = vec3(@P.x, max(@P.y - 2.35, 0.25) * 0.88, @P.z);
+out_dir = length(crown_vec) > 0.01 ? normalize(crown_vec) : vec3(0.0, 1.0, 0.0);
+@N = normalize(t_dir * 0.42 + out_dir * 0.44 + vec3(0.0, 0.44, 0.0));
+@up = vec3(0.0, 1.0, 0.0);
+h_norm = smoothstep(2.05, 4.10, @P.y);
+shell = smoothstep(0.48, 1.92, length(vec3(@P.x, (@P.y - 3.05) * 1.12, @P.z)));
+sun_f = clamp(dot(out_dir, normalize(vec3(0.55, 0.72, 0.42))) * 0.5 + 0.5, 0.0, 1.0);
+expo = pow(clamp(0.34 * h_norm + 0.34 * shell + 0.32 * sun_f, 0.0, 1.0), 1.25);
+hue = fbm(@P * 1.45, 3, ${seed} + 53);
+deep_col = vec3(0.26, 0.38, 0.35);
+sun_col = vec3(1.00, 1.00, 0.78);
+tint = mix(deep_col, sun_col, smoothstep(0.04, 0.96, expo)) + vec3(hue * 0.08, hue * 0.04, -hue * 0.05);
+@leaf_tint = vec3(clamp(tint.x, 0.22, 1.0), clamp(tint.y, 0.32, 1.0), clamp(tint.z, 0.24, 1.0));
+"""
+
+[nodes.foliage_cards_packed]
+op = "copy_to_points"
+inputs = ["card_cluster_0", "card_cluster_1", "foliage_anchors"]
+variant_attrib = "variant"
+color_attrib = "leaf_tint"
+align_to_normal = true
+pack_instances = true
+scale_range = [0.84, 1.16]
+yaw_jitter_deg = 65.0
+tilt_jitter_deg = 14.0
+seed = "$seed"
+
+[nodes.tree_prod]
+op = "merge"
+inputs = ["wood_colored", "foliage_cards_packed"]
+
+[output]
+target = "tree_prod"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

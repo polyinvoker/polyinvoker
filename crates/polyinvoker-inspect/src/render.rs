@@ -1,0 +1,1219 @@
+use std::fs;
+use std::path::Path;
+
+use glam::{Mat3, Vec2, Vec3, Vec4};
+use polyinvoker_geo::{Aabb, AttributeColumn, AttributeDomain, Geometry, PrimKind};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::error::InspectError;
+
+/// Shading mode for the headless 4-view software rasterizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderColorMode {
+    #[default]
+    Material,
+    CdRgb,
+    CdA,
+    Normal,
+}
+
+impl RenderColorMode {
+    pub fn badge_text(self) -> &'static str {
+        match self {
+            Self::Material => "MAT",
+            Self::CdRgb => "CD_RGB",
+            Self::CdA => "CD_A",
+            Self::Normal => "NORM",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderOptions {
+    /// Total output square resolution in pixels (default `768` -> four `384x384` tiles).
+    pub size: u32,
+    pub color_mode: RenderColorMode,
+    pub outlines: bool,
+    pub show_grid: bool,
+    /// Optional 3D world-space section/framing box `[min, max]` for close-up inspection (clips occluding geometry outside box).
+    pub focus_bounds: Option<Aabb>,
+    /// Optional group name whose selected elements' AABB defines the close-up 3D section/framing box.
+    pub focus_group: Option<String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            size: 768,
+            color_mode: RenderColorMode::Material,
+            outlines: true,
+            show_grid: true,
+            focus_bounds: None,
+            focus_group: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderTri {
+    p: [Vec3; 3],
+    n: [Vec3; 3],
+    cd: [Vec4; 3],
+    mat_rgb: Vec3,
+    emissive_rgb: Vec3,
+    has_cd: bool,
+    has_explicit_base_color: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RenderLine {
+    a: Vec3,
+    b: Vec3,
+    rgb: Vec3,
+}
+
+fn material_palette_rgb(name: &str) -> Vec3 {
+    let slot = name.trim().to_ascii_lowercase();
+    match slot.as_str() {
+        "concrete" => Vec3::new(0.67, 0.68, 0.70),
+        "concrete_floor" => Vec3::new(0.50, 0.53, 0.57),
+        "brick" => Vec3::new(0.74, 0.35, 0.27),
+        "plaster" => Vec3::new(0.84, 0.81, 0.74),
+        "tile" => Vec3::new(0.54, 0.71, 0.73),
+        "asphalt" => Vec3::new(0.30, 0.32, 0.35),
+        "rust" => Vec3::new(0.66, 0.35, 0.21),
+        "painted_rust" => Vec3::new(0.28, 0.56, 0.53),
+        "bark" => Vec3::new(0.47, 0.31, 0.18),
+        "wood" => Vec3::new(0.70, 0.50, 0.28),
+        "ground" => Vec3::new(0.42, 0.48, 0.31),
+        "glass" => Vec3::new(0.48, 0.81, 0.88),
+        "water" => Vec3::new(0.23, 0.52, 0.80),
+        "" | "default" => Vec3::new(0.72, 0.74, 0.78),
+        other => {
+            let mut h: u32 = 2166136261;
+            for b in other.bytes() {
+                h ^= b as u32;
+                h = h.wrapping_mul(16777619);
+            }
+            let r = 0.35 + ((h & 0xFF) as f32 / 255.0) * 0.45;
+            let g = 0.35 + (((h >> 8) & 0xFF) as f32 / 255.0) * 0.45;
+            let b = 0.35 + (((h >> 16) & 0xFF) as f32 / 255.0) * 0.45;
+            Vec3::new(r, g, b)
+        }
+    }
+}
+
+const MAX_RENDER_INSTANCE_DEPTH: usize = 16;
+const MAX_RENDER_TRIS: usize = 2_500_000;
+const MAX_RENDER_LINES: usize = 1_500_000;
+
+#[derive(Clone, Copy)]
+struct RenderXform {
+    offset: Vec3,
+    linear: Mat3,
+    normal: Mat3,
+    tint_rgb: Vec3,
+}
+
+fn collect_renderables(
+    geo: &Geometry,
+    xform: RenderXform,
+    depth: usize,
+    tris_out: &mut Vec<RenderTri>,
+    lines_out: &mut Vec<RenderLine>,
+) -> Result<(), InspectError> {
+    let world_offset = xform.offset;
+    let linear_mat = xform.linear;
+    let normal_mat = xform.normal;
+    let tint_rgb = xform.tint_rgb;
+    if depth > MAX_RENDER_INSTANCE_DEPTH {
+        return Err(InspectError::RenderBudgetExceeded(format!(
+            "instance nesting exceeds maximum render depth ({MAX_RENDER_INSTANCE_DEPTH})"
+        )));
+    }
+    let positions = geo.positions();
+    let vtx_n = geo
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .and_then(AttributeColumn::as_vec3);
+    let pt_n = geo
+        .get_attrib(AttributeDomain::Point, "N")
+        .and_then(AttributeColumn::as_vec3);
+    let prim_n = geo
+        .get_attrib(AttributeDomain::Primitive, "N")
+        .and_then(AttributeColumn::as_vec3);
+
+    let vtx_cd4 = geo
+        .get_attrib(AttributeDomain::Vertex, "Cd")
+        .and_then(AttributeColumn::as_vec4);
+    let vtx_cd3 = geo
+        .get_attrib(AttributeDomain::Vertex, "Cd")
+        .and_then(AttributeColumn::as_vec3);
+    let pt_cd4 = geo
+        .get_attrib(AttributeDomain::Point, "Cd")
+        .and_then(AttributeColumn::as_vec4);
+    let pt_cd3 = geo
+        .get_attrib(AttributeDomain::Point, "Cd")
+        .and_then(AttributeColumn::as_vec3);
+    let prim_cd4 = geo
+        .get_attrib(AttributeDomain::Primitive, "Cd")
+        .and_then(AttributeColumn::as_vec4);
+    let prim_cd3 = geo
+        .get_attrib(AttributeDomain::Primitive, "Cd")
+        .and_then(AttributeColumn::as_vec3);
+
+    let has_cd = vtx_cd4.is_some()
+        || vtx_cd3.is_some()
+        || pt_cd4.is_some()
+        || pt_cd3.is_some()
+        || prim_cd4.is_some()
+        || prim_cd3.is_some();
+
+    let mats = geo
+        .get_attrib(AttributeDomain::Primitive, "material")
+        .and_then(AttributeColumn::as_strings);
+    let prim_bc_col = geo
+        .get_attrib(AttributeDomain::Primitive, "base_color")
+        .or_else(|| geo.get_attrib(AttributeDomain::Primitive, "material_color"));
+    let prim_bc4 = prim_bc_col.and_then(AttributeColumn::as_vec4);
+    let prim_bc3 = prim_bc_col.and_then(AttributeColumn::as_vec3);
+    let prim_emissive = geo
+        .get_attrib(AttributeDomain::Primitive, "emissive")
+        .and_then(AttributeColumn::as_vec3);
+
+    let flip = linear_mat.determinant() < 0.0;
+
+    for prim_idx in 0..geo.prim_count() {
+        let range = geo.topology.prim_vertex_range(prim_idx);
+        match geo.topology.prim_kind(prim_idx) {
+            PrimKind::Polygon => {
+                if range.len() < 3 {
+                    continue;
+                }
+                let explicit_rgb = prim_bc4
+                    .and_then(|v| v.get(prim_idx).copied())
+                    .filter(|c| {
+                        c.is_finite() && (c.w > 1e-6 || c.truncate().length_squared() > 1e-8)
+                    })
+                    .map(|c| c.truncate().clamp(Vec3::ZERO, Vec3::ONE))
+                    .or_else(|| {
+                        prim_bc3
+                            .and_then(|v| v.get(prim_idx).copied())
+                            .filter(|c| c.is_finite() && c.length_squared() > 1e-8)
+                            .map(|c| c.clamp(Vec3::ZERO, Vec3::ONE))
+                    });
+                let has_explicit_base_color = explicit_rgb.is_some();
+                let mat_rgb = explicit_rgb.unwrap_or_else(|| {
+                    mats.and_then(|m| m.get(prim_idx))
+                        .map_or_else(|| material_palette_rgb(""), |s| material_palette_rgb(s))
+                }) * tint_rgb;
+                let emissive_rgb = prim_emissive
+                    .and_then(|v| v.get(prim_idx).copied())
+                    .filter(|c| c.is_finite() && c.length_squared() > 1e-8)
+                    .map(|c| c.clamp(Vec3::ZERO, Vec3::splat(4.0)))
+                    .unwrap_or(Vec3::ZERO);
+
+                let v0 = range.start;
+                for k in 1..(range.len() - 1) {
+                    let (v1, v2) = if flip {
+                        (range.start + k + 1, range.start + k)
+                    } else {
+                        (range.start + k, range.start + k + 1)
+                    };
+                    let vs = [v0, v1, v2];
+                    let pts = vs.map(|v| geo.topology.vertex_to_point[v] as usize);
+                    let wp = pts.map(|pt| world_offset + linear_mat * positions[pt]);
+                    let face_n = (wp[1] - wp[0]).cross(wp[2] - wp[0]).normalize_or_zero();
+
+                    let wn = [0, 1, 2].map(|c| {
+                        let v_idx = vs[c];
+                        let pt_idx = pts[c];
+                        let local_n = if let Some(vn) = vtx_n {
+                            vn[v_idx]
+                        } else if let Some(pn) = pt_n {
+                            pn[pt_idx]
+                        } else if let Some(prn) = prim_n {
+                            prn[prim_idx]
+                        } else {
+                            return if face_n == Vec3::ZERO {
+                                Vec3::Y
+                            } else {
+                                face_n
+                            };
+                        };
+                        let tn = (normal_mat * local_n).normalize_or_zero();
+                        if tn == Vec3::ZERO {
+                            if face_n == Vec3::ZERO {
+                                Vec3::Y
+                            } else {
+                                face_n
+                            }
+                        } else {
+                            tn
+                        }
+                    });
+
+                    let wcd = [0, 1, 2].map(|c| {
+                        let v_idx = vs[c];
+                        let pt_idx = pts[c];
+                        let raw_cd = if let Some(c4) = vtx_cd4 {
+                            c4[v_idx]
+                        } else if let Some(c3) = vtx_cd3 {
+                            c3[v_idx].extend(0.0)
+                        } else if let Some(c4) = pt_cd4 {
+                            c4[pt_idx]
+                        } else if let Some(c3) = pt_cd3 {
+                            c3[pt_idx].extend(0.0)
+                        } else if let Some(c4) = prim_cd4 {
+                            c4[prim_idx]
+                        } else if let Some(c3) = prim_cd3 {
+                            c3[prim_idx].extend(0.0)
+                        } else {
+                            Vec4::ZERO
+                        };
+                        Vec4::new(
+                            raw_cd.x * tint_rgb.x,
+                            raw_cd.y * tint_rgb.y,
+                            raw_cd.z * tint_rgb.z,
+                            raw_cd.w,
+                        )
+                    });
+
+                    let tri_has_cd = has_cd
+                        && wcd
+                            .iter()
+                            .any(|c| c.w > 1e-4 || c.truncate().length_squared() > 1e-6);
+                    if tris_out.len() >= MAX_RENDER_TRIS {
+                        return Err(InspectError::RenderBudgetExceeded(format!(
+                            "expanded renderable triangle count exceeds safety cap ({MAX_RENDER_TRIS})"
+                        )));
+                    }
+                    tris_out.push(RenderTri {
+                        p: wp,
+                        n: wn,
+                        cd: wcd,
+                        mat_rgb,
+                        emissive_rgb,
+                        has_cd: tri_has_cd,
+                        has_explicit_base_color,
+                    });
+                }
+            }
+            PrimKind::Polyline { closed } => {
+                if range.len() < 2 {
+                    continue;
+                }
+                let line_rgb = Vec3::new(0.92, 0.72, 0.30);
+                let pts: Vec<Vec3> = range
+                    .map(|v| {
+                        let pt = geo.topology.vertex_to_point[v] as usize;
+                        world_offset + linear_mat * positions[pt]
+                    })
+                    .collect();
+                for w in pts.windows(2) {
+                    if lines_out.len() >= MAX_RENDER_LINES {
+                        return Err(InspectError::RenderBudgetExceeded(format!(
+                            "expanded renderable line count exceeds safety cap ({MAX_RENDER_LINES})"
+                        )));
+                    }
+                    lines_out.push(RenderLine {
+                        a: w[0],
+                        b: w[1],
+                        rgb: line_rgb,
+                    });
+                }
+                if closed {
+                    if lines_out.len() >= MAX_RENDER_LINES {
+                        return Err(InspectError::RenderBudgetExceeded(format!(
+                            "expanded renderable line count exceeds safety cap ({MAX_RENDER_LINES})"
+                        )));
+                    }
+                    lines_out.push(RenderLine {
+                        a: *pts.last().unwrap(),
+                        b: pts[0],
+                        rgb: line_rgb,
+                    });
+                }
+            }
+            PrimKind::Instance { .. } => {
+                if let Some((asset_id, t, r, s)) = geo.instance_trs(prim_idx)
+                    && let Some(proto) = geo.prototypes.get(asset_id as usize)
+                {
+                    let inst_linear = linear_mat * (Mat3::from_quat(r) * Mat3::from_diagonal(s));
+                    let det = inst_linear.determinant();
+                    let inst_normal_mat = if det.abs() > 1e-10 {
+                        inst_linear.inverse().transpose()
+                    } else {
+                        inst_linear
+                    };
+                    let inst_offset = world_offset + linear_mat * t;
+                    let local_tint = geo
+                        .get_attrib(AttributeDomain::Point, "instance_tint")
+                        .and_then(AttributeColumn::as_vec4)
+                        .and_then(|ts| {
+                            geo.topology
+                                .prim_points(prim_idx)
+                                .first()
+                                .and_then(|&pt| ts.get(pt as usize))
+                                .map(|c| c.truncate())
+                        })
+                        .unwrap_or(Vec3::ONE);
+                    collect_renderables(
+                        proto,
+                        RenderXform {
+                            offset: inst_offset,
+                            linear: inst_linear,
+                            normal: inst_normal_mat,
+                            tint_rgb: tint_rgb * local_tint,
+                        },
+                        depth + 1,
+                        tris_out,
+                        lines_out,
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Emit high-visibility 3D diamond/axis crosshair gizmos for gameplay empty markers (`@marker`)
+    if let Some(marker_names) = geo
+        .get_attrib(AttributeDomain::Point, "marker")
+        .and_then(AttributeColumn::as_strings)
+    {
+        let orients = geo
+            .get_attrib(AttributeDomain::Point, "orient")
+            .and_then(AttributeColumn::as_quat);
+        let arm = geo
+            .compute_bounds()
+            .map(|b| (b.size_vec().max_element() * 0.024).clamp(0.08, 0.45))
+            .unwrap_or(0.18);
+        let cyan = Vec3::new(0.20, 0.92, 0.96);
+        let coral = Vec3::new(1.0, 0.40, 0.52);
+
+        for (pt_idx, mname) in marker_names.iter().enumerate() {
+            if mname.trim().is_empty() || pt_idx >= positions.len() {
+                continue;
+            }
+            let c = world_offset + linear_mat * positions[pt_idx];
+            let q = orients.map_or(glam::Quat::IDENTITY, |qs| {
+                polyinvoker_geo::normalize_quat_safe(qs[pt_idx])
+            });
+            let ax = linear_mat * (q * Vec3::X) * arm;
+            let ay = linear_mat * (q * Vec3::Y) * arm;
+            let az = linear_mat * (q * Vec3::Z) * arm;
+
+            // Diamond ring + positive Y stem in cyan; negative Y probe axis in coral (shows wall-inward -Y)
+            for (a, b, rgb) in [
+                (c - ax, c + ax, cyan),
+                (c - az, c + az, cyan),
+                (c, c + ay, cyan),
+                (c, c - ay * 1.35, coral),
+                (c + ax, c + az, cyan),
+                (c + az, c - ax, cyan),
+                (c - ax, c - az, cyan),
+                (c - az, c + ax, cyan),
+            ] {
+                if lines_out.len() >= MAX_RENDER_LINES {
+                    return Err(InspectError::RenderBudgetExceeded(format!(
+                        "expanded renderable line count exceeds safety cap ({MAX_RENDER_LINES})"
+                    )));
+                }
+                lines_out.push(RenderLine { a, b, rgb });
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ViewBasis {
+    label: &'static str,
+    right: Vec3,
+    up: Vec3,
+    forward_towards_cam: Vec3,
+    is_ortho_axis: bool,
+}
+
+fn build_views() -> [ViewBasis; 4] {
+    let iso_fwd = Vec3::new(1.0, 0.76, 1.0).normalize();
+    let iso_right = Vec3::Y.cross(iso_fwd).normalize();
+    let iso_up = iso_fwd.cross(iso_right).normalize();
+
+    [
+        // Top-Left: Front (+Z camera looking toward -Z: +X right, +Y up)
+        ViewBasis {
+            label: "F",
+            right: Vec3::X,
+            up: Vec3::Y,
+            forward_towards_cam: Vec3::Z,
+            is_ortho_axis: true,
+        },
+        // Top-Right: Right (+X camera looking toward -X: -Z right, +Y up)
+        ViewBasis {
+            label: "R",
+            right: Vec3::NEG_Z,
+            up: Vec3::Y,
+            forward_towards_cam: Vec3::X,
+            is_ortho_axis: true,
+        },
+        // Bottom-Left: Top (+Y camera looking toward -Y: +X right, -Z up so +Z points down)
+        ViewBasis {
+            label: "T",
+            right: Vec3::X,
+            up: Vec3::NEG_Z,
+            forward_towards_cam: Vec3::Y,
+            is_ortho_axis: true,
+        },
+        // Bottom-Right: Isometric 3/4 view
+        ViewBasis {
+            label: "ISO",
+            right: iso_right,
+            up: iso_up,
+            forward_towards_cam: iso_fwd,
+            is_ortho_axis: false,
+        },
+    ]
+}
+
+#[derive(Clone, Copy)]
+struct PixelSample {
+    rgb: [u8; 3],
+    depth: f32,
+    normal: Vec3,
+    hit: bool,
+}
+
+fn srgb_u8(linear_or_val: Vec3) -> [u8; 3] {
+    let c = linear_or_val.clamp(Vec3::ZERO, Vec3::ONE);
+    [
+        (c.x * 255.0).round() as u8,
+        (c.y * 255.0).round() as u8,
+        (c.z * 255.0).round() as u8,
+    ]
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.0031308 {
+        12.92 * x
+    } else {
+        1.055 * libm::powf(x, 1.0 / 2.4) - 0.055
+    }
+}
+
+fn linear_to_srgb_vec3(v: Vec3) -> Vec3 {
+    Vec3::new(
+        linear_to_srgb_channel(v.x),
+        linear_to_srgb_channel(v.y),
+        linear_to_srgb_channel(v.z),
+    )
+}
+
+fn shade_fragment(
+    world_n: Vec3,
+    cd: Vec4,
+    mat_rgb: Vec3,
+    emissive_rgb: Vec3,
+    has_cd: bool,
+    has_explicit_base_color: bool,
+    mode: RenderColorMode,
+) -> Vec3 {
+    let n = world_n.normalize_or_zero();
+    let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
+    let fill_dir = Vec3::new(-0.62, 0.25, -0.45).normalize();
+    let key = n.dot(key_dir).max(0.0);
+    let fill = n.dot(fill_dir).max(0.0);
+    let hemi = 0.26 + 0.12 * (n.y * 0.5 + 0.5);
+    let lighting = (hemi + 0.62 * key + 0.20 * fill).clamp(0.15, 1.15);
+
+    match mode {
+        RenderColorMode::Material => {
+            // Follow glTF 2.0 COLOR_0 / baseColorFactor convention (matching `glb.rs` and `polyi serve`):
+            // - When `@Cd` is present and `@base_color` is omitted, `@Cd.rgb` (linear -> sRGB) IS the vertex albedo.
+            // - When both `@base_color` and `@Cd` are set, multiply `base_color * @Cd.rgb`.
+            // - When `@Cd` is absent, use explicit `@base_color` or the material-slot palette color.
+            let albedo = if has_cd {
+                let cd_srgb = linear_to_srgb_vec3(cd.truncate());
+                if has_explicit_base_color {
+                    mat_rgb * cd_srgb
+                } else {
+                    cd_srgb
+                }
+            } else {
+                mat_rgb
+            };
+            let lit = albedo * lighting;
+            let glow = if emissive_rgb.length_squared() > 1e-8 {
+                linear_to_srgb_vec3(emissive_rgb.clamp(Vec3::ZERO, Vec3::ONE)) * 0.85
+            } else {
+                Vec3::ZERO
+            };
+            (lit + glow).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+        RenderColorMode::CdRgb => {
+            let raw = Vec3::new(cd.x, cd.y, cd.z).clamp(Vec3::ZERO, Vec3::ONE);
+            // Keep faint shape shading when Cd.rgb is dark (0,0,0) so geometry silhouette & faces remain legible
+            let base_floor = Vec3::splat(0.11) * lighting;
+            (base_floor + raw * (0.78 + 0.22 * lighting)).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+        RenderColorMode::CdA => {
+            let a = cd.w.clamp(0.0, 1.0);
+            let cold = Vec3::new(0.16, 0.19, 0.26);
+            let moss = Vec3::new(0.22, 0.88, 0.36);
+            (cold.lerp(moss, a) * (0.72 + 0.28 * lighting)).clamp(Vec3::ZERO, Vec3::ONE)
+        }
+        RenderColorMode::Normal => (n * 0.5 + Vec3::splat(0.5)).clamp(Vec3::ZERO, Vec3::ONE),
+    }
+}
+
+fn choose_grid_step(world_span: f32) -> f32 {
+    let raw = (world_span / 8.0).max(0.05);
+    let pow10 = 10.0_f32.powf(raw.log10().floor());
+    let norm = raw / pow10;
+    if norm < 2.0 {
+        pow10
+    } else if norm < 5.0 {
+        2.0 * pow10
+    } else {
+        5.0 * pow10
+    }
+}
+
+fn render_tile(
+    tile_size: [usize; 2],
+    view: &ViewBasis,
+    tris: &[RenderTri],
+    lines: &[RenderLine],
+    bounds: Option<Aabb>,
+    clip_box: Option<Aabb>,
+    options: &RenderOptions,
+) -> Vec<PixelSample> {
+    let [tile_w, tile_h] = tile_size;
+    let bg = [24u8, 27, 34];
+    let is_focused = clip_box.is_some();
+    let mut buf = vec![
+        PixelSample {
+            rgb: bg,
+            depth: f32::NEG_INFINITY,
+            normal: Vec3::ZERO,
+            hit: false,
+        };
+        tile_w * tile_h
+    ];
+
+    let Some(b) = bounds.filter(Aabb::is_finite) else {
+        draw_hud(
+            &mut buf,
+            tile_w,
+            tile_h,
+            view.label,
+            options.color_mode,
+            is_focused,
+        );
+        return buf;
+    };
+
+    // Project the 8 world AABB corners into view space to auto-frame with 12% margin!
+    let lo = b.min_vec();
+    let hi = b.max_vec();
+    let mut vmin = Vec3::splat(f32::INFINITY);
+    let mut vmax = Vec3::splat(f32::NEG_INFINITY);
+    for cx in [lo.x, hi.x] {
+        for cy in [lo.y, hi.y] {
+            for cz in [lo.z, hi.z] {
+                let wp = Vec3::new(cx, cy, cz);
+                let vp = Vec3::new(
+                    wp.dot(view.right),
+                    wp.dot(view.up),
+                    wp.dot(view.forward_towards_cam),
+                );
+                vmin = vmin.min(vp);
+                vmax = vmax.max(vp);
+            }
+        }
+    }
+
+    let center_2d = Vec2::new(vmin.x * 0.5 + vmax.x * 0.5, vmin.y * 0.5 + vmax.y * 0.5);
+    let span_x = (vmax.x - vmin.x).max(1e-3);
+    let span_y = (vmax.y - vmin.y).max(1e-3);
+    let span = span_x.max(span_y) * 1.18;
+    if !span.is_finite() || !center_2d.is_finite() {
+        draw_hud(
+            &mut buf,
+            tile_w,
+            tile_h,
+            view.label,
+            options.color_mode,
+            is_focused,
+        );
+        return buf;
+    }
+    let half_span = span * 0.5;
+    let z_min = vmin.z;
+    let z_span = (vmax.z - vmin.z).max(1e-3);
+
+    // Draw background metric reference grid in orthographic F / R / T views
+    if options.show_grid && view.is_ortho_axis {
+        let step = choose_grid_step(span);
+        let x_start = ((center_2d.x - half_span) / step).floor() as i32;
+        let x_end = ((center_2d.x + half_span) / step).ceil() as i32;
+        for gx in x_start..=x_end {
+            let wx = gx as f32 * step;
+            let sx = (((wx - (center_2d.x - half_span)) / span) * tile_w as f32).round() as i32;
+            if sx >= 0 && (sx as usize) < tile_w {
+                let col = if gx == 0 { [50, 58, 74] } else { [32, 36, 46] };
+                for y in 0..tile_h {
+                    buf[y * tile_w + sx as usize].rgb = col;
+                }
+            }
+        }
+        let y_start = ((center_2d.y - half_span) / step).floor() as i32;
+        let y_end = ((center_2d.y + half_span) / step).ceil() as i32;
+        for gy in y_start..=y_end {
+            let wy = gy as f32 * step;
+            let sy =
+                ((1.0 - (wy - (center_2d.y - half_span)) / span) * tile_h as f32).round() as i32;
+            if sy >= 0 && (sy as usize) < tile_h {
+                let col = if gy == 0 { [50, 58, 74] } else { [32, 36, 46] };
+                for x in 0..tile_w {
+                    buf[sy as usize * tile_w + x].rgb = col;
+                }
+            }
+        }
+    }
+
+    let project_pt = |wp: Vec3| -> Vec3 {
+        let vx = wp.dot(view.right);
+        let vy = wp.dot(view.up);
+        let vz = (wp.dot(view.forward_towards_cam) - z_min) / z_span;
+        let px = ((vx - (center_2d.x - half_span)) / span) * tile_w as f32;
+        let py = (1.0 - (vy - (center_2d.y - half_span)) / span) * tile_h as f32;
+        Vec3::new(px, py, vz)
+    };
+
+    // Z-buffer half-space triangle rasterization (double-sided so thin sheets & glass render from all 4 views)
+    for tri in tris {
+        if let Some(cb) = &clip_box {
+            let tri_min = tri.p[0].min(tri.p[1]).min(tri.p[2]);
+            let tri_max = tri.p[0].max(tri.p[1]).max(tri.p[2]);
+            let cmin = cb.min_vec();
+            let cmax = cb.max_vec();
+            if tri_max.x < cmin.x
+                || tri_min.x > cmax.x
+                || tri_max.y < cmin.y
+                || tri_min.y > cmax.y
+                || tri_max.z < cmin.z
+                || tri_min.z > cmax.z
+            {
+                continue;
+            }
+        }
+
+        let s0 = project_pt(tri.p[0]);
+        let s1 = project_pt(tri.p[1]);
+        let s2 = project_pt(tri.p[2]);
+
+        let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as usize;
+        let max_x =
+            s0.x.max(s1.x)
+                .max(s2.x)
+                .ceil()
+                .min((tile_w - 1) as f32)
+                .max(0.0) as usize;
+        let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as usize;
+        let max_y =
+            s0.y.max(s1.y)
+                .max(s2.y)
+                .ceil()
+                .min((tile_h - 1) as f32)
+                .max(0.0) as usize;
+
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
+
+        let area2 = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+        if area2.abs() < 1e-5 {
+            continue;
+        }
+        let inv_area2 = 1.0 / area2;
+
+        for py in min_y..=max_y {
+            let fy = py as f32 + 0.5;
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let w0 = ((s1.x - fx) * (s2.y - fy) - (s1.y - fy) * (s2.x - fx)) * inv_area2;
+                let w1 = ((s2.x - fx) * (s0.y - fy) - (s2.y - fy) * (s0.x - fx)) * inv_area2;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                    continue;
+                }
+
+                if let Some(cb) = &clip_box {
+                    let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                    if !cb.contains(wp) {
+                        continue;
+                    }
+                }
+
+                let z = s0.z * w0 + s1.z * w1 + s2.z * w2;
+                let slot = &mut buf[py * tile_w + px];
+                if z > slot.depth {
+                    let mut interp_n =
+                        (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
+                    if interp_n.dot(view.forward_towards_cam) < 0.0
+                        && options.color_mode != RenderColorMode::Normal
+                    {
+                        interp_n = -interp_n;
+                    }
+                    let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
+                    let shaded = shade_fragment(
+                        interp_n,
+                        interp_cd,
+                        tri.mat_rgb,
+                        tri.emissive_rgb,
+                        tri.has_cd,
+                        tri.has_explicit_base_color,
+                        options.color_mode,
+                    );
+                    slot.depth = z;
+                    slot.normal = interp_n;
+                    slot.rgb = srgb_u8(shaded);
+                    slot.hit = true;
+                }
+            }
+        }
+    }
+
+    // Rasterize 3D polylines (e.g. curves / geodesic paths)
+    for ln in lines {
+        if !ln.a.is_finite() || !ln.b.is_finite() {
+            continue;
+        }
+        let (seg_a, seg_b) = if let Some(cb) = &clip_box {
+            let Some(clipped) = clip_segment_3d(ln.a, ln.b, cb) else {
+                continue;
+            };
+            clipped
+        } else {
+            (ln.a, ln.b)
+        };
+        let raw_a = project_pt(seg_a);
+        let raw_b = project_pt(seg_b);
+        if !raw_a.is_finite() || !raw_b.is_finite() {
+            continue;
+        }
+        let Some((a, b_pt)) = clip_segment_2d(raw_a, raw_b, tile_w as f32, tile_h as f32) else {
+            continue;
+        };
+        let dx = b_pt.x - a.x;
+        let dy = b_pt.y - a.y;
+        let steps = (dx.abs().max(dy.abs()).ceil() as usize).clamp(1, tile_w * 2);
+        let col = srgb_u8(ln.rgb);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = (a.x + dx * t).round() as i32;
+            let py = (a.y + dy * t).round() as i32;
+            let z = a.z + (b_pt.z - a.z) * t + 0.002;
+            for oy in 0..=1 {
+                for ox in 0..=1 {
+                    let xx = px.saturating_add(ox);
+                    let yy = py.saturating_add(oy);
+                    if xx >= 0 && (xx as usize) < tile_w && yy >= 0 && (yy as usize) < tile_h {
+                        let slot = &mut buf[yy as usize * tile_w + xx as usize];
+                        if z >= slot.depth {
+                            slot.depth = z;
+                            slot.rgb = col;
+                            slot.normal = view.forward_towards_cam;
+                            slot.hit = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Screen-space depth + normal discontinuity silhouette & crease outline pass
+    if options.outlines {
+        let snap = buf.clone();
+        for y in 1..(tile_h - 1) {
+            for x in 1..(tile_w - 1) {
+                let cur = snap[y * tile_w + x];
+                if !cur.hit {
+                    continue;
+                }
+                let neighbors = [
+                    snap[y * tile_w + (x - 1)],
+                    snap[y * tile_w + (x + 1)],
+                    snap[(y - 1) * tile_w + x],
+                    snap[(y + 1) * tile_w + x],
+                ];
+                let mut edge_strength = 0.0f32;
+                for nb in neighbors {
+                    if !nb.hit {
+                        edge_strength = 1.0;
+                        break;
+                    }
+                    if (cur.depth - nb.depth).abs() > 0.022 {
+                        edge_strength = edge_strength.max(0.85);
+                    } else if cur.normal.dot(nb.normal) < 0.58 {
+                        edge_strength = edge_strength.max(0.45);
+                    }
+                }
+                if edge_strength > 0.0 {
+                    let keep = 1.0 - 0.78 * edge_strength;
+                    let dst = &mut buf[y * tile_w + x].rgb;
+                    dst[0] = (dst[0] as f32 * keep) as u8;
+                    dst[1] = (dst[1] as f32 * keep) as u8;
+                    dst[2] = (dst[2] as f32 * keep) as u8;
+                }
+            }
+        }
+    }
+
+    draw_hud(
+        &mut buf,
+        tile_w,
+        tile_h,
+        view.label,
+        options.color_mode,
+        is_focused,
+    );
+    buf
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        _ => [0; 7],
+    }
+}
+
+fn draw_text_scaled(
+    buf: &mut [PixelSample],
+    tile_size: [usize; 2],
+    origin: [usize; 2],
+    text: &str,
+    scale: usize,
+    rgb: [u8; 3],
+) {
+    let [tile_w, tile_h] = tile_size;
+    let [x0, y0] = origin;
+    let mut cursor_x = x0;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = cursor_x + rx * scale + sx;
+                            let py = y0 + ry * scale + sy;
+                            if px < tile_w && py < tile_h {
+                                buf[py * tile_w + px].rgb = rgb;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cursor_x += 6 * scale;
+    }
+}
+
+fn draw_hud(
+    buf: &mut [PixelSample],
+    tile_w: usize,
+    tile_h: usize,
+    view_label: &str,
+    mode: RenderColorMode,
+    is_focused: bool,
+) {
+    if tile_w < 64 || tile_h < 32 {
+        return;
+    }
+    let sub_text = if is_focused {
+        format!("{} [FOCUS]", mode.badge_text())
+    } else {
+        mode.badge_text().to_string()
+    };
+    let box_w = ((view_label.len() + 1) * 12 + sub_text.len() * 6 + 14).min(tile_w - 4);
+    let box_h = 24usize.min(tile_h - 4);
+    for y in 6..(6 + box_h) {
+        for x in 6..(6 + box_w) {
+            let cur = &mut buf[y * tile_w + x].rgb;
+            cur[0] = ((cur[0] as u16 + 14) / 2) as u8;
+            cur[1] = ((cur[1] as u16 + 16) / 2) as u8;
+            cur[2] = ((cur[2] as u16 + 22) / 2) as u8;
+        }
+    }
+    draw_text_scaled(
+        buf,
+        [tile_w, tile_h],
+        [12, 11],
+        view_label,
+        2,
+        [235, 240, 248],
+    );
+    let offset_x = 12 + (view_label.len() + 1) * 12;
+    let badge_rgb = if is_focused {
+        [246, 198, 104]
+    } else {
+        [148, 178, 214]
+    };
+    draw_text_scaled(
+        buf,
+        [tile_w, tile_h],
+        [offset_x, 14],
+        &sub_text,
+        1,
+        badge_rgb,
+    );
+}
+
+fn resolve_focus_aabb(
+    geo: &Geometry,
+    options: &RenderOptions,
+) -> Result<Option<Aabb>, InspectError> {
+    if let Some(fb) = options.focus_bounds {
+        return Ok(Some(fb));
+    }
+    let Some(gname) = &options.focus_group else {
+        return Ok(None);
+    };
+    let mask = geo
+        .resolve_point_mask(gname)
+        .ok_or_else(|| InspectError::InvalidFocusGroup(gname.clone()))?;
+    let positions = geo.positions();
+    let selected_pts: Vec<Vec3> = positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| mask[i].then_some(p))
+        .collect();
+    let raw_box = Aabb::from_points(&selected_pts)
+        .ok_or_else(|| InspectError::InvalidFocusGroup(gname.clone()))?;
+    // Expand section box slightly (8% of max span, min 4 cm) so surface offset details like vines aren't sliced off
+    let pad = (raw_box.size_vec().max_element() * 0.08).max(0.04);
+    Ok(Some(Aabb::new(
+        raw_box.min_vec() - Vec3::splat(pad),
+        raw_box.max_vec() + Vec3::splat(pad),
+    )))
+}
+
+fn clip_segment_3d(a: Vec3, b: Vec3, aabb: &Aabb) -> Option<(Vec3, Vec3)> {
+    let lo = aabb.min_vec();
+    let hi = aabb.max_vec();
+    let d = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for axis in 0..3 {
+        let p0 = a[axis];
+        let dir = d[axis];
+        let min_v = lo[axis];
+        let max_v = hi[axis];
+        if dir.abs() < 1e-12 {
+            if p0 < min_v || p0 > max_v {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let mut ta = (min_v - p0) * inv;
+            let mut tb = (max_v - p0) * inv;
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+fn clip_segment_2d(a: Vec3, b: Vec3, w: f32, h: f32) -> Option<(Vec3, Vec3)> {
+    let d = b - a;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for (p0, dir, min_v, max_v) in [(a.x, d.x, -2.0f32, w + 2.0), (a.y, d.y, -2.0f32, h + 2.0)] {
+        if dir.abs() < 1e-12 {
+            if p0 < min_v || p0 > max_v {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / dir;
+            let mut ta = (min_v - p0) * inv;
+            let mut tb = (max_v - p0) * inv;
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
+}
+
+/// Renders a `2x2` four-view (`F` / `R` / `T` / `ISO`) Z-buffer snapshot of `geo` into PNG bytes.
+pub fn render_quad_sheet_png(
+    geo: &Geometry,
+    options: &RenderOptions,
+) -> Result<Vec<u8>, InspectError> {
+    let total_size = options.size.clamp(128, 4096) as usize;
+    let even_size = total_size & !1;
+    let tile_size = even_size / 2;
+
+    let mut tris = Vec::new();
+    let mut lines = Vec::new();
+    collect_renderables(
+        geo,
+        RenderXform {
+            offset: Vec3::ZERO,
+            linear: Mat3::IDENTITY,
+            normal: Mat3::IDENTITY,
+            tint_rgb: Vec3::ONE,
+        },
+        0,
+        &mut tris,
+        &mut lines,
+    )?;
+    let clip_box = resolve_focus_aabb(geo, options)?;
+    let bounds = clip_box.or_else(|| geo.compute_bounds());
+    let views = build_views();
+
+    let tiles: Vec<Vec<PixelSample>> = views
+        .iter()
+        .map(|v| {
+            render_tile(
+                [tile_size, tile_size],
+                v,
+                &tris,
+                &lines,
+                bounds,
+                clip_box,
+                options,
+            )
+        })
+        .collect();
+
+    let mut rgba = vec![255u8; even_size * even_size * 4];
+    for (q_idx, tile) in tiles.iter().enumerate() {
+        let qx = (q_idx % 2) * tile_size;
+        let qy = (q_idx / 2) * tile_size;
+        for ty in 0..tile_size {
+            for tx in 0..tile_size {
+                let dst_idx = ((qy + ty) * even_size + (qx + tx)) * 4;
+                let rgb = tile[ty * tile_size + tx].rgb;
+                rgba[dst_idx] = rgb[0];
+                rgba[dst_idx + 1] = rgb[1];
+                rgba[dst_idx + 2] = rgb[2];
+                rgba[dst_idx + 3] = 255;
+            }
+        }
+    }
+
+    // Crisp 2px crosshair divider between the 4 viewports
+    let div_col = [68u8, 76, 94];
+    let mid = tile_size;
+    for i in 0..even_size {
+        for d in [mid.saturating_sub(1), mid] {
+            let h_idx = (d * even_size + i) * 4;
+            rgba[h_idx..h_idx + 3].copy_from_slice(&div_col);
+            let v_idx = (i * even_size + d) * 4;
+            rgba[v_idx..v_idx + 3].copy_from_slice(&div_col);
+        }
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, even_size as u32, even_size as u32);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&rgba)?;
+    }
+    Ok(png_bytes)
+}
+
+/// Renders a `2x2` four-view PNG snapshot directly to disk (creating parent directories if needed).
+pub fn render_quad_sheet_to_file(
+    geo: &Geometry,
+    path: impl AsRef<Path>,
+    options: &RenderOptions,
+) -> Result<(), InspectError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| InspectError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let bytes = render_quad_sheet_png(geo, options)?;
+    fs::write(path, bytes).map_err(|source| InspectError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}

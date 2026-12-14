@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
+
+jobs:
+  lint-docs-and-msrv:
+    name: Format, Clippy, Docs, Zero-cc & MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify formatting
+        run: cargo fmt --all --check
+      - name: Run clippy across workspace targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify workspace documentation builds without warnings
+        run: cargo doc --workspace --no-deps
+      - name: Verify zero C/C++ (cc) build dependencies
+        run: |
+          if [ -n "$(cargo tree --workspace -i cc 2>/dev/null)" ]; then
+            echo "Unexpected C/C++ build dependency 'cc' found in dependency tree!"
+            cargo tree --workspace -i cc
+            exit 1
+          fi
+      - name: Verify slim wasm32-unknown-unknown build (zero meshopt-pure on wasm32)
+        run: |
+          cargo build -p polyinvoker-wasm --target wasm32-unknown-unknown --profile wasm-release
+          if [ -n "$(cargo tree -p polyinvoker-wasm --target wasm32-unknown-unknown -i meshopt-pure 2>/dev/null)" ]; then
+            echo "Unexpected desktop-only dependency 'meshopt-pure' found in wasm32 build!"
+            cargo tree -p polyinvoker-wasm --target wasm32-unknown-unknown -i meshopt-pure
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - name: Check MSRV (Rust 1.90)
+        run: cargo check --workspace --all-targets
+
+  test-and-schema:
+    name: Build, Test & Schema (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace test suite
+        run: cargo test --workspace
+      - name: Validate CLI JSON Schema & progressive catalog generation
+        run: |
+          cargo run -p polyinvoker-cli -- schema list > catalog.json
+          cargo run -p polyinvoker-cli -- schema operators --op bevel > bevel_schema.json
+          cargo run -p polyinvoker-cli -- schema operators > schema.json
+          cargo run -p polyinvoker-cli -- schema graph > graph_schema.json
+          cargo run -p polyinvoker-cli -- schema report > report_schema.json

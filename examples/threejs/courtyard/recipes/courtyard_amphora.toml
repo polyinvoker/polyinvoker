@@ -1,0 +1,80 @@
+# Hollow Thin-Walled Terracotta Amphora (revolve thickness + $eval + chipped ridge rim)
+[params]
+seed = 61
+amphora_r = 0.32
+amphora_h = 0.88
+amphora_wall = 0.030
+chip_ratio = 0.82
+
+[nodes.amphora_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 18
+points = [
+  [0.0, 0.0, 0.0],
+  ["$eval(amphora_r * 0.56)", 0.0, 0.0],
+  ["$eval(amphora_r * 0.68)", 0.04, 0.0],
+  ["$eval(amphora_r * 1.00)", "$eval(amphora_h * 0.34)", 0.0],
+  ["$eval(amphora_r * 0.86)", "$eval(amphora_h * 0.68)", 0.0],
+  ["$eval(amphora_r * 0.44)", "$eval(amphora_h * 0.84)", 0.0],
+  ["$eval(amphora_r * 0.58)", "$amphora_h", 0.0]
+]
+
+[nodes.amphora_vessel]
+op = "revolve"
+inputs = ["amphora_profile"]
+segments = 20
+caps = true
+thickness = "$amphora_wall"
+crease_angle_deg = 42.0
+material = "terracotta"
+
+[nodes.amphora_flat_base]
+op = "clip"
+inputs = ["amphora_vessel"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+cut_material = "terracotta"
+
+[nodes.amphora_chipped]
+op = "clip"
+inputs = ["amphora_flat_base"]
+origin = [0.05, "$eval(amphora_h * chip_ratio)", 0.0]
+normal = [0.56, 0.82, 0.14]
+keep = "back"
+roughness_amplitude = 0.028
+roughness_frequency = 4.6
+roughness_style = "ridge"
+roughness_detail = 2
+seed = "$seed"
+cut_material = "clay_interior"
+
+[nodes.amphora_ao]
+op = "attrib_occlusion"
+inputs = ["amphora_chipped"]
+samples = 12
+max_distance = 0.8
+
+[nodes.amphora_curv]
+op = "measure"
+inputs = ["amphora_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.amphora_final]
+op = "attrib_expr"
+inputs = ["amphora_curv"]
+domain = "point"
+expr = "ao = clamp(0.36 + 0.64 * (1.0 - @ao), 0.22, 1.0); wear = clamp(@curvature * 0.18, -0.05, 0.14); g = fbm(@P * 4.4, 3, ${seed} + 11) * 0.08; dirt = smoothstep(0.22, 0.0, @P.y) * 0.28; base = mix(vec3(0.64 + g, 0.34 + g * 0.6, 0.21 + g * 0.4), vec3(0.24, 0.26, 0.16), dirt); @Cd = vec4(clamp(base * ao + vec3(wear * 0.36), 0.05, 1.0), 1.0);"
+
+[output]
+target = "amphora_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

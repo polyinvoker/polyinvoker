@@ -1,0 +1,128 @@
+[params]
+seed = 29
+breach_x = 0.85
+breach_y = 3.55
+breach_radius = 1.05
+r_style = "ridge"
+
+# Solid stone gateway wall block
+[nodes.wall_raw]
+op = "box"
+size = [4.6, 3.9, 0.86]
+center = [0.0, 1.95, 0.0]
+divisions = [10, 10, 3]
+
+[nodes.wall_bev]
+op = "bevel"
+inputs = ["wall_raw"]
+width = 0.045
+segments = 2
+
+[nodes.wall_eroded]
+op = "attrib_expr"
+inputs = ["wall_bev"]
+domain = "point"
+expr = "w = smoothstep(0.06, 0.35, @P.y); @P = @P + normalize(@N) * (fbm(@P * 1.9, 3, ${seed}) * 0.022 * w);"
+
+[nodes.wall_mat]
+op = "attrib_create"
+inputs = ["wall_eroded"]
+domain = "primitive"
+name = "material"
+value = "concrete_outer"
+
+# Arch doorway cutout (tall box + horizontal cylinder top)
+[nodes.door_rect]
+op = "box"
+size = [2.2, 2.0, 1.4]
+center = [0.0, 0.90, 0.0]
+
+[nodes.door_top_raw]
+op = "cylinder"
+radius = 1.10
+height = 1.4
+segments = 20
+
+[nodes.door_top]
+op = "transform"
+inputs = ["door_top_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 1.90, 0.0]
+
+[nodes.door_cutter]
+op = "boolean"
+inputs = ["door_rect", "door_top"]
+mode = "union"
+
+[nodes.arch_clean]
+op = "boolean"
+inputs = ["wall_mat", "door_cutter"]
+mode = "subtract"
+cut_material = "concrete_outer"
+
+# Diagonal weathered breach on top corner via sharp ridge clip!
+[nodes.arch_breached]
+op = "clip"
+inputs = ["arch_clean"]
+origin = ["$breach_x", "$breach_y", 0.0]
+normal = [0.48, 0.86, 0.14]
+keep = "back"
+roughness_amplitude = 0.18
+roughness_frequency = 2.0
+roughness_style = "$r_style"
+roughness_detail = 2
+seed = "$seed"
+cut_material = "concrete_interior"
+
+# Ground flush at Y=0
+[nodes.arch_grounded]
+op = "clip"
+inputs = ["arch_breached"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+cut_material = "concrete_outer"
+
+[nodes.arch_ao]
+op = "attrib_occlusion"
+inputs = ["arch_grounded"]
+samples = 14
+max_distance = 1.5
+compute_sky_occlusion = true
+
+[nodes.arch_curv]
+op = "measure"
+inputs = ["arch_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.arch_cd_outer]
+op = "attrib_expr"
+inputs = ["arch_curv"]
+domain = "point"
+expr = "ao = clamp(0.36 + 0.64 * (1.0 - @ao), 0.25, 1.0); wear = clamp(@curvature * 0.20, -0.07, 0.15); grime = fbm(@P * 1.8, 3, ${seed} + 17) * 0.08; moss = (smoothstep(1.1, 0.0, @P.y) + smoothstep(2.9, 3.9, @P.y) * 0.45) * (fbm(@P * 1.7, 3, ${seed} + 23) * 0.5 + 0.5) * 0.55; base = mix(vec3(0.54 + grime, 0.52 + grime * 0.9, 0.47 + grime * 0.8), vec3(0.15, 0.27, 0.11), clamp(moss, 0.0, 0.72)); @Cd = vec4(clamp(base * ao + vec3(wear * 0.48), 0.05, 1.0), 1.0);"
+
+[nodes.arch_int_grp]
+op = "group_by_expr"
+inputs = ["arch_cd_outer"]
+domain = "primitive"
+group_name = "is_int"
+expr = "@material == \"concrete_interior\""
+
+[nodes.arch_final]
+op = "attrib_expr"
+inputs = ["arch_int_grp"]
+domain = "point"
+group = "is_int"
+expr = "ao = clamp(0.32 + 0.68 * (1.0 - @ao), 0.22, 1.0); g = (worley(@P * 4.8, ${seed} + 31) - 0.5) * 0.14; @Cd = vec4(clamp(vec3(0.36 + g, 0.34 + g, 0.31 + g) * ao, 0.05, 1.0), 1.0);"
+
+[output]
+target = "arch_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

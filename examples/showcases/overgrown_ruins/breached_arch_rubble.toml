@@ -1,0 +1,429 @@
+# Procedural Showcase: Breached Concourse Archway, Exposed Rebar & SDF Rubble Mound
+# Demonstrates:
+#   1. `boolean` (exact manifold CSG subtract) preserving multi-material provenance (brick / plaster / concrete)
+#      while overriding newly fractured cross-sections (`cut_material = "concrete"`) and emitting `boolean_cut`.
+#   2. `scatter` + `copy_to_points` exclusively on `group = "boolean_cut"` to sprout bent rusted steel rebar
+#      (`@material = "rust"`, `@extra_nocollide = 1` -> generic GltfNode extras `{"nocollide": 1}`).
+#   3. `sdf_remesh` (oriented BVH signed distance + polynomial smooth union + 3D FBM erosion + `ground_clip_y = 0.0`
+#      + automatic `@skirt` weight) fusing fallen masonry slabs into a watertight SDF rubble talus mound.
+#   4. Full 4-channel physical weathering `COLOR_0` (AO, under-arch drip streaks, bevel wear, moss skirt).
+#
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/breached_arch_rubble.toml --out out/breached_arch_rubble.glb --render out/breached_arch_rubble.png
+
+# ============================================================================
+# 1. Base Multi-Material Arcade Wall (Concrete Plinth + Brick Masonry + Plaster Cornice)
+# ============================================================================
+
+[nodes.threshold_slab_raw]
+op = "box"
+size = [5.56, 0.12, 1.04]
+center = [0.0, 0.06, 0.0]
+
+[nodes.plinth_left_raw]
+op = "box"
+size = [1.85, 0.48, 0.88]
+center = [-1.85, 0.24, 0.0]
+
+[nodes.plinth_right_raw]
+op = "box"
+size = [1.85, 0.48, 0.88]
+center = [1.85, 0.24, 0.0]
+
+[nodes.plinths_merged]
+op = "merge"
+inputs = ["threshold_slab_raw", "plinth_left_raw", "plinth_right_raw"]
+
+[nodes.plinths_mat]
+op = "attrib_create"
+inputs = ["plinths_merged"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.main_wall_raw]
+op = "box"
+size = [5.30, 3.05, 0.68]
+center = [0.0, 1.88, 0.0]
+
+[nodes.pier_left_raw]
+op = "box"
+size = [0.76, 3.05, 0.82]
+center = [-2.28, 1.88, 0.0]
+
+[nodes.pier_right_raw]
+op = "box"
+size = [0.76, 3.05, 0.82]
+center = [2.28, 1.88, 0.0]
+
+[nodes.brick_structure_merged]
+op = "merge"
+inputs = ["main_wall_raw", "pier_left_raw", "pier_right_raw"]
+
+[nodes.brick_structure_mat]
+op = "attrib_create"
+inputs = ["brick_structure_merged"]
+domain = "primitive"
+name = "material"
+value = "brick"
+
+[nodes.cornice_raw]
+op = "box"
+size = [5.52, 0.34, 0.92]
+center = [0.0, 3.48, 0.0]
+
+[nodes.cornice_mat]
+op = "attrib_create"
+inputs = ["cornice_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.wall_blank]
+op = "merge"
+inputs = ["plinths_mat", "brick_structure_mat", "cornice_mat"]
+
+# Carve the central Roman/Metro arched passageway above the 0.12m stone threshold (lined with smooth "plaster" soffit reveal)
+[nodes.arch_lower_box]
+op = "box"
+size = [1.94, 1.54, 1.60]
+center = [0.0, 0.89, 0.0]
+
+[nodes.arch_barrel_cyl_raw]
+op = "cylinder"
+radius = 0.97
+height = 1.60
+center = [0.0, 1.66, 0.0]
+segments = 28
+height_segments = 1
+
+[nodes.arch_barrel_cyl]
+op = "transform"
+inputs = ["arch_barrel_cyl_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+pivot = [0.0, 1.66, 0.0]
+
+[nodes.arch_void]
+op = "merge"
+inputs = ["arch_lower_box", "arch_barrel_cyl"]
+
+[nodes.arched_wall]
+op = "boolean"
+inputs = ["wall_blank", "arch_void"]
+mode = "subtract"
+cut_material = "plaster"
+crease_angle_deg = 38.0
+
+# ============================================================================
+# 2. Jagged Structural Collapse Breach via Manifold CSG (`boolean_cut` Provenance)
+# ============================================================================
+
+[nodes.breach_lobe_a]
+op = "sphere"
+radius = 1.24
+center = [1.18, 3.05, 0.06]
+subdivisions = 3
+
+[nodes.breach_lobe_b]
+op = "sphere"
+radius = 1.22
+center = [2.25, 3.15, -0.04]
+subdivisions = 3
+
+[nodes.breach_lobe_c]
+op = "sphere"
+radius = 0.78
+center = [0.42, 3.42, 0.08]
+subdivisions = 2
+
+[nodes.breach_cutter_smooth]
+op = "merge"
+inputs = ["breach_lobe_a", "breach_lobe_b", "breach_lobe_c"]
+
+# Displace collapse cutter with 3D FBM noise so fracture edges are craggy and non-boxy
+[nodes.breach_cutter_jagged]
+op = "attrib_noise"
+inputs = ["breach_cutter_smooth"]
+domain = "point"
+name = "P"
+noise_type = "fbm"
+frequency = 1.55
+octaves = 3
+amplitude = 0.24
+seed = 305
+
+[nodes.breached_wall_raw]
+op = "boolean"
+inputs = ["arched_wall", "breach_cutter_jagged"]
+mode = "subtract"
+cut_material = "concrete"
+crease_angle_deg = 36.0
+
+# Linearly subdivide the post-boolean masonry shell twice so flat walls & cornice have
+# dense interior vertices — localizing convex bevel wear (COLOR_0.b) tightly to actual arrises!
+[nodes.breached_wall]
+op = "subdivide"
+inputs = ["breached_wall_raw"]
+mode = "linear"
+iterations = 2
+
+# ============================================================================
+# 3. Bent Rusted Steel Rebar Scattered Exclusively on `boolean_cut` (`extra_nocollide = 1`)
+# ============================================================================
+
+[nodes.rebar_spine]
+op = "curve"
+mode = "catmull_rom"
+points = [
+    [0.0, -0.07, 0.0],
+    [0.0, 0.14, 0.0],
+    [0.015, 0.28, -0.045],
+    [0.035, 0.40, -0.13]
+]
+samples = 10
+
+[nodes.rebar_rod_raw]
+op = "sweep"
+inputs = ["rebar_spine"]
+radius = 0.015
+sides = 6
+scale_start = 1.0
+scale_end = 0.82
+caps = true
+material = "rust"
+
+[nodes.rebar_proto]
+op = "attrib_create"
+inputs = ["rebar_rod_raw"]
+domain = "primitive"
+name = "extra_nocollide"
+value = 1
+
+[nodes.cut_rebar_pts_raw]
+op = "scatter"
+inputs = ["breached_wall"]
+group = "boolean_cut"
+count = 26
+relax_iterations = 3
+seed = 77
+
+[nodes.cut_rebar_pts]
+op = "attrib_expr"
+inputs = ["cut_rebar_pts_raw"]
+domain = "point"
+expr = """
+let h = fract(sin(@ptnum * 12.9898 + 4.1414) * 43758.5453);
+let twist = fract(sin(@ptnum * 78.233 + 1.732) * 24634.6345) * 6.28318;
+@pscale = 0.72 + 0.52 * h;
+@up = normalize(vec3(cos(twist) * 0.35, -1.0, sin(twist) * 0.35));
+"""
+
+[nodes.exposed_rebar]
+op = "copy_to_points"
+inputs = ["rebar_proto", "cut_rebar_pts"]
+align_to_normal = true
+pack_instances = false
+
+# ============================================================================
+# 4. Voxel-Fused Rubble Mound at Base of Breach (`sdf_remesh` + Ground Clip & Skirt)
+# ============================================================================
+
+[nodes.debris_1]
+op = "box"
+size = [1.18, 0.56, 0.88]
+center = [1.32, 0.24, 0.42]
+
+[nodes.debris_1_rot]
+op = "transform"
+inputs = ["debris_1"]
+rotate_deg = [16.0, -24.0, -18.0]
+pivot = [1.32, 0.24, 0.42]
+
+[nodes.debris_2]
+op = "box"
+size = [0.96, 0.68, 0.78]
+center = [1.68, 0.48, 0.05]
+
+[nodes.debris_2_rot]
+op = "transform"
+inputs = ["debris_2"]
+rotate_deg = [-12.0, 18.0, 22.0]
+pivot = [1.68, 0.48, 0.05]
+
+[nodes.debris_3]
+op = "box"
+size = [0.92, 0.44, 0.82]
+center = [0.76, 0.18, 0.74]
+
+[nodes.debris_3_rot]
+op = "transform"
+inputs = ["debris_3"]
+rotate_deg = [11.0, 34.0, -14.0]
+pivot = [0.76, 0.18, 0.74]
+
+[nodes.debris_4]
+op = "box"
+size = [1.05, 0.48, 0.84]
+center = [1.36, 0.22, -0.52]
+
+[nodes.debris_4_rot]
+op = "transform"
+inputs = ["debris_4"]
+rotate_deg = [-18.0, -28.0, 15.0]
+pivot = [1.36, 0.22, -0.52]
+
+[nodes.debris_5]
+op = "sphere"
+radius = 0.52
+center = [1.10, 0.34, 0.06]
+subdivisions = 2
+
+[nodes.debris_6]
+op = "sphere"
+radius = 0.38
+center = [0.38, 0.14, 0.32]
+subdivisions = 2
+
+[nodes.debris_pile_raw]
+op = "merge"
+inputs = [
+    "debris_1_rot",
+    "debris_2_rot",
+    "debris_3_rot",
+    "debris_4_rot",
+    "debris_5",
+    "debris_6"
+]
+
+[nodes.rubble_mound]
+op = "sdf_remesh"
+inputs = ["debris_pile_raw"]
+voxel_size = 0.055
+blend_radius = 0.20
+iso_offset = 0.01
+noise_amplitude = 0.032
+noise_frequency = 2.35
+noise_octaves = 3
+noise_seed = 91
+ground_clip_y = 0.0
+skirt_height = 0.42
+material = "concrete"
+crease_angle_deg = 48.0
+
+# Angular fallen brick masonry fragments half-buried in the fused SDF talus mound
+[nodes.brick_frag_a_raw]
+op = "box"
+size = [0.48, 0.26, 0.32]
+center = [0.96, 0.46, 0.56]
+divisions = [2, 1, 2]
+
+[nodes.brick_frag_a]
+op = "transform"
+inputs = ["brick_frag_a_raw"]
+rotate_deg = [24.0, -32.0, -19.0]
+pivot = [0.96, 0.46, 0.56]
+
+[nodes.brick_frag_b_raw]
+op = "box"
+size = [0.44, 0.24, 0.30]
+center = [1.46, 0.52, -0.34]
+divisions = [2, 1, 2]
+
+[nodes.brick_frag_b]
+op = "transform"
+inputs = ["brick_frag_b_raw"]
+rotate_deg = [-21.0, 29.0, 17.0]
+pivot = [1.46, 0.52, -0.34]
+
+[nodes.brick_frags_merged]
+op = "merge"
+inputs = ["brick_frag_a", "brick_frag_b"]
+
+[nodes.brick_frags_eroded]
+op = "attrib_noise"
+inputs = ["brick_frags_merged"]
+domain = "point"
+name = "P"
+frequency = 3.2
+amplitude = 0.015
+seed = 51
+
+[nodes.brick_frags]
+op = "attrib_create"
+inputs = ["brick_frags_eroded"]
+domain = "primitive"
+name = "material"
+value = "brick"
+
+# ============================================================================
+# 5. Scene Assembly & 4-Channel Physical Weathering (`COLOR_0`)
+# ============================================================================
+
+[nodes.scene_merged]
+op = "merge"
+inputs = ["breached_wall", "exposed_rebar", "rubble_mound", "brick_frags"]
+
+[nodes.scene_measured]
+op = "measure"
+inputs = ["scene_merged"]
+curvature_scale = 1.25
+
+[nodes.scene_occluded_raw]
+op = "attrib_occlusion"
+inputs = ["scene_measured"]
+samples = 22
+max_distance = 1.8
+bias = 0.005
+compute_sky_occlusion = true
+sky_cone_deg = 45.0
+
+[nodes.scene_curv_blur]
+op = "attrib_blur"
+inputs = ["scene_occluded_raw"]
+name = "curvature"
+iterations = 2
+weight = 0.45
+respect_material_seams = true
+
+[nodes.scene_occluded]
+op = "attrib_blur"
+inputs = ["scene_curv_blur"]
+name = "ao"
+iterations = 2
+weight = 0.40
+
+[nodes.breached_arch_ruin]
+op = "attrib_expr"
+inputs = ["scene_occluded"]
+domain = "point"
+expr = """
+let h = max(0.0, @P.y);
+// R: Multi-ray crevice AO + concave cavity dirt accumulation
+let r = clamp(@ao * 0.88 + max(0.0, -@curvature) * 0.25 + smoothstep(0.32, 0.0, h) * 0.28, 0.0, 1.0);
+
+// G: Vertical rainwater runoff streaks beneath the cornice, arch soffit, and fracture overhang
+let streak = 0.5 + 0.5 * sin(@P.x * 21.0 + @P.z * 19.0 + sin(@P.y * 5.0) * 1.4);
+let g = clamp(@sky_occlusion * (1.0 - abs(@N.y)) * streak * 0.90, 0.0, 1.0);
+
+// B: Exposed convex fracture bevel wear & chipped masonry arrises
+let b = clamp(max(0.0, @curvature) * 1.15, 0.0, 1.0);
+
+// A: Ground humus/moss skirt transition driven by sdf_remesh @skirt on the rubble mound + plinth base
+let plinth_skirt = smoothstep(0.28, 0.01, h) * 0.72;
+let a = clamp(max(@skirt * 0.92, plinth_skirt) * (0.60 + 0.40 * @ao), 0.0, 0.95);
+@Cd = vec4(r, g, b, a);
+"""
+
+[output]
+target = "breached_arch_ruin"
+assertions = [
+    "prim_count > 1200",
+    "bbox.min.y >= -0.03",
+    "bbox.max.y > 3.55",
+    "has_nan == false",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0",
+    "floating_components == 0",
+    "groups.boolean_cut.selected_count > 60"
+]

@@ -1,0 +1,72 @@
+# Reusable PolyInvoker Subgraph Module: 4-Channel Physical Weathering (`COLOR_0`)
+# Channels:
+#   R = Multi-ray ambient/crevice occlusion + concave fold dirt accumulation
+#   G = Vertical rainwater runoff drip streaks under overhangs
+#   B = 3D dihedral convex bevel/arris wear
+#   A = Ground humus/moss skirt transition (combines upstream `@skirt` from `sdf_remesh` + base height proximity)
+
+input_ports = ["in"]
+
+[params]
+curvature_scale = 1.25
+ao_samples = 22
+ao_distance = 2.2
+blur_iterations = 2
+drip_freq = 19.0
+wear_boost = 1.15
+base_skirt_height = 0.32
+max_skirt_y = 1.25
+
+[nodes.measured]
+op = "measure"
+inputs = ["$in"]
+curvature_scale = "$curvature_scale"
+
+[nodes.occluded_raw]
+op = "attrib_occlusion"
+inputs = ["measured"]
+samples = "$ao_samples"
+max_distance = "$ao_distance"
+bias = 0.005
+compute_sky_occlusion = true
+sky_cone_deg = 45.0
+
+[nodes.curv_blurred]
+op = "attrib_blur"
+inputs = ["occluded_raw"]
+name = "curvature"
+iterations = "$blur_iterations"
+weight = 0.45
+respect_material_seams = true
+
+[nodes.ao_blurred]
+op = "attrib_blur"
+inputs = ["curv_blurred"]
+name = "ao"
+iterations = "$blur_iterations"
+weight = 0.40
+
+[nodes.weathered_4ch]
+op = "attrib_expr"
+inputs = ["ao_blurred"]
+domain = "point"
+expr = """
+let h = max(0.0, @P.y);
+let r = clamp(@ao * 0.88 + max(0.0, -@curvature) * 0.25 + smoothstep(${base_skirt_height}, 0.0, h) * 0.25, 0.0, 1.0);
+
+let streak = 0.5 + 0.5 * sin(@P.x * ${drip_freq} + @P.z * (${drip_freq} * 0.91) + sin(@P.y * 4.5) * 1.3);
+let g = clamp(@sky_occlusion * (1.0 - abs(@N.y)) * streak * 0.90, 0.0, 1.0);
+
+let b = clamp(max(0.0, @curvature) * ${wear_boost}, 0.0, 1.0);
+
+let ground_band = step(h, ${max_skirt_y});
+// Restrict automatic height-based skirt to vertical wall/curb bases so flat horizontal roads stay A = 0.0,
+// while honoring explicit volumetric `@skirt` weights emitted by `sdf_remesh` mounds & root collars!
+let vertical_wall_mask = 1.0 - smoothstep(0.45, 0.82, abs(@N.y));
+let auto_skirt = smoothstep(${base_skirt_height}, 0.01, h) * vertical_wall_mask * 0.68;
+let a = clamp(max(@skirt * 0.92, auto_skirt) * ground_band * (0.58 + 0.42 * @ao), 0.0, 0.95);
+@Cd = vec4(r, g, b, a);
+"""
+
+[output]
+target = "weathered_4ch"

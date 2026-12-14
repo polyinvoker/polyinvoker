@@ -1,0 +1,102 @@
+# Core SOP Example: Hard-Surface Bevel, Voronoi Fracture, Box UV & Sim-Ready Convex Colliders
+# Demonstrates: `bevel`, `clip`, `voronoi_fracture`, `uv_project`, `convex_decomposition`, and top-level `[params]`.
+# Run:
+#   polyi eval examples/core/fractured_pillar_colliders.toml --out out/pillar.glb
+#   polyi eval examples/core/fractured_pillar_colliders.toml -p fracture_pieces=8 -p seed=99 -p cell_gap=0.03 --node sim_colliders --out out/pillar_colliders.glb --out out/pillar_colliders.usda
+
+[params]
+bevel_width = 0.10
+clip_height = 2.55
+fracture_pieces = 5
+cell_gap = 0.018
+fracture_roughness = 0.03
+seed = 21
+uv_scale = 0.5
+max_colliders = 6
+outer_material = "concrete"
+interior_material = "concrete_floor"
+
+[nodes.base_raw]
+op = "box"
+size = [1.8, 0.4, 1.8]
+center = [0.0, 0.2, 0.0]
+
+[nodes.base_bevel]
+op = "bevel"
+inputs = ["base_raw"]
+width = 0.06
+segments = 1
+
+[nodes.shaft_raw]
+op = "box"
+size = [1.0, 2.8, 1.0]
+center = [0.0, 1.70, 0.0]
+
+[nodes.shaft_bevel]
+op = "bevel"
+inputs = ["shaft_raw"]
+width = "$bevel_width"
+segments = 2
+
+[nodes.pillar_solid]
+op = "boolean"
+inputs = ["base_bevel", "shaft_bevel"]
+mode = "union"
+
+[nodes.pillar_mat]
+op = "attrib_create"
+inputs = ["pillar_solid"]
+domain = "primitive"
+name = "material"
+value = "$outer_material"
+
+[nodes.pillar_clipped]
+op = "clip"
+inputs = ["pillar_mat"]
+origin = [0.0, "$clip_height", 0.0]
+normal = [0.35, 1.0, 0.25]
+keep = "back"
+roughness_amplitude = 0.07
+cut_material = "$interior_material"
+
+[nodes.seed_box]
+op = "box"
+size = [0.9, 1.8, 0.9]
+center = [0.0, 1.5, 0.0]
+
+[nodes.seed_pts]
+op = "scatter"
+inputs = ["seed_box"]
+count = "$fracture_pieces"
+seed = "$seed"
+
+[nodes.pillar_fractured]
+op = "voronoi_fracture"
+inputs = ["pillar_clipped", "seed_pts"]
+cell_gap = "$cell_gap"
+roughness_amplitude = "$fracture_roughness"
+cut_material = "$interior_material"
+
+[nodes.pillar_uv]
+op = "uv_project"
+inputs = ["pillar_fractured"]
+mode = "box"
+scale = "$uv_scale"
+
+[nodes.sim_colliders]
+op = "convex_decomposition"
+inputs = ["pillar_uv"]
+max_hulls = "$max_colliders"
+concavity_threshold = 0.10
+prefix = "collider"
+tag_node_names = true
+
+[output]
+target = "pillar_uv"
+assertions = [
+    "has_nan == false",
+    "is_watertight == true",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0"
+]

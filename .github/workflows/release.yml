@@ -1,0 +1,273 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+      publish_npm:
+        description: "Publish npm wrapper & platform packages (requires NPM_TOKEN secret)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Version, Zero-cc & Tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Resolve and validate version
+        id: meta
+        shell: bash
+        run: |
+          CRATE_VER=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ -z "$CRATE_VER" ]; then
+            echo "Failed to read workspace version from Cargo.toml"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [ "$TAG" != "v${CRATE_VER}" ]; then
+              echo "Tag '$TAG' does not match Cargo.toml version 'v${CRATE_VER}'"
+              exit 1
+            fi
+          else
+            TAG="${{ github.event.inputs.tag }}"
+            TAG="${TAG:-v${CRATE_VER}}"
+          fi
+          echo "version=${CRATE_VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Verify zero C/C++ (cc) dependencies
+        run: |
+          if [ -n "$(cargo tree --workspace -i cc 2>/dev/null)" ]; then
+            echo "Unexpected C/C++ build dependency 'cc' found!"
+            cargo tree --workspace -i cc
+            exit 1
+          fi
+      - name: Run full workspace test suite
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+
+  build-binaries:
+    name: Build (${{ matrix.platform }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+          - platform: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - platform: darwin-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - platform: win32-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+      - name: Build release binaries (polyinvoker & polyi)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p polyinvoker-cli --bins
+      - name: Package Unix archive and npm raw binary
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ needs.verify.outputs.tag }}"
+          STAGE="dist/polyinvoker-${TAG}-${{ matrix.platform }}"
+          mkdir -p "$STAGE" "dist/npm-bins/${{ matrix.platform }}"
+          cp "target/${{ matrix.target }}/release/polyinvoker" "$STAGE/polyinvoker"
+          cp "target/${{ matrix.target }}/release/polyi" "$STAGE/polyi"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          cp "target/${{ matrix.target }}/release/polyinvoker" "dist/npm-bins/${{ matrix.platform }}/polyinvoker"
+          chmod +x "$STAGE/polyinvoker" "$STAGE/polyi" "dist/npm-bins/${{ matrix.platform }}/polyinvoker"
+          mkdir -p dist/release
+          tar -C dist -czf "dist/release/polyinvoker-${TAG}-${{ matrix.platform }}.tar.gz" "polyinvoker-${TAG}-${{ matrix.platform }}"
+      - name: Package Windows archive and npm raw binary
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.verify.outputs.tag }}"
+          $stage = "dist/polyinvoker-$tag-${{ matrix.platform }}"
+          New-Item -ItemType Directory -Force -Path $stage, "dist/npm-bins/${{ matrix.platform }}", "dist/release" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/polyinvoker.exe" "$stage/polyinvoker.exe"
+          Copy-Item "target/${{ matrix.target }}/release/polyi.exe" "$stage/polyi.exe"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE $stage
+          Copy-Item "target/${{ matrix.target }}/release/polyinvoker.exe" "dist/npm-bins/${{ matrix.platform }}/polyinvoker.exe"
+          Compress-Archive -Path $stage -DestinationPath "dist/release/polyinvoker-$tag-${{ matrix.platform }}.zip"
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/release/*
+      - name: Upload raw binary artifact for npm staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-bin-${{ matrix.platform }}
+          path: dist/npm-bins/${{ matrix.platform }}/*
+
+  build-wasm:
+    name: Build (wasm32-unknown-unknown)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm32
+      - name: Build slim wasm-release runtime and verify zero meshopt-pure
+        run: |
+          cargo build --locked -p polyinvoker-wasm --target wasm32-unknown-unknown --profile wasm-release
+          if [ -n "$(cargo tree -p polyinvoker-wasm --target wasm32-unknown-unknown -i meshopt-pure 2>/dev/null)" ]; then
+            echo "Unexpected desktop-only dependency 'meshopt-pure' found in wasm32 build!"
+            exit 1
+          fi
+      - name: Package WebAssembly runtime and Three.js ES module bundle
+        shell: bash
+        run: |
+          TAG="${{ needs.verify.outputs.tag }}"
+          STAGE="dist/polyinvoker-${TAG}-wasm32"
+          mkdir -p "$STAGE/lib" dist/release
+          cp target/wasm32-unknown-unknown/wasm-release/polyinvoker_wasm.wasm "$STAGE/polyinvoker_wasm.wasm"
+          cp examples/threejs/lib/polyinvoker-three.js "$STAGE/lib/"
+          cp examples/threejs/lib/polyinvoker-three.d.ts "$STAGE/lib/"
+          cp examples/threejs/lib/polyinvoker-worker.js "$STAGE/lib/"
+          cp examples/threejs/README.md "$STAGE/README.md"
+          cp LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          tar -C dist -czf "dist/release/polyinvoker-${TAG}-wasm32.tar.gz" "polyinvoker-${TAG}-wasm32"
+      - name: Upload WebAssembly release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm32
+          path: dist/release/*
+
+  github-release:
+    name: Create GitHub Release
+    needs: [verify, build-binaries, build-wasm]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist/release
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist/release
+          sha256sum polyinvoker-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.verify.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/release/* --clobber
+          else
+            gh release create "$TAG" dist/release/* \
+              --title "PolyInvoker ${TAG}" \
+              --generate-notes
+          fi
+
+  publish-npm:
+    name: Stage & Publish npm Packages
+    needs: [verify, build-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: "https://registry.npmjs.org"
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: npm-bin-*
+          path: dist/npm-bins-raw
+      - name: Arrange binaries and stage npm packages
+        shell: bash
+        run: |
+          mkdir -p dist/npm-bins
+          for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            mkdir -p "dist/npm-bins/${plat}"
+            cp -R "dist/npm-bins-raw/npm-bin-${plat}/." "dist/npm-bins/${plat}/"
+          done
+          node npm/scripts/stage-packages.mjs \
+            --version "${{ needs.verify.outputs.version }}" \
+            --binaries-dir dist/npm-bins \
+            --out-dir dist/npm
+      - name: Verify linux-x64 npm wrapper locally
+        shell: bash
+        run: |
+          mkdir -p /tmp/npm-smoke/node_modules/@polyinvoker
+          cp -R dist/npm/platforms/linux-x64 /tmp/npm-smoke/node_modules/@polyinvoker/cli-linux-x64
+          cp -R dist/npm/polyinvoker /tmp/npm-smoke/node_modules/polyinvoker
+          node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyinvoker.js --version
+          node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyi.js schema list --category primitives >/dev/null
+      - name: Publish packages to npm
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_npm == true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish after successful staging & smoke test."
+            exit 0
+          fi
+          for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+            echo "Publishing @polyinvoker/cli-${plat}..."
+            (cd "dist/npm/platforms/${plat}" && npm publish --access public --provenance)
+          done
+          echo "Publishing polyinvoker..."
+          (cd "dist/npm/polyinvoker" && npm publish --access public --provenance)

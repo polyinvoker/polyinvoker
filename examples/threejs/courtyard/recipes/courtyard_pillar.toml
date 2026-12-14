@@ -1,0 +1,256 @@
+[params]
+seed = 53
+snap_y = 2.55
+impact_y = 2.05
+impact_x = 0.20
+chip_thresh = 0.28
+explode = 0.055
+tilt_deg = 9.0
+surface_wear = 0.020
+r_style = "ridge"
+r_detail = 2
+
+# --- 1. Weathered Beveled Plinth Base (Grounded at Y = 0) ---
+[nodes.plinth_low_raw]
+op = "box"
+size = [1.46, 0.30, 1.46]
+center = [0.0, 0.15, 0.0]
+divisions = [3, 1, 3]
+
+[nodes.plinth_low_bev]
+op = "bevel"
+inputs = ["plinth_low_raw"]
+width = 0.038
+segments = 2
+
+[nodes.plinth_high_raw]
+op = "box"
+size = [1.20, 0.22, 1.20]
+center = [0.0, 0.40, 0.0]
+divisions = [3, 1, 3]
+
+[nodes.plinth_high_bev]
+op = "bevel"
+inputs = ["plinth_high_raw"]
+width = 0.032
+segments = 2
+
+[nodes.plinths_merged]
+op = "merge"
+inputs = ["plinth_low_bev", "plinth_high_bev"]
+
+[nodes.plinths_weathered]
+op = "attrib_expr"
+inputs = ["plinths_merged"]
+domain = "point"
+expr = "w = smoothstep(0.04, 0.22, @P.y); n = fbm(@P * 3.2, 3, ${seed} + 1) * 0.008 * w; @P = @P + normalize(@N) * n;"
+
+[nodes.plinths_mat]
+op = "attrib_create"
+inputs = ["plinths_weathered"]
+domain = "primitive"
+name = "material"
+value = "concrete_outer"
+
+# --- 2. Eroded Column Shaft + Sharp Cleavage Oblique Snap ---
+[nodes.shaft_raw]
+op = "box"
+size = [0.88, 3.00, 0.88]
+center = [0.0, 1.95, 0.0]
+divisions = [5, 14, 5]
+
+[nodes.shaft_bev]
+op = "bevel"
+inputs = ["shaft_raw"]
+width = 0.048
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.shaft_eroded]
+op = "attrib_expr"
+inputs = ["shaft_bev"]
+domain = "point"
+expr = "h = smoothstep(0.55, 2.50, @P.y); hit = clamp(1.0 - distance(@P, vec3(${impact_x}, ${impact_y}, 0.22)) / 1.35, 0.0, 1.0); f = fbm(@P * 2.4, 3, ${seed} + 7); w = 1.0 - worley(@P * 3.0, ${seed} + 13); disp = (f * 0.72 - w * 0.35 * hit) * ${surface_wear} * (0.35 + 0.95 * h); @P = @P + normalize(@N) * disp;"
+
+[nodes.shaft_mat]
+op = "attrib_create"
+inputs = ["shaft_eroded"]
+domain = "primitive"
+name = "material"
+value = "concrete_outer"
+
+[nodes.shaft_snapped]
+op = "clip"
+inputs = ["shaft_mat"]
+origin = [0.0, "$snap_y", 0.0]
+normal = [0.34, 1.0, 0.22]
+keep = "back"
+roughness_amplitude = 0.13
+roughness_frequency = 2.6
+roughness_style = "$r_style"
+roughness_detail = "$r_detail"
+seed = "$seed"
+cut_material = "concrete_interior"
+
+# --- 3. Noise-Weighted Impact Voronoi Fracture ---
+[nodes.seed_shell]
+op = "box"
+size = [0.74, 2.10, 0.74]
+center = [0.0, 1.72, 0.0]
+divisions = [4, 10, 4]
+
+[nodes.seed_density_field]
+op = "attrib_expr"
+inputs = ["seed_shell"]
+domain = "point"
+expr = "d_hit = distance(@P, vec3(${impact_x}, ${impact_y}, 0.18)); falloff = clamp(1.0 - d_hit / 1.45, 0.0, 1.0); n = fbm(@P * 1.9, 3, ${seed} + 21) * 0.5 + 0.5; @damage_density = 0.04 + falloff * falloff * (0.45 + 1.4 * n);"
+
+[nodes.impact_seeds]
+op = "scatter"
+inputs = ["seed_density_field"]
+count = 13
+density_attrib = "damage_density"
+relax_iterations = 3
+seed = "$seed"
+
+[nodes.base_anchor_seed]
+op = "curve"
+mode = "polyline"
+points = [[0.0, 0.80, 0.0], [0.0, 0.80, 0.0]]
+
+[nodes.all_seeds]
+op = "merge"
+inputs = ["base_anchor_seed", "impact_seeds"]
+
+[nodes.shaft_fractured]
+op = "voronoi_fracture"
+inputs = ["shaft_snapped", "all_seeds"]
+cell_gap = 0.011
+roughness_amplitude = 0.052
+roughness_frequency = 3.2
+roughness_style = "$r_style"
+roughness_detail = "$r_detail"
+cut_material = "concrete_interior"
+seed = "$seed"
+
+[nodes.shaft_chipped]
+op = "blast"
+inputs = ["shaft_fractured"]
+domain = "primitive"
+expr = "@piece_centroid.y > 1.55 && (distance(@piece_centroid, vec3(${impact_x}, ${impact_y} + 0.25, 0.22)) < 0.65 || (@piece_extent < 0.72 && fbm(@piece_centroid * 2.1, 3, ${seed} + 37) > ${chip_thresh}))"
+keep_selected = false
+
+[nodes.shaft_displaced_pts]
+op = "attrib_expr"
+inputs = ["shaft_chipped"]
+domain = "point"
+expr = "c = @piece_centroid; lock = smoothstep(1.25, 1.85, c.y); n_vec = curl(c * 1.5, ${seed} + 43); radial = length(vec3(c.x, 0.0, c.z)) > 0.01 ? normalize(vec3(c.x, 0.22, c.z)) : vec3(0.0, 1.0, 0.0); mag = ${explode} * lock * (0.35 + 0.65 * hash(@piece_id, ${seed})); off = (radial + n_vec * 0.45) * mag; axis = normalize(n_vec + vec3(0.02, 0.15, 0.03)); ang = radians(${tilt_deg}) * lock * (hash(@piece_id, ${seed} + 9) - 0.5) * 2.0; @P = c + rotate(@P - c, axis, ang) + off;"
+
+[nodes.shaft_displaced]
+op = "attrib_expr"
+inputs = ["shaft_displaced_pts"]
+domain = "vertex"
+expr = "c = @piece_centroid; lock = smoothstep(1.25, 1.85, c.y); n_vec = curl(c * 1.5, ${seed} + 43); axis = normalize(n_vec + vec3(0.02, 0.15, 0.03)); ang = radians(${tilt_deg}) * lock * (hash(@piece_id, ${seed} + 9) - 0.5) * 2.0; @N = normalize(rotate(@N, axis, ang));"
+
+# --- 4. Bent Exposed Rust Rebar (height follows snap_y cleanly via attrib_expr!) ---
+[nodes.rebar_c0]
+op = "curve"
+mode = "catmull_rom"
+samples = 12
+points = [[-0.20, 0.90, 0.16], [-0.20, 1.75, 0.16], [-0.26, 2.35, 0.22], [-0.40, 2.65, 0.28]]
+
+[nodes.rebar_c1]
+op = "curve"
+mode = "catmull_rom"
+samples = 12
+points = [[0.17, 0.90, -0.15], [0.18, 1.70, -0.15], [0.30, 2.25, -0.22], [0.46, 2.50, -0.30]]
+
+[nodes.rebar_c2]
+op = "curve"
+mode = "catmull_rom"
+samples = 12
+points = [[0.15, 0.90, 0.20], [0.16, 1.55, 0.22], [0.34, 1.98, 0.34], [0.48, 2.15, 0.42]]
+
+[nodes.rebar_curves]
+op = "merge"
+inputs = ["rebar_c0", "rebar_c1", "rebar_c2"]
+
+[nodes.rebar_bent]
+op = "attrib_expr"
+inputs = ["rebar_curves"]
+domain = "point"
+expr = "s = clamp(${snap_y} / 2.55, 0.58, 1.25); py = 0.55 + (@P.y - 0.55) * s; t = smoothstep(${snap_y} - 0.55, ${snap_y} + 0.35, py); @P = vec3(@P.x, py, @P.z) + curl(@P * 1.6, ${seed} + 71) * 0.13 * t;"
+
+[nodes.rebar_swept]
+op = "sweep"
+inputs = ["rebar_bent"]
+radius = 0.020
+sides = 6
+caps = true
+material = "rust_rebar"
+
+[nodes.concrete_solid]
+op = "merge"
+inputs = ["plinths_mat", "shaft_displaced"]
+
+[nodes.pillar_all]
+op = "merge"
+inputs = ["concrete_solid", "rebar_swept"]
+
+[nodes.pillar_ao]
+op = "attrib_occlusion"
+inputs = ["pillar_all"]
+samples = 14
+max_distance = 1.3
+compute_sky_occlusion = true
+
+[nodes.pillar_curv]
+op = "measure"
+inputs = ["pillar_ao"]
+compute_area = false
+compute_curvature = true
+
+[nodes.pillar_colored_outer]
+op = "attrib_expr"
+inputs = ["pillar_curv"]
+domain = "point"
+expr = "ao = clamp(0.36 + 0.64 * (1.0 - @ao), 0.26, 1.0); wear = clamp(@curvature * 0.22, -0.08, 0.16); grime = fbm(@P * 2.2, 3, ${seed} + 91) * 0.09; moss = smoothstep(0.85, 0.0, @P.y) * (fbm(@P * 1.9, 3, ${seed} + 97) * 0.5 + 0.5) * 0.55; base = mix(vec3(0.56 + grime, 0.54 + grime * 0.9, 0.50 + grime * 0.8), vec3(0.16, 0.28, 0.12), moss); @Cd = vec4(clamp(base * ao + vec3(wear * 0.52), 0.05, 1.0), 1.0);"
+
+[nodes.interior_grp]
+op = "group_by_expr"
+inputs = ["pillar_colored_outer"]
+domain = "primitive"
+group_name = "is_interior"
+expr = "@material == \"concrete_interior\""
+
+[nodes.rebar_grp]
+op = "group_by_expr"
+inputs = ["interior_grp"]
+domain = "primitive"
+group_name = "is_rebar"
+expr = "@material == \"rust_rebar\""
+
+[nodes.pillar_tinted_int]
+op = "attrib_expr"
+inputs = ["rebar_grp"]
+domain = "point"
+group = "is_interior"
+expr = "ao = clamp(0.32 + 0.68 * (1.0 - @ao), 0.22, 1.0); g = (worley(@P * 5.2, ${seed} + 101) - 0.5) * 0.14; @Cd = vec4(clamp(vec3(0.35 + g, 0.33 + g, 0.30 + g) * ao, 0.05, 1.0), 1.0);"
+
+[nodes.pillar_final]
+op = "attrib_expr"
+inputs = ["pillar_tinted_int"]
+domain = "point"
+group = "is_rebar"
+expr = "r = fbm(@P * 6.0, 3, ${seed} + 109) * 0.10; @Cd = vec4(clamp(vec3(0.52 + r, 0.22 + r * 0.4, 0.11), 0.05, 1.0), 1.0);"
+
+[output]
+target = "pillar_final"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "bbox.min.y <= 0.005",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0"
+]

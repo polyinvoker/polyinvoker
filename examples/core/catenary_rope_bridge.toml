@@ -1,0 +1,137 @@
+# Core SOP Example: Parametric Catenary Suspension Bridge
+# Demonstrates: `curve(mode = "catenary")`, `resample`, `sweep`, `duplicate` arrays, `bevel`, `attrib_occlusion`, and top-level `[params]`.
+# Run:
+#   polyi eval examples/core/catenary_rope_bridge.toml --out out/catenary_rope_bridge.glb --render out/catenary_rope_bridge.png
+#   polyi eval examples/core/catenary_rope_bridge.toml -p cable_sag=0.85 -p deck_sag=0.55 -p plank_count=20 --out out/deep_bridge.glb
+
+[params]
+cable_sag = 0.52
+deck_sag = 0.34
+plank_count = 16
+cable_radius = 0.032
+plank_bevel = 0.012
+wood_material = "wood"
+cable_material = "rust"
+ao_samples = 16
+
+# Support timber deck posts at x = -3.0 and x = +3.0
+[nodes.post_unit_raw]
+op = "box"
+size = [0.22, 1.50, 0.22]
+center = [-3.0, 0.75, -0.70]
+
+[nodes.post_unit]
+op = "bevel"
+inputs = ["post_unit_raw"]
+width = 0.025
+segments = 1
+
+[nodes.post_z_pair]
+op = "duplicate"
+inputs = ["post_unit"]
+count = 2
+translate = [0.0, 0.0, 1.40]
+cumulative = false
+
+[nodes.posts_all]
+op = "duplicate"
+inputs = ["post_z_pair"]
+count = 2
+translate = [6.0, 0.0, 0.0]
+cumulative = false
+
+[nodes.posts_mat]
+op = "attrib_create"
+inputs = ["posts_all"]
+domain = "primitive"
+name = "material"
+value = "$wood_material"
+
+# Two catenary main suspension cables spanning [-3.0, 1.45, +-0.70] -> [+3.0, 1.45, +-0.70]
+[nodes.cable_north_curve]
+op = "curve"
+mode = "catenary"
+start = [-3.0, 1.45, -0.70]
+end = [3.0, 1.45, -0.70]
+sag = "$cable_sag"
+samples = 28
+
+[nodes.cable_south_curve]
+op = "curve"
+mode = "catenary"
+start = [-3.0, 1.45, 0.70]
+end = [3.0, 1.45, 0.70]
+sag = "$cable_sag"
+samples = 28
+
+# Deck bottom walkway catenary spine
+[nodes.deck_arch_curve]
+op = "curve"
+mode = "catenary"
+start = [-3.0, 0.42, 0.0]
+end = [3.0, 0.42, 0.0]
+sag = "$deck_sag"
+samples = 24
+
+[nodes.cables_merged]
+op = "merge"
+inputs = ["cable_north_curve", "cable_south_curve"]
+
+[nodes.cables_swept]
+op = "sweep"
+inputs = ["cables_merged"]
+radius = "$cable_radius"
+sides = 8
+caps = true
+material = "$cable_material"
+
+# Timber walkway planks copied along the resampled deck spine
+[nodes.deck_pts]
+op = "resample"
+inputs = ["deck_arch_curve"]
+segments = "$plank_count"
+
+[nodes.plank_unit_raw]
+op = "box"
+size = [0.28, 0.06, 1.56]
+center = [0.0, 0.0, 0.0]
+
+[nodes.plank_unit]
+op = "bevel"
+inputs = ["plank_unit_raw"]
+width = "$plank_bevel"
+segments = 1
+
+[nodes.plank_mat]
+op = "attrib_create"
+inputs = ["plank_unit"]
+domain = "primitive"
+name = "material"
+value = "$wood_material"
+
+[nodes.planks_copied]
+op = "copy_to_points"
+inputs = ["plank_mat", "deck_pts"]
+align_to_normal = false
+pack_instances = false
+
+[nodes.bridge_merged]
+op = "merge"
+inputs = ["posts_mat", "cables_swept", "planks_copied"]
+
+[nodes.bridge_occluded]
+op = "attrib_occlusion"
+inputs = ["bridge_merged"]
+samples = "$ao_samples"
+max_distance = 1.2
+compute_sky_occlusion = true
+
+[output]
+target = "bridge_occluded"
+assertions = [
+    "has_nan == false",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0",
+    "prim_count > 300"
+]

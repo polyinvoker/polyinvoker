@@ -1,0 +1,103 @@
+# Parameterized Starter Kit: Stone Archway
+# Run with defaults:
+#   polyi eval examples/kits/stone_archway.toml --out out/archway.glb --render out/archway.png
+# Override opening width/height cleanly from CLI or MCP:
+#   polyi eval examples/kits/stone_archway.toml -p opening_width=2.2 -p opening_height=2.4 --out out/wide_arch.glb
+
+[params]
+wall_width = 3.4
+wall_height = 3.6
+wall_thickness = 0.7
+opening_width = 1.6
+opening_height = 1.7
+bevel_width = 0.02
+material = "sandstone"
+
+# Unit wall block scaled cleanly to arbitrary dimensions
+[nodes.unit_wall]
+op = "box"
+size = [1.0, 1.0, 1.0]
+center = [0.0, 0.5, 0.0]
+
+[nodes.wall_block]
+op = "transform"
+inputs = ["unit_wall"]
+scale = ["$wall_width", "$wall_height", "$wall_thickness"]
+
+# Cutout void = rectangular passage + semi-circular arch top
+[nodes.rect_void]
+op = "transform"
+inputs = ["unit_wall"]
+scale = ["$opening_width", "$opening_height", 3.0]
+translate = [0.0, -0.05, 0.0]
+
+[nodes.arch_cyl_raw]
+op = "cylinder"
+radius = 0.5
+height = 3.0
+segments = 28
+
+[nodes.arch_void]
+op = "transform"
+inputs = ["arch_cyl_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+scale = ["$opening_width", 1.0, "$opening_width"]
+translate = [0.0, "$opening_height", 0.0]
+
+[nodes.opening_void]
+op = "boolean"
+inputs = ["rect_void", "arch_void"]
+mode = "union"
+
+[nodes.carved_arch]
+op = "boolean"
+inputs = ["wall_block", "opening_void"]
+mode = "subtract"
+
+[nodes.chamfered]
+op = "bevel"
+inputs = ["carved_arch"]
+width = "$bevel_width"
+segments = 2
+
+[nodes.tagged]
+op = "tag"
+inputs = ["chamfered"]
+domain = "primitive"
+name = "material"
+value = "$material"
+
+[nodes.rough]
+op = "attrib_create"
+inputs = ["tagged"]
+domain = "primitive"
+name = "roughness"
+value = 0.84
+
+[nodes.weathered]
+op = "attrib_expr"
+inputs = ["rough"]
+domain = "point"
+expr = """
+let grain = 0.5 + 0.5 * fbm(@P * 1.7, 3);
+let damp = 1.0 - 0.34 * (1.0 - smoothstep(0.0, 0.55, @P.y));
+let sun = 0.92 + 0.14 * smoothstep(1.2, 3.4, @P.y);
+let base = vec3(0.46, 0.37, 0.26) * (0.86 + 0.26 * grain) * damp * sun;
+@Cd = vec4(base.x, base.y, base.z, 1.0);
+"""
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["weathered"]
+mode = "box"
+scale = 0.5
+
+[output]
+target = "textured"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "is_manifold == true",
+    "is_watertight == true",
+    "degenerate_faces == 0",
+    "connected_components == 1"
+]

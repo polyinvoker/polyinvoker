@@ -1,0 +1,22 @@
+[package]
+name = "polyinvoker-inspect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/polyinvoker-inspect"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Deterministic geometry telemetry (GeoReport), topology diagnostics, and 4-view software rasterizer"
+
+[dependencies]
+polyinvoker-geo.workspace = true
+glam.workspace = true
+libm.workspace = true
+parry3d.workspace = true
+png.workspace = true
+schemars.workspace = true
+serde.workspace = true
+thiserror.workspace = true

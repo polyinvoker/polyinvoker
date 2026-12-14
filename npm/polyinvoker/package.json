@@ -1,0 +1,46 @@
+{
+  "name": "polyinvoker",
+  "version": "0.1.0",
+  "description": "Procedural, parameter-driven 3D asset compiler and MCP server for AI Agents and real-time game pipelines",
+  "license": "MIT OR Apache-2.0",
+  "homepage": "https://github.com/polyinvoker/polyinvoker",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/polyinvoker/polyinvoker.git",
+    "directory": "npm/polyinvoker"
+  },
+  "bugs": {
+    "url": "https://github.com/polyinvoker/polyinvoker/issues"
+  },
+  "keywords": [
+    "3d",
+    "procedural",
+    "gltf",
+    "glb",
+    "usd",
+    "mcp",
+    "ai-agents",
+    "game-dev",
+    "rust"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "polyinvoker": "bin/polyinvoker.js",
+    "polyi": "bin/polyi.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE"
+  ],
+  "optionalDependencies": {
+    "@polyinvoker/cli-darwin-arm64": "0.1.0",
+    "@polyinvoker/cli-darwin-x64": "0.1.0",
+    "@polyinvoker/cli-linux-x64": "0.1.0",
+    "@polyinvoker/cli-linux-arm64": "0.1.0",
+    "@polyinvoker/cli-win32-x64": "0.1.0"
+  }
+}

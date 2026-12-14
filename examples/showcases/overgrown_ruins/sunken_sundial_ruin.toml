@@ -1,0 +1,362 @@
+# Procedural Showcase: Sunken Fractured Stone Sundial Pedestal & Ruined Steps (100% Pure Rust Operators)
+# Materials: concrete + tile + rust | Full 4-channel physical weathering COLOR_0 (with A = moss skirt blend)
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/sunken_sundial_ruin.toml --out out/sunken_sundial_ruin.glb --render out/sunken_sundial_ruin.png
+
+# 1. Lower sunken octagonal stone foundation plinth
+[nodes.plinth_base_raw]
+op = "cylinder"
+radius = 2.35
+radius_top = 2.20
+height = 0.28
+center = [0.0, 0.14, 0.0]
+segments = 8
+height_segments = 2
+
+[nodes.plinth_base_mat]
+op = "attrib_create"
+inputs = ["plinth_base_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+# 2. Second stepped tier with extruded inlaid tile court
+[nodes.tier2_raw]
+op = "cylinder"
+radius = 1.72
+radius_top = 1.65
+height = 0.24
+center = [0.0, 0.36, 0.0]
+segments = 8
+height_segments = 2
+
+[nodes.tier2_top_grp]
+op = "group_by_expr"
+inputs = ["tier2_raw"]
+domain = "primitive"
+group_name = "tier2_top"
+expr = "@N.y > 0.9"
+
+[nodes.tier2_extruded]
+op = "extrude"
+inputs = ["tier2_top_grp"]
+group = "tier2_top"
+distance = 0.04
+inset = 0.14
+divisions = 1
+
+[nodes.tier2_mat_base]
+op = "attrib_create"
+inputs = ["tier2_extruded"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.tier2_mat_tile]
+op = "attrib_create"
+inputs = ["tier2_mat_base"]
+domain = "primitive"
+name = "material"
+value = "tile"
+group = "extrude_front"
+
+# 3. South approach stone staircase (3 worn steps with tile treads & settled tilt)
+[nodes.step_1]
+op = "box"
+size = [1.45, 0.18, 0.55]
+center = [0.0, 0.09, 2.35]
+divisions = [3, 1, 2]
+
+[nodes.step_2]
+op = "box"
+size = [1.32, 0.30, 0.52]
+center = [0.03, 0.19, 1.92]
+divisions = [3, 1, 2]
+
+[nodes.step_2_tilted]
+op = "transform"
+inputs = ["step_2"]
+rotate_deg = [2.5, -3.0, -3.5]
+pivot = [0.0, 0.16, 1.92]
+
+[nodes.steps_merged]
+op = "merge"
+inputs = ["step_1", "step_2_tilted"]
+
+[nodes.steps_tread_grp]
+op = "group_by_expr"
+inputs = ["steps_merged"]
+domain = "primitive"
+group_name = "step_treads"
+expr = "@N.y > 0.88 && @P.y > 0.15"
+
+[nodes.steps_mat_concrete]
+op = "attrib_create"
+inputs = ["steps_tread_grp"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.steps_mat]
+op = "attrib_create"
+inputs = ["steps_mat_concrete"]
+domain = "primitive"
+name = "material"
+value = "tile"
+group = "step_treads"
+
+# 4. Sunken, tilted central stone sundial column & carved dial table
+[nodes.column_raw]
+op = "cylinder"
+radius = 0.52
+radius_top = 0.44
+height = 0.88
+center = [0.0, 0.84, 0.0]
+segments = 16
+height_segments = 4
+
+[nodes.column_mat]
+op = "attrib_create"
+inputs = ["column_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.dial_slab_raw]
+op = "cylinder"
+radius = 0.88
+radius_top = 0.92
+height = 0.16
+center = [0.0, 1.32, 0.0]
+segments = 16
+height_segments = 1
+
+[nodes.dial_top_grp]
+op = "group_by_expr"
+inputs = ["dial_slab_raw"]
+domain = "primitive"
+group_name = "dial_top"
+expr = "@N.y > 0.9"
+
+# Recessed sundial basin on top of stone table
+[nodes.dial_basin]
+op = "extrude"
+inputs = ["dial_top_grp"]
+group = "dial_top"
+distance = -0.035
+inset = 0.11
+divisions = 1
+
+[nodes.dial_mat_concrete]
+op = "attrib_create"
+inputs = ["dial_basin"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.dial_mat_tile]
+op = "attrib_create"
+inputs = ["dial_mat_concrete"]
+domain = "primitive"
+name = "material"
+value = "tile"
+group = "extrude_front"
+
+# 5. Corroded iron/bronze sundial ring, 12 radial hour markers, and fractured gnomon fin (material = "rust")
+[nodes.ring_curve]
+op = "curve"
+mode = "arc"
+center = [0.0, 1.375, 0.0]
+radius = 0.70
+samples = 25
+closed = true
+
+[nodes.bronze_ring]
+op = "sweep"
+inputs = ["ring_curve"]
+radius = 0.026
+sides = 8
+material = "rust"
+
+[nodes.tick_points]
+op = "curve"
+mode = "arc"
+center = [0.0, 1.375, 0.0]
+radius = 0.60
+start_angle_deg = 0.0
+end_angle_deg = 330.0
+samples = 12
+closed = false
+
+[nodes.tick_proto_raw]
+op = "box"
+size = [0.035, 0.03, 0.11]
+center = [0.0, 0.0, 0.0]
+
+[nodes.tick_proto]
+op = "attrib_create"
+inputs = ["tick_proto_raw"]
+domain = "primitive"
+name = "material"
+value = "rust"
+
+[nodes.hour_ticks]
+op = "copy_to_points"
+inputs = ["tick_proto", "tick_points"]
+align_to_normal = false
+pack_instances = false
+
+[nodes.gnomon_raw]
+op = "box"
+size = [0.045, 0.52, 0.56]
+center = [0.0, 1.56, -0.05]
+divisions = [1, 3, 3]
+
+# Taper gnomon into an angled triangular solar fin via attrib_expr
+[nodes.gnomon_shaped]
+op = "attrib_expr"
+inputs = ["gnomon_raw"]
+domain = "point"
+expr = """
+let h_frac = clamp((@P.y - 1.30) / 0.52, 0.0, 1.0);
+@P.z = @P.z * (1.0 - 0.62 * h_frac) - 0.16 * h_frac;
+@P.x = @P.x * (1.0 - 0.45 * h_frac);
+"""
+
+[nodes.gnomon_mat]
+op = "attrib_create"
+inputs = ["gnomon_shaped"]
+domain = "primitive"
+name = "material"
+value = "rust"
+
+[nodes.upper_assembly_straight]
+op = "merge"
+inputs = ["column_mat", "dial_mat_tile", "bronze_ring", "hour_ticks", "gnomon_mat"]
+
+# Tilt the entire upper sundial assembly as if subsided during ruin collapse (embedded into tier2!)
+[nodes.upper_assembly_tilted]
+op = "transform"
+inputs = ["upper_assembly_straight"]
+rotate_deg = [7.5, 14.0, -6.0]
+translate = [0.04, -0.03, 0.02]
+pivot = [0.0, 0.45, 0.0]
+
+# 6. Fallen fractured masonry blocks resting on the plinth & ground
+[nodes.rubble_1_raw]
+op = "box"
+size = [0.46, 0.24, 0.34]
+center = [-1.42, 0.36, 0.92]
+divisions = [2, 2, 2]
+
+[nodes.rubble_1_rot]
+op = "transform"
+inputs = ["rubble_1_raw"]
+rotate_deg = [14.0, 32.0, -18.0]
+pivot = [-1.42, 0.36, 0.92]
+
+[nodes.rubble_2_raw]
+op = "box"
+size = [0.38, 0.20, 0.30]
+center = [1.58, 0.22, -0.85]
+divisions = [2, 2, 2]
+
+[nodes.rubble_2_rot]
+op = "transform"
+inputs = ["rubble_2_raw"]
+rotate_deg = [-10.0, -24.0, 12.0]
+pivot = [1.58, 0.22, -0.85]
+
+[nodes.rubble_merged]
+op = "merge"
+inputs = ["rubble_1_rot", "rubble_2_rot"]
+
+[nodes.rubble_mat]
+op = "attrib_create"
+inputs = ["rubble_merged"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.stone_parts_raw]
+op = "merge"
+inputs = ["plinth_base_mat", "tier2_mat_tile", "steps_mat", "rubble_mat"]
+
+# Subtle erosion noise on masonry while keeping metal crisp
+[nodes.stone_eroded]
+op = "attrib_noise"
+inputs = ["stone_parts_raw"]
+domain = "point"
+name = "P"
+displace_along_normal = false
+noise_type = "fbm"
+frequency = 2.4
+octaves = 3
+amplitude = 0.018
+seed = 88
+
+[nodes.sundial_merged]
+op = "merge"
+inputs = ["stone_eroded", "upper_assembly_tilted"]
+
+# Bake signed curvature + multi-ray BVH occlusion + 4-channel physical weathering COLOR_0
+[nodes.sundial_measured]
+op = "measure"
+inputs = ["sundial_merged"]
+curvature_scale = 1.2
+
+[nodes.sundial_occluded_raw]
+op = "attrib_occlusion"
+inputs = ["sundial_measured"]
+samples = 24
+max_distance = 1.6
+bias = 0.004
+compute_sky_occlusion = true
+sky_cone_deg = 45.0
+
+[nodes.sundial_curv_blur]
+op = "attrib_blur"
+inputs = ["sundial_occluded_raw"]
+name = "curvature"
+iterations = 2
+weight = 0.45
+respect_material_seams = true
+
+[nodes.sundial_occluded]
+op = "attrib_blur"
+inputs = ["sundial_curv_blur"]
+name = "ao"
+iterations = 2
+weight = 0.40
+
+[nodes.sundial_ruin]
+op = "attrib_expr"
+inputs = ["sundial_occluded"]
+domain = "point"
+expr = """
+let h = max(0.0, @P.y);
+let r = clamp(@ao * 0.88 + smoothstep(0.25, 0.0, h) * 0.38, 0.0, 1.0);
+
+let under_dial = smoothstep(0.45, 1.15, h) * smoothstep(1.36, 1.18, h);
+let streak = 0.5 + 0.5 * sin(@P.x * 26.0 + @P.z * 23.0);
+let g = clamp(under_dial * @sky_occlusion * (1.0 - abs(@N.y)) * streak * 0.95, 0.0, 1.0);
+
+let b = clamp(max(0.0, @curvature) * 1.15, 0.0, 1.0);
+
+// A: Ground humus & moss skirt transition ONLY along the sunken bottom masonry rim (0.0 on upper dial & gnomon)
+let a = clamp(smoothstep(0.30, 0.02, h) * (0.55 + 0.45 * @ao), 0.0, 0.92);
+@Cd = vec4(r, g, b, a);
+"""
+
+[output]
+target = "sundial_ruin"
+assertions = [
+    "prim_count > 350",
+    "bbox.min.y >= -0.05",
+    "bbox.max.y > 1.65",
+    "has_nan == false",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0",
+    "floating_components == 0"
+]

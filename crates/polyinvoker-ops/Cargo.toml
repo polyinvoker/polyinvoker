@@ -1,0 +1,28 @@
+[package]
+name = "polyinvoker-ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/polyinvoker-ops"
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+description = "Standard procedural geometry operators for PolyInvoker"
+
+[dependencies]
+polyinvoker-geo.workspace = true
+polyinvoker-io.workspace = true
+glam.workspace = true
+libm.workspace = true
+manifold-rust = { workspace = true, default-features = false }
+parry3d.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+manifold-rust = { workspace = true, features = ["parallel"] }
+rayon.workspace = true

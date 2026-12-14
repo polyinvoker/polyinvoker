@@ -1,0 +1,393 @@
+# Procedural Showcase: Fractured Concrete Pier, Voronoi Collapsed Deck, Exposed Rebar & Sim-Ready Colliders
+# Demonstrates hard-surface & physics capabilities end-to-end:
+#   1. `bevel` (1-seg chamfer + 2-seg curved fillet) on pier shaft, stepped plinth & barrier parapets.
+#   2. `clip` (rough FBM diagonal shear cut) slicing off the cantilevered East hammerhead with `clip_cut` material.
+#   3. `voronoi_fracture` (interlocking FBM concrete shards + `@piece_id` + `fracture_interior`) splitting the deck span,
+#      tilting broken chunks cleanly via `blast(expr = "@piece_id ...")` + `transform`.
+#   4. `uv_project` (`mode = "box"`) synthesizing continuous world-space UVs over beveled, clipped & fractured masonry.
+#   5. Bent steel `rust` rebar jutting out of `clip_cut`, SDF-fused ground rubble collar (`sdf_remesh`),
+#      `modules/weathering_vertex_channels.toml` vertex weathering, and `viaduct_pier_anchor` empty marker.
+#   6. `sim_colliders` node (`convex_decomposition`) generating Sim-Ready `collider_0..N` convex hulls exported
+#      to `.glb` + OpenUSD `UsdPhysics.CollisionAPI` `.usda`.
+#
+# Evaluate Visual Hero Asset:
+#   polyinvoker eval examples/showcases/overgrown_ruins/fractured_viaduct_pier.toml --out out/fractured_viaduct_pier.glb --render out/fractured_viaduct_pier.png
+# Evaluate & Export Sim-Ready Physics Colliders:
+#   polyinvoker eval examples/showcases/overgrown_ruins/fractured_viaduct_pier.toml --node sim_colliders --out out/viaduct_colliders.glb --out out/viaduct_colliders.usda --render out/viaduct_colliders.png
+
+# ============================================================================
+# 1. Asphalt Roadbed Apron & Beveled Load-Bearing Concrete Pier
+# ============================================================================
+
+[nodes.ground_slab_raw]
+op = "box"
+size = [9.2, 0.22, 6.4]
+center = [0.4, -0.11, 0.0]
+
+[nodes.ground_slab]
+op = "attrib_create"
+inputs = ["ground_slab_raw"]
+domain = "primitive"
+name = "material"
+value = "asphalt"
+
+[nodes.footing_raw]
+op = "box"
+size = [2.6, 0.56, 2.1]
+center = [0.0, 0.28, 0.0]
+
+[nodes.footing_mat]
+op = "attrib_create"
+inputs = ["footing_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.footing_bevel]
+op = "bevel"
+inputs = ["footing_mat"]
+width = 0.08
+segments = 1
+angle_threshold_deg = 35.0
+
+[nodes.shaft_raw]
+op = "box"
+size = [1.35, 3.10, 1.30]
+center = [0.0, 1.85, 0.0]
+
+[nodes.shaft_mat]
+op = "attrib_create"
+inputs = ["shaft_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.shaft_bevel]
+op = "bevel"
+inputs = ["shaft_mat"]
+width = 0.12
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.cap_raw]
+op = "box"
+size = [4.50, 0.90, 1.80]
+center = [0.0, 3.45, 0.0]
+
+[nodes.cap_mat]
+op = "attrib_create"
+inputs = ["cap_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.cap_bevel]
+op = "bevel"
+inputs = ["cap_mat"]
+width = 0.09
+segments = 2
+angle_threshold_deg = 35.0
+
+# Sheared diagonal fracture across East cantilevered hammerhead (`clip` with FBM roughness)
+[nodes.cap_clipped]
+op = "clip"
+inputs = ["cap_bevel"]
+origin = [1.08, 3.32, 0.0]
+normal = [0.68, 0.70, 0.22]
+keep = "back"
+roughness_amplitude = 0.10
+roughness_frequency = 2.6
+seed = 505
+cut_material = "concrete_floor"
+crease_angle_deg = 42.0
+
+[nodes.pier_assembly]
+op = "boolean"
+inputs = ["footing_bevel", "shaft_bevel", "cap_clipped"]
+mode = "union"
+crease_angle_deg = 42.0
+
+# ============================================================================
+# 2. Voronoi-Fractured Viaduct Deck Span (`voronoi_fracture` + Partial Collapse)
+# ============================================================================
+
+[nodes.deck_road_raw]
+op = "box"
+size = [5.40, 0.44, 2.50]
+center = [-0.20, 4.12, 0.0]
+
+[nodes.deck_road_mat]
+op = "attrib_create"
+inputs = ["deck_road_raw"]
+domain = "primitive"
+name = "material"
+value = "asphalt"
+
+[nodes.parapet_n_raw]
+op = "box"
+size = [5.40, 0.62, 0.28]
+center = [-0.20, 4.55, -1.11]
+
+[nodes.parapet_n_mat]
+op = "attrib_create"
+inputs = ["parapet_n_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.parapet_n_bev]
+op = "bevel"
+inputs = ["parapet_n_mat"]
+width = 0.05
+segments = 1
+
+[nodes.parapet_s_raw]
+op = "box"
+size = [5.40, 0.62, 0.28]
+center = [-0.20, 4.55, 1.11]
+
+[nodes.parapet_s_mat]
+op = "attrib_create"
+inputs = ["parapet_s_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete"
+
+[nodes.parapet_s_bev]
+op = "bevel"
+inputs = ["parapet_s_mat"]
+width = 0.05
+segments = 1
+
+[nodes.deck_intact]
+op = "boolean"
+inputs = ["deck_road_mat", "parapet_n_bev", "parapet_s_bev"]
+mode = "union"
+crease_angle_deg = 40.0
+
+[nodes.deck_seed_box]
+op = "box"
+size = [4.6, 0.35, 2.0]
+center = [0.0, 4.20, 0.0]
+
+[nodes.deck_seeds]
+op = "scatter"
+inputs = ["deck_seed_box"]
+count = 7
+seed = 88
+relax_iterations = 4
+
+[nodes.deck_fractured]
+op = "voronoi_fracture"
+inputs = ["deck_intact", "deck_seeds"]
+cell_gap = 0.025
+roughness_amplitude = 0.045
+roughness_frequency = 2.4
+seed = 109
+cut_material = "concrete_floor"
+crease_angle_deg = 42.0
+
+# Split retained West/Center chunks (`piece_id <= 3`) vs slumped East chunk (`piece_id >= 4`)
+[nodes.deck_west_shards]
+op = "blast"
+inputs = ["deck_fractured"]
+expr = "@piece_id <= 3"
+domain = "primitive"
+keep_selected = true
+
+[nodes.deck_west_tilted]
+op = "transform"
+inputs = ["deck_west_shards"]
+rotate_deg = [2.0, -1.5, -8.5]
+translate = [-0.10, -0.05, 0.0]
+pivot = [-1.4, 4.0, 0.0]
+
+[nodes.deck_east_shards]
+op = "blast"
+inputs = ["deck_fractured"]
+expr = "@piece_id >= 4"
+domain = "primitive"
+keep_selected = true
+
+[nodes.deck_east_collapsed]
+op = "transform"
+inputs = ["deck_east_shards"]
+rotate_deg = [14.0, 12.0, -42.0]
+translate = [1.35, -2.52, 0.32]
+pivot = [1.2, 4.1, 0.0]
+
+[nodes.structural_masonry_raw]
+op = "merge"
+inputs = ["pier_assembly", "deck_west_tilted", "deck_east_collapsed"]
+
+[nodes.structural_uv]
+op = "uv_project"
+inputs = ["structural_masonry_raw"]
+mode = "box"
+scale = 0.35
+
+# ============================================================================
+# 3. Exposed Bent Structural Rebar from Sheared Concrete Scars
+# ============================================================================
+
+[nodes.rebar_curve_1]
+op = "curve"
+mode = "catmull_rom"
+points = [[0.0, -0.05, 0.0], [0.0, 0.22, 0.02], [0.06, 0.44, 0.08], [0.16, 0.60, 0.14]]
+samples = 8
+
+[nodes.rebar_swept]
+op = "sweep"
+inputs = ["rebar_curve_1"]
+radius = 0.024
+sides = 6
+scale_end = 0.85
+material = "rust"
+
+[nodes.rebar_proto]
+op = "attrib_create"
+inputs = ["rebar_swept"]
+domain = "primitive"
+name = "extra_nocollide"
+value = 1
+
+[nodes.rebar_pts_raw]
+op = "scatter"
+inputs = ["cap_clipped"]
+group = "clip_cut"
+count = 8
+seed = 313
+relax_iterations = 2
+
+[nodes.rebar_pts_deck]
+op = "scatter"
+inputs = ["deck_west_tilted"]
+group = "fracture_interior"
+count = 6
+seed = 617
+relax_iterations = 2
+
+[nodes.rebar_pts_all]
+op = "merge"
+inputs = ["rebar_pts_raw", "rebar_pts_deck"]
+
+[nodes.rebar_pts]
+op = "attrib_expr"
+inputs = ["rebar_pts_all"]
+domain = "point"
+expr = """
+@pscale = 0.85 + 0.55 * hash(@ptnum * 17 + 5);
+@N = normalize(vec3(@N.x, @N.y - 0.14, @N.z + (hash(@ptnum * 9) - 0.5) * 0.35));
+"""
+
+[nodes.exposed_rebar]
+op = "copy_to_points"
+inputs = ["rebar_proto", "rebar_pts"]
+align_to_normal = true
+pack_instances = false
+
+# ============================================================================
+# 4. SDF Rubble Mound Collar + 4-Channel Physical Weathering + Markers
+# ============================================================================
+
+[nodes.rubble_a]
+op = "box"
+size = [1.45, 0.62, 1.30]
+center = [1.35, 0.28, 0.55]
+
+[nodes.rubble_a_rot]
+op = "transform"
+inputs = ["rubble_a"]
+rotate_deg = [14.0, 32.0, -22.0]
+pivot = [1.35, 0.28, 0.55]
+
+[nodes.rubble_b]
+op = "box"
+size = [1.20, 0.55, 1.05]
+center = [0.65, 0.25, -1.05]
+
+[nodes.rubble_b_rot]
+op = "transform"
+inputs = ["rubble_b"]
+rotate_deg = [-18.0, -24.0, 16.0]
+pivot = [0.65, 0.25, -1.05]
+
+[nodes.rubble_c]
+op = "box"
+size = [1.05, 0.48, 0.95]
+center = [-1.25, 0.22, 0.85]
+
+[nodes.rubble_c_rot]
+op = "transform"
+inputs = ["rubble_c"]
+rotate_deg = [12.0, 40.0, 14.0]
+pivot = [-1.25, 0.22, 0.85]
+
+[nodes.rubble_sdf]
+op = "sdf_remesh"
+inputs = ["rubble_a_rot", "rubble_b_rot", "rubble_c_rot"]
+voxel_size = 0.075
+blend_radius = 0.14
+noise_amplitude = 0.055
+noise_frequency = 2.4
+ground_clip_y = 0.0
+skirt_height = 0.45
+material = "concrete"
+crease_angle_deg = 42.0
+
+[nodes.rubble_uv]
+op = "uv_project"
+inputs = ["rubble_sdf"]
+mode = "triplanar"
+scale = 0.35
+
+[nodes.concrete_and_ground]
+op = "merge"
+inputs = ["ground_slab", "structural_uv", "rubble_uv"]
+
+[nodes.weathered_viaduct]
+op = "subgraph"
+path = "../../modules/weathering_vertex_channels.toml"
+inputs = ["concrete_and_ground"]
+args = { curvature_scale = 1.35, ao_samples = 20, ao_distance = 2.2, blur_iterations = 2, wear_boost = 1.25, base_skirt_height = 0.42 }
+
+[nodes.anchor_pt]
+op = "curve"
+mode = "polyline"
+points = [[-0.2, 4.7, 0.0], [-0.2, 4.7, 0.1]]
+samples = 2
+
+[nodes.anchor_marker]
+op = "points_to_markers"
+inputs = ["anchor_pt"]
+prefix = "viaduct_pier_anchor"
+numbered = false
+max_points = 1
+
+# ============================================================================
+# 5. Sim-Ready Physics Collision Decomposition Target (via `--node sim_colliders`)
+# ============================================================================
+
+[nodes.sim_colliders]
+op = "convex_decomposition"
+inputs = ["structural_uv"]
+max_hulls = 8
+concavity_threshold = 0.12
+max_vertices_per_hull = 24
+prefix = "collider"
+tag_node_names = true
+
+[nodes.final_viaduct_pier]
+op = "merge"
+inputs = ["weathered_viaduct", "exposed_rebar", "anchor_marker"]
+
+[output]
+target = "final_viaduct_pier"
+assertions = [
+    "has_nan == false",
+    "prim_count > 1000",
+    "marker_count == 1",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0",
+    "bbox.max.y > 4.5"
+]

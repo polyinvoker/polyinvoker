@@ -1,0 +1,178 @@
+# Parameterized Starter Kit: Open-Riser Timber Staircase
+#
+# Oak treads on two steel stringers with a post-and-handrail balustrade on both sides.
+# Every dimension is derived from the top-level [params], so the whole stair re-fits itself:
+#
+#   polyi eval examples/kits/staircase.toml --out out/staircase.glb --render out/staircase.png
+#   polyi eval examples/kits/staircase.toml -p steps=14 -p total_rise=3.0 -p total_run=4.2 -p width=1.2 --out out/tall_stairs.glb
+
+[params]
+steps = 10
+width = 1.40
+total_rise = 2.40
+total_run = 3.20
+tread_thickness = 0.065
+tread_overhang = 0.035
+stringer_depth = 0.34
+stringer_thickness = 0.055
+railing_height = 0.92
+seed = 7
+
+# ------------------------------------------------------------------------------
+# 1. Oak treads (one beveled board, arrayed up the flight)
+# ------------------------------------------------------------------------------
+[nodes.tread_raw]
+op = "box"
+size = ["$width", "$tread_thickness", "$eval(total_run / steps + tread_overhang)"]
+center = [0.0, "$eval(total_rise / steps - tread_thickness * 0.5)", "$eval(total_run / steps * 0.5 - tread_overhang * 0.5)"]
+divisions = [6, 1, 2]
+
+[nodes.tread_bevel]
+op = "bevel"
+inputs = ["tread_raw"]
+width = 0.012
+segments = 2
+
+[nodes.treads]
+op = "array"
+inputs = ["tread_bevel"]
+count = "$steps"
+total_translate = [0.0, "$eval(total_rise - total_rise / steps)", "$eval(total_run - total_run / steps)"]
+
+[nodes.treads_grain]
+op = "attrib_expr"
+inputs = ["treads"]
+domain = "point"
+expr = "k = hash(@copynum, ${seed}); grain = fbm(vec3(@P.x * 0.6, @P.y * 18.0, @P.z * 9.0), 3, ${seed} + 3) * 0.10; tone = 0.86 + 0.26 * k + grain; c = clamp(vec3(0.66, 0.45, 0.27) * tone, 0.05, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.treads_mat]
+op = "tag"
+inputs = ["treads_grain"]
+domain = "primitive"
+name = "material"
+value = "oak_wood"
+
+# ------------------------------------------------------------------------------
+# 2. Two closed steel stringers housing the tread ends (top edge rides above the nosing line)
+# ------------------------------------------------------------------------------
+[nodes.stringer_raw]
+op = "box"
+size = ["$stringer_thickness", "$stringer_depth", "$eval(sqrt(total_rise * total_rise + total_run * total_run) + 0.6)"]
+center = [0.0, 0.0, 0.0]
+divisions = [1, 1, 8]
+
+[nodes.stringer_sloped]
+op = "transform"
+inputs = ["stringer_raw"]
+rotate_deg = ["$eval(-degrees(atan2(total_rise, total_run)))", 0.0, 0.0]
+translate = [
+  "$eval(width * 0.5 + stringer_thickness * 0.5)",
+  "$eval(total_rise * 0.5 + total_rise / steps + 0.06 - stringer_depth * 0.5 / cos(atan2(total_rise, total_run)))",
+  "$eval(total_run * 0.5)",
+]
+
+[nodes.stringer_ground_cut]
+op = "clip"
+inputs = ["stringer_sloped"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+
+[nodes.stringer_top_cut]
+op = "clip"
+inputs = ["stringer_ground_cut"]
+origin = [0.0, 0.0, "$total_run"]
+normal = [0.0, 0.0, -1.0]
+keep = "front"
+
+[nodes.stringers]
+op = "array"
+inputs = ["stringer_top_cut"]
+count = 2
+total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
+
+# ------------------------------------------------------------------------------
+# 3. Balustrade: one post per tread standing on each stringer + swept handrails
+# ------------------------------------------------------------------------------
+[nodes.post_raw]
+op = "box"
+size = [0.036, "$railing_height", 0.036]
+center = [
+  "$eval(width * 0.5 + stringer_thickness * 0.5)",
+  "$eval(total_rise / steps * 1.5 + 0.05 + railing_height * 0.5)",
+  "$eval(total_run / steps * 0.5)",
+]
+
+[nodes.posts_one_side]
+op = "array"
+inputs = ["post_raw"]
+count = "$steps"
+total_translate = [0.0, "$eval(total_rise - total_rise / steps)", "$eval(total_run - total_run / steps)"]
+
+[nodes.posts]
+op = "array"
+inputs = ["posts_one_side"]
+count = 2
+total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
+
+[nodes.rail_path]
+op = "curve"
+mode = "polyline"
+points = [
+  ["$eval(width * 0.5 + stringer_thickness * 0.5)", "$eval(total_rise / steps * 1.5 + 0.05 + railing_height - 0.12 * total_rise / total_run)", "$eval(total_run / steps * 0.5 - 0.12)"],
+  ["$eval(width * 0.5 + stringer_thickness * 0.5)", "$eval(total_rise + total_rise / steps * 0.5 + 0.05 + railing_height + 0.12 * total_rise / total_run)", "$eval(total_run - total_run / steps * 0.5 + 0.12)"],
+]
+
+[nodes.rail_one_side]
+op = "sweep"
+inputs = ["rail_path"]
+radius = 0.028
+sides = 12
+caps = true
+
+[nodes.rails]
+op = "array"
+inputs = ["rail_one_side"]
+count = 2
+total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
+
+[nodes.steel_parts]
+op = "merge"
+inputs = ["stringers", "posts", "rails"]
+
+[nodes.steel_tint]
+op = "attrib_expr"
+inputs = ["steel_parts"]
+domain = "point"
+expr = "@Cd = vec4(0.045, 0.048, 0.052, 1.0);"
+
+[nodes.steel_mat]
+op = "tag"
+inputs = ["steel_tint"]
+domain = "primitive"
+name = "material"
+value = "blackened_steel"
+
+# ------------------------------------------------------------------------------
+# 4. Assemble + UVs
+# ------------------------------------------------------------------------------
+[nodes.assembled]
+op = "merge"
+inputs = ["treads_mat", "steel_mat"]
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["assembled"]
+mode = "box"
+scale = 1.0
+
+[output]
+target = "textured"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "bbox.max.y >= ${total_rise}",
+    "has_nan == false",
+    "is_manifold == true",
+    "is_watertight == true",
+    "degenerate_faces == 0",
+]

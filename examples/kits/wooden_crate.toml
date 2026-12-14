@@ -1,0 +1,273 @@
+# Parameterized Starter Kit: Framed Shipping Crate
+#
+# Plank walls with gaps, outer batten frame with diagonal braces, iron corner caps,
+# and two skids. Per-plank tone and grain come from deterministic noise, so every seed
+# gives a slightly different board layout while the proportions stay parametric:
+#
+#   polyi eval examples/kits/wooden_crate.toml --out out/crate.glb --render out/crate.png
+#   polyi eval examples/kits/wooden_crate.toml -p width=1.6 -p height=0.7 -p planks=4 -p seed=9 --out out/long_crate.glb
+
+[params]
+width = 1.10
+height = 0.86
+depth = 0.84
+planks = 5
+board = 0.032
+batten = 0.085
+gap = 0.010
+skid_height = 0.075
+seed = 3
+
+# ------------------------------------------------------------------------------
+# 1. Plank walls (front/back run along X, sides along Z), lifted onto the skids
+# ------------------------------------------------------------------------------
+[nodes.fb_plank]
+op = "box"
+size = ["$width", "$eval((height - board - (planks - 1) * gap) / planks)", "$board"]
+center = [0.0, "$eval(skid_height + (height - board - (planks - 1) * gap) / planks * 0.5)", "$eval(depth * 0.5 - board * 0.5)"]
+
+[nodes.fb_column]
+op = "array"
+inputs = ["fb_plank"]
+count = "$planks"
+total_translate = [0.0, "$eval(height - board - (height - board - (planks - 1) * gap) / planks)", 0.0]
+
+[nodes.fb_walls]
+op = "array"
+inputs = ["fb_column"]
+count = 2
+total_translate = [0.0, 0.0, "$eval(-(depth - board))"]
+
+[nodes.side_plank]
+op = "box"
+size = ["$board", "$eval((height - board - (planks - 1) * gap) / planks)", "$eval(depth - 2.0 * board)"]
+center = ["$eval(width * 0.5 - board * 0.5)", "$eval(skid_height + (height - board - (planks - 1) * gap) / planks * 0.5)", 0.0]
+
+[nodes.side_column]
+op = "array"
+inputs = ["side_plank"]
+count = "$planks"
+total_translate = [0.0, "$eval(height - board - (height - board - (planks - 1) * gap) / planks)", 0.0]
+
+[nodes.side_walls]
+op = "array"
+inputs = ["side_column"]
+count = 2
+total_translate = ["$eval(-(width - board))", 0.0, 0.0]
+
+[nodes.lid_plank]
+op = "box"
+size = ["$width", "$board", "$eval((depth - 3.0 * gap) / 4.0)"]
+center = [0.0, "$eval(skid_height + height - board * 0.5)", "$eval(-depth * 0.5 + (depth - 3.0 * gap) / 8.0)"]
+
+[nodes.lid]
+op = "array"
+inputs = ["lid_plank"]
+count = 4
+total_translate = [0.0, 0.0, "$eval(depth - (depth - 3.0 * gap) / 4.0)"]
+
+[nodes.floor_board]
+op = "box"
+size = ["$eval(width - 2.0 * board)", "$board", "$eval(depth - 2.0 * board)"]
+center = [0.0, "$eval(skid_height + board * 0.5)", 0.0]
+
+[nodes.planks_all]
+op = "merge"
+inputs = ["fb_walls", "side_walls", "lid", "floor_board"]
+
+[nodes.planks_tone]
+op = "attrib_expr"
+inputs = ["planks_all"]
+domain = "point"
+expr = "band = floor((@P.y - ${skid_height}) / (${height} / ${planks}) + 0.5); k = hash(band * 7.0 + floor(@P.x * 1.7) * 3.0 + floor(@P.z * 1.7) * 5.0, ${seed}); grain = fbm(vec3(@P.x * 2.2, @P.y * 30.0, @P.z * 2.2), 3, ${seed} + 5) * 0.10; tone = 0.84 + 0.30 * k + grain; c = clamp(vec3(0.80, 0.60, 0.38) * tone, 0.05, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.planks_mat]
+op = "tag"
+inputs = ["planks_tone"]
+domain = "primitive"
+name = "material"
+value = "pine_wood"
+
+# ------------------------------------------------------------------------------
+# 2. Outer batten frame on all four faces + diagonal braces on front/back
+# ------------------------------------------------------------------------------
+[nodes.fb_rail]
+op = "box"
+size = ["$width", "$batten", "$board"]
+center = [0.0, "$eval(skid_height + batten * 0.5)", "$eval(depth * 0.5 + board * 0.5)"]
+divisions = [4, 1, 1]
+
+[nodes.fb_rails_v]
+op = "array"
+inputs = ["fb_rail"]
+count = 2
+total_translate = [0.0, "$eval(height - batten)", 0.0]
+
+[nodes.fb_post]
+op = "box"
+size = ["$batten", "$eval(height - 2.0 * batten)", "$board"]
+center = ["$eval(width * 0.5 - batten * 0.5)", "$eval(skid_height + height * 0.5)", "$eval(depth * 0.5 + board * 0.5)"]
+
+[nodes.fb_posts]
+op = "array"
+inputs = ["fb_post"]
+count = 2
+total_translate = ["$eval(-(width - batten))", 0.0, 0.0]
+
+[nodes.fb_brace]
+op = "box"
+size = ["$eval(sqrt((width - 2.0 * batten) * (width - 2.0 * batten) + (height - 2.0 * batten) * (height - 2.0 * batten)) - batten * 0.6)", "$eval(batten * 0.9)", "$board"]
+center = [0.0, 0.0, 0.0]
+divisions = [4, 1, 1]
+
+[nodes.fb_brace_placed]
+op = "transform"
+inputs = ["fb_brace"]
+rotate_deg = [0.0, 0.0, "$eval(degrees(atan2(height - 2.0 * batten, width - 2.0 * batten)))"]
+translate = [0.0, "$eval(skid_height + height * 0.5)", "$eval(depth * 0.5 + board * 0.5)"]
+
+[nodes.fb_frame_one]
+op = "merge"
+inputs = ["fb_rails_v", "fb_posts", "fb_brace_placed"]
+
+[nodes.fb_frames]
+op = "array"
+inputs = ["fb_frame_one"]
+count = 2
+total_translate = [0.0, 0.0, "$eval(-(depth + board))"]
+
+[nodes.side_rail]
+op = "box"
+size = ["$board", "$batten", "$eval(depth + 2.0 * board)"]
+center = ["$eval(width * 0.5 + board * 0.5)", "$eval(skid_height + batten * 0.5)", 0.0]
+divisions = [1, 1, 4]
+
+[nodes.side_rails_v]
+op = "array"
+inputs = ["side_rail"]
+count = 2
+total_translate = [0.0, "$eval(height - batten)", 0.0]
+
+[nodes.side_post]
+op = "box"
+size = ["$board", "$eval(height - 2.0 * batten)", "$batten"]
+center = ["$eval(width * 0.5 + board * 0.5)", "$eval(skid_height + height * 0.5)", "$eval(depth * 0.5 + board - batten * 0.5)"]
+
+[nodes.side_posts]
+op = "array"
+inputs = ["side_post"]
+count = 2
+total_translate = [0.0, 0.0, "$eval(-(depth + 2.0 * board - batten))"]
+
+[nodes.side_frame_one]
+op = "merge"
+inputs = ["side_rails_v", "side_posts"]
+
+[nodes.side_frames]
+op = "array"
+inputs = ["side_frame_one"]
+count = 2
+total_translate = ["$eval(-(width + board))", 0.0, 0.0]
+
+[nodes.skid]
+op = "box"
+size = ["$eval(batten * 1.1)", "$skid_height", "$eval(depth + 2.0 * board)"]
+center = ["$eval(width * 0.5 - batten * 0.9)", "$eval(skid_height * 0.5)", 0.0]
+divisions = [1, 1, 3]
+
+[nodes.skids]
+op = "array"
+inputs = ["skid"]
+count = 2
+total_translate = ["$eval(-(width - batten * 1.8))", 0.0, 0.0]
+
+[nodes.frame_all]
+op = "merge"
+inputs = ["fb_frames", "side_frames", "skids"]
+
+[nodes.frame_bevel]
+op = "bevel"
+inputs = ["frame_all"]
+width = 0.006
+segments = 1
+
+[nodes.frame_tone]
+op = "attrib_expr"
+inputs = ["frame_bevel"]
+domain = "point"
+expr = "grain = fbm(@P * vec3(2.0, 9.0, 2.0), 3, ${seed} + 11) * 0.08; k = fbm(@P * 1.3, 2, ${seed} + 17) * 0.10; c = clamp(vec3(0.62, 0.43, 0.26) * (0.92 + grain + k), 0.05, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.frame_mat]
+op = "tag"
+inputs = ["frame_tone"]
+domain = "primitive"
+name = "material"
+value = "oak_batten"
+
+# ------------------------------------------------------------------------------
+# 3. Iron corner caps on the 8 frame corners
+# ------------------------------------------------------------------------------
+[nodes.cap]
+op = "box"
+size = ["$eval(batten * 1.25)", "$eval(batten * 1.25)", "$eval(batten * 1.25)"]
+center = ["$eval(width * 0.5 + board - batten * 0.5)", "$eval(skid_height + batten * 0.5)", "$eval(depth * 0.5 + board - batten * 0.5)"]
+
+[nodes.cap_bevel]
+op = "bevel"
+inputs = ["cap"]
+width = 0.008
+segments = 2
+
+[nodes.caps_x]
+op = "array"
+inputs = ["cap_bevel"]
+count = 2
+total_translate = ["$eval(-(width + 2.0 * board - batten))", 0.0, 0.0]
+
+[nodes.caps_xz]
+op = "array"
+inputs = ["caps_x"]
+count = 2
+total_translate = [0.0, 0.0, "$eval(-(depth + 2.0 * board - batten))"]
+
+[nodes.caps]
+op = "array"
+inputs = ["caps_xz"]
+count = 2
+total_translate = [0.0, "$eval(height - batten)", 0.0]
+
+[nodes.caps_tone]
+op = "attrib_expr"
+inputs = ["caps"]
+domain = "point"
+expr = "r = fbm(@P * 9.0, 3, ${seed} + 23) * 0.5 + 0.5; c = mix(vec3(0.20, 0.20, 0.21), vec3(0.48, 0.26, 0.13), smoothstep(0.55, 0.85, r) * 0.6); @Cd = vec4(c * c, 1.0);"
+
+[nodes.caps_mat]
+op = "tag"
+inputs = ["caps_tone"]
+domain = "primitive"
+name = "material"
+value = "wrought_iron"
+
+# ------------------------------------------------------------------------------
+# 4. Assemble
+# ------------------------------------------------------------------------------
+[nodes.crate]
+op = "merge"
+inputs = ["planks_mat", "frame_mat", "caps_mat"]
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["crate"]
+mode = "box"
+scale = 1.0
+
+[output]
+target = "textured"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "has_nan == false",
+    "is_manifold == true",
+    "is_watertight == true",
+    "degenerate_faces == 0",
+]

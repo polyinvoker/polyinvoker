@@ -1,0 +1,2624 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyInvoker Preview Studio</title>
+  <style>
+    :root {
+      --bg-canvas: #1a1d21;
+      --bg-panel: #23272d;
+      --bg-control: #2c313a;
+      --bg-control-hover: #353c47;
+      --border: #383f4b;
+      --text: #e6eaf0;
+      --muted: #939dac;
+      --accent: #e89b3c;
+      --accent-soft: rgba(232, 155, 60, 0.16);
+      --ok: #4ca87b;
+      --ok-soft: rgba(76, 168, 123, 0.15);
+      --err: #d6635e;
+      --err-soft: rgba(214, 99, 94, 0.16);
+      --font-sans: "Inter", "SF Pro Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-canvas);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: 44px minmax(0, 1fr);
+      width: 100vw;
+      max-width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Header Toolbar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 10px;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      flex: 0 1 auto;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent);
+      color: var(--accent);
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: -0.02em;
+      flex-shrink: 0;
+    }
+
+    .brand-title {
+      font-weight: 600;
+      font-size: 13.5px;
+      white-space: nowrap;
+    }
+
+    .file-pill {
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--bg-control);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 150px;
+    }
+
+    .toolbar-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: nowrap;
+      flex: 0 1 auto;
+      min-width: 0;
+      overflow-x: auto;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn, .tool-btn, select.tool-select {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 4px;
+      padding: 3px 7px;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      text-decoration: none;
+      line-height: 1.3;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .seg-btn:hover, .tool-btn:hover {
+      color: var(--text);
+      background: var(--bg-control);
+    }
+
+    .seg-btn.active, .tool-btn.active {
+      color: var(--text);
+      background: var(--bg-control);
+      border-color: var(--accent);
+    }
+
+    .tool-btn {
+      background: var(--bg-control);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    .tool-btn.primary {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #ffd399;
+    }
+
+    select.tool-select {
+      background: var(--bg-control);
+      border-color: var(--border);
+      color: var(--text);
+      height: 24px;
+      max-width: 140px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      padding: 2px 20px 2px 7px;
+      background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+      background-position: calc(100% - 12px) 9px, calc(100% - 7px) 9px;
+      background-size: 5px 5px, 5px 5px;
+      background-repeat: no-repeat;
+    }
+
+    .divider-v {
+      width: 1px;
+      height: 18px;
+      background: var(--border);
+      flex-shrink: 0;
+    }
+
+    /* Main Split Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 310px;
+      min-height: 0;
+      min-width: 0;
+    }
+
+    .viewport-pane {
+      position: relative;
+      background: radial-gradient(circle at 50% 35%, #232830 0%, var(--bg-canvas) 75%);
+      overflow: hidden;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    canvas#gl-canvas, div#three-container {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    #three-container { display: none; }
+
+    .vp-overlay-top {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      pointer-events: none;
+      gap: 12px;
+    }
+
+    .vp-cam-bar {
+      display: inline-flex;
+      gap: 3px;
+      padding: 3px;
+      background: rgba(35, 39, 45, 0.88);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      pointer-events: auto;
+    }
+
+    .vp-error {
+      max-width: 560px;
+      padding: 8px 12px;
+      background: rgba(45, 25, 25, 0.94);
+      border: 1px solid var(--err);
+      border-radius: 6px;
+      color: #ffd0ce;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      white-space: pre-wrap;
+      pointer-events: auto;
+      display: none;
+    }
+
+    .vp-overlay-bottom {
+      position: absolute;
+      left: 12px;
+      right: 12px;
+      bottom: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      pointer-events: none;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .vp-status-chip {
+      padding: 4px 9px;
+      border-radius: 5px;
+      background: rgba(26, 29, 33, 0.82);
+      border: 1px solid rgba(56, 63, 75, 0.8);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Inspector Rail */
+    .inspector {
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+      min-height: 0;
+      overflow-y: auto;
+    }
+
+    .panel-section {
+      padding: 13px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+
+    .section-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .text-link-btn {
+      background: none;
+      border: none;
+      color: var(--accent);
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 2px 4px;
+      border-radius: 3px;
+    }
+    .text-link-btn:hover { background: var(--accent-soft); }
+
+    /* Dynamic Parameters */
+    .param-list {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+
+    .param-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .param-label-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .param-name {
+      font-size: 12px;
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .param-input-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    input[type="range"].param-slider {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+      height: 4px;
+      margin: 0;
+    }
+
+    input.param-num, input.param-text {
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      padding: 3px 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      outline: none;
+    }
+    input.param-num { width: 70px; text-align: right; }
+    input.param-text { width: 100%; }
+    input.param-num:focus, input.param-text:focus {
+      border-color: var(--accent);
+    }
+
+    .param-empty {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    /* Telemetry / Health Table */
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 11.5px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--bg-control);
+    }
+    .badge.ok {
+      border-color: rgba(76, 168, 123, 0.55);
+      background: var(--ok-soft);
+      color: #8ee0b5;
+    }
+    .badge.warn {
+      border-color: rgba(214, 99, 94, 0.6);
+      background: var(--err-soft);
+      color: #ffb8b5;
+    }
+
+    .kv-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .kv-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .kv-key { color: var(--muted); }
+    .kv-val {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      color: var(--text);
+      text-align: right;
+    }
+
+    .tag-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .data-tag {
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .hint-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .hint-card {
+      padding: 7px 9px;
+      border-radius: 5px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      font-size: 11.5px;
+      line-height: 1.42;
+    }
+
+    .hint-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: #ffd399;
+      margin-bottom: 2px;
+    }
+
+    .hint-msg {
+      color: var(--text);
+      margin-bottom: 3px;
+    }
+
+    .hint-sug {
+      color: var(--muted);
+      font-size: 11px;
+    }
+
+    .field-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.8px;
+    }
+
+    .field-table th, .field-table td {
+      padding: 3px 4px;
+      border-bottom: 1px solid rgba(56, 63, 75, 0.55);
+      text-align: right;
+    }
+
+    .field-table th:first-child, .field-table td:first-child {
+      text-align: left;
+      max-width: 112px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .field-table th {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 10px;
+    }
+
+    @media (max-width: 900px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: 1fr 280px;
+      }
+      .inspector {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-mark">PI</span>
+        <span class="brand-title">PolyInvoker Studio</span>
+        <span class="file-pill" id="asset-title">Loading...</span>
+        <select class="tool-select" id="node-select" title="Active target node" style="display:none"></select>
+      </div>
+
+      <div class="toolbar-controls">
+        <div class="seg-group" id="shading-group" title="Viewport shading mode">
+          <button class="seg-btn active" data-shade="material">Material</button>
+          <button class="seg-btn" data-shade="cd" title="Vertex Color (@Cd)">Vertex</button>
+          <button class="seg-btn" data-shade="normal">Normals</button>
+          <button class="seg-btn" data-shade="collider">Colliders</button>
+        </div>
+
+        <button class="tool-btn" id="btn-wire" title="Toggle wireframe overlay (W)">Wire</button>
+        <button class="tool-btn active" id="btn-grid" title="Toggle floor grid (G)">Grid</button>
+        <button class="tool-btn" id="btn-bounds" title="Toggle bounding box (B)">Bounds</button>
+
+        <div class="divider-v"></div>
+
+        <div class="seg-group" id="renderer-group" title="3D renderer backend">
+          <button class="seg-btn active" data-renderer="offline" title="Offline WebGL2">Offline</button>
+          <button class="seg-btn" data-renderer="threejs" title="Three.js CDN">Three.js</button>
+        </div>
+
+        <div class="divider-v"></div>
+
+        <select class="tool-select" id="target-select" title="Engine export preset for .glb download">
+          <option value="web">Target: Web</option>
+          <option value="godot">Target: Godot 4</option>
+          <option value="unity">Target: Unity</option>
+        </select>
+        <a class="tool-btn primary" href="/api/model.glb?download=1&amp;target=web" id="dl-glb" title="Download binary .glb for selected engine target">.glb</a>
+        <a class="tool-btn" href="/api/model.usda" id="dl-usda" title="Download ASCII OpenUSD .usda">.usda</a>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="viewport-pane">
+        <canvas id="gl-canvas"></canvas>
+        <div id="three-container"></div>
+
+        <div class="vp-overlay-top">
+          <div class="vp-cam-bar">
+            <button class="seg-btn" data-cam="iso" title="Isometric view">Iso</button>
+            <button class="seg-btn" data-cam="front" title="Front (+Z) view">Front</button>
+            <button class="seg-btn" data-cam="right" title="Right (+X) view">Right</button>
+            <button class="seg-btn" data-cam="top" title="Top (+Y) view">Top</button>
+            <button class="seg-btn" data-cam="fit" title="Fit to screen (F)">Fit</button>
+          </div>
+          <div class="vp-error" id="error-banner"></div>
+        </div>
+
+        <div class="vp-overlay-bottom">
+          <div class="vp-status-chip" id="vp-stats">Initializing...</div>
+          <div class="vp-status-chip">Drag orbit · Right-drag pan · Scroll zoom · W wire · F fit</div>
+        </div>
+      </section>
+
+      <aside class="inspector">
+        <div class="panel-section">
+          <div class="section-head">
+            <span class="section-title">Parameters</span>
+            <button class="text-link-btn" id="btn-reset-params" style="display:none">Reset defaults</button>
+          </div>
+          <div class="param-list" id="param-list">
+            <div class="param-empty">Loading parameters...</div>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div class="section-head">
+            <span class="section-title">Geometry health</span>
+            <span class="kv-val" id="eval-timing">—</span>
+          </div>
+          <div class="badge-row" id="health-badges"></div>
+          <div class="kv-list" id="health-kv"></div>
+        </div>
+
+        <div class="panel-section" id="hints-section" style="display:none">
+          <div class="section-head">
+            <span class="section-title">Craft hints</span>
+          </div>
+          <div class="hint-list" id="hints-list"></div>
+        </div>
+
+        <div class="panel-section" id="field-stats-section" style="display:none">
+          <div class="section-head">
+            <span class="section-title">Attribute field stats</span>
+            <span class="kv-val" id="field-stats-count"></span>
+          </div>
+          <div id="field-stats-body"></div>
+        </div>
+
+        <div class="panel-section" id="groups-section" style="display:none">
+          <div class="section-head">
+            <span class="section-title">Groups &amp; attributes</span>
+          </div>
+          <div class="kv-list" id="groups-kv" style="margin-bottom:8px"></div>
+          <div class="tag-wrap" id="attribs-tags"></div>
+        </div>
+
+        <div class="panel-section" id="markers-section" style="display:none">
+          <div class="section-head">
+            <span class="section-title">Engine markers</span>
+          </div>
+          <div class="tag-wrap" id="markers-tags"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+  (() => {
+    "use strict";
+
+    // =========================================================================
+    // Shared Application State
+    // =========================================================================
+    const appState = {
+      revision: 0,
+      serverData: null,
+      renderer: "offline",
+      shading: "material",
+      wireframe: false,
+      showGrid: true,
+      showBounds: false,
+      lastGlbBuffer: null,
+      parsedScene: null,
+      cam: {
+        yaw: 0.72,
+        pitch: 0.48,
+        distance: 5.0,
+        target: [0, 0.8, 0],
+        radius: 1.5,
+        center: [0, 0.8, 0],
+      },
+      evalTimer: null,
+      threeApi: null,
+      threeReady: false,
+      threeFailedNotice: null,
+    };
+
+    const canvas = document.getElementById("gl-canvas");
+    const threeContainer = document.getElementById("three-container");
+    const errorBanner = document.getElementById("error-banner");
+    const statsChip = document.getElementById("vp-stats");
+
+    // =========================================================================
+    // Minimal Matrix & Quaternion Math (Column-Major Mat4)
+    // =========================================================================
+    function mat4Identity() {
+      const m = new Float32Array(16);
+      m[0] = m[5] = m[10] = m[15] = 1;
+      return m;
+    }
+
+    function mat4Multiply(a, b) {
+      const out = new Float32Array(16);
+      for (let c = 0; c < 4; c++) {
+        for (let r = 0; r < 4; r++) {
+          out[c * 4 + r] =
+            a[0 * 4 + r] * b[c * 4 + 0] +
+            a[1 * 4 + r] * b[c * 4 + 1] +
+            a[2 * 4 + r] * b[c * 4 + 2] +
+            a[3 * 4 + r] * b[c * 4 + 3];
+        }
+      }
+      return out;
+    }
+
+    function mat4FromTRS(t, q, s) {
+      const tx = t ? t[0] : 0, ty = t ? t[1] : 0, tz = t ? t[2] : 0;
+      const qx = q ? q[0] : 0, qy = q ? q[1] : 0, qz = q ? q[2] : 0, qw = q ? q[3] : 1;
+      const sx = s ? s[0] : 1, sy = s ? s[1] : 1, sz = s ? s[2] : 1;
+
+      const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+      const xx = qx * x2, xy = qx * y2, xz = qx * z2;
+      const yy = qy * y2, yz = qy * z2, zz = qz * z2;
+      const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+
+      const out = new Float32Array(16);
+      out[0] = (1 - (yy + zz)) * sx;
+      out[1] = (xy + wz) * sx;
+      out[2] = (xz - wy) * sx;
+      out[3] = 0;
+
+      out[4] = (xy - wz) * sy;
+      out[5] = (1 - (xx + zz)) * sy;
+      out[6] = (yz + wx) * sy;
+      out[7] = 0;
+
+      out[8] = (xz + wy) * sz;
+      out[9] = (yz - wx) * sz;
+      out[10] = (1 - (xx + yy)) * sz;
+      out[11] = 0;
+
+      out[12] = tx;
+      out[13] = ty;
+      out[14] = tz;
+      out[15] = 1;
+      return out;
+    }
+
+    function mat4Perspective(fovyRad, aspect, near, far) {
+      const f = 1.0 / Math.tan(fovyRad * 0.5);
+      const nf = 1.0 / (near - far);
+      const out = new Float32Array(16);
+      out[0] = f / aspect;
+      out[5] = f;
+      out[10] = (far + near) * nf;
+      out[11] = -1;
+      out[14] = (2 * far * near) * nf;
+      return out;
+    }
+
+    function mat4LookAt(eye, target, up) {
+      let zx = eye[0] - target[0], zy = eye[1] - target[1], zz = eye[2] - target[2];
+      let zlen = Math.hypot(zx, zy, zz) || 1;
+      zx /= zlen; zy /= zlen; zz /= zlen;
+
+      let xx = up[1] * zz - up[2] * zy;
+      let xy = up[2] * zx - up[0] * zz;
+      let xz = up[0] * zy - up[1] * zx;
+      let xlen = Math.hypot(xx, xy, xz);
+      if (xlen < 1e-6) {
+        xx = 1; xy = 0; xz = 0;
+      } else {
+        xx /= xlen; xy /= xlen; xz /= xlen;
+      }
+
+      const yx = zy * xz - zz * xy;
+      const yy = zz * xx - zx * xz;
+      const yz = zx * xy - zy * xx;
+
+      const out = new Float32Array(16);
+      out[0] = xx; out[4] = xy; out[8] = xz; out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+      out[1] = yx; out[5] = yy; out[9] = yz; out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+      out[2] = zx; out[6] = zy; out[10] = zz; out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+      out[15] = 1;
+      return out;
+    }
+
+    function normalMat3FromMat4(m) {
+      const a00 = m[0], a01 = m[4], a02 = m[8];
+      const a10 = m[1], a11 = m[5], a12 = m[9];
+      const a20 = m[2], a21 = m[6], a22 = m[10];
+
+      const c00 = a11 * a22 - a12 * a21;
+      const c01 = -(a10 * a22 - a12 * a20);
+      const c02 = a10 * a21 - a11 * a20;
+      const c10 = -(a01 * a22 - a02 * a21);
+      const c11 = a00 * a22 - a02 * a20;
+      const c12 = -(a00 * a21 - a01 * a20);
+      const c20 = a01 * a12 - a02 * a11;
+      const c21 = -(a00 * a12 - a02 * a10);
+      const c22 = a00 * a11 - a01 * a10;
+
+      const det = a00 * c00 + a01 * c01 + a02 * c02;
+      if (Math.abs(det) < 1e-12) {
+        return new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]);
+      }
+      const inv = 1.0 / det;
+      // WebGL uniformMatrix3fv expects column-major columns [col0, col1, col2] of N = (A^-1)^T = adj(A)^T / det = C / det
+      return new Float32Array([
+        c00 * inv, c10 * inv, c20 * inv,
+        c01 * inv, c11 * inv, c21 * inv,
+        c02 * inv, c12 * inv, c22 * inv,
+      ]);
+    }
+
+    // =========================================================================
+    // Procedural Leaf-Sprig Alpha Mask (Zero External PNG Dependency)
+    // =========================================================================
+    let cachedLeafCanvas = null;
+    function getLeafSprigCanvas(size = 256) {
+      if (cachedLeafCanvas) return cachedLeafCanvas;
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext("2d");
+      ctx.clearRect(0, 0, size, size);
+
+      ctx.strokeStyle = "rgba(242, 242, 242, 0.92)";
+      ctx.lineCap = "round";
+      ctx.lineWidth = Math.max(1.5, size * 0.014);
+      ctx.beginPath();
+      ctx.moveTo(size * 0.5, size * 0.95);
+      ctx.quadraticCurveTo(size * 0.485, size * 0.6, size * 0.505, size * 0.22);
+      ctx.stroke();
+
+      ctx.lineWidth = Math.max(1.2, size * 0.01);
+      ctx.beginPath();
+      ctx.moveTo(size * 0.49, size * 0.7);
+      ctx.quadraticCurveTo(size * 0.37, size * 0.58, size * 0.25, size * 0.44);
+      ctx.moveTo(size * 0.495, size * 0.64);
+      ctx.quadraticCurveTo(size * 0.62, size * 0.53, size * 0.75, size * 0.4);
+      ctx.stroke();
+
+      const drawLeaf = (cx, cy, rx, ry, ang, shade) => {
+        ctx.save();
+        ctx.translate(cx * size, (1.0 - cy) * size);
+        ctx.rotate(-ang);
+        ctx.fillStyle = `rgba(${shade}, ${shade}, ${shade}, 1.0)`;
+        ctx.beginPath();
+        ctx.moveTo(0, ry * size * 0.92);
+        ctx.bezierCurveTo(rx * size * 1.18, ry * size * 0.52, rx * size * 0.86, -ry * size * 0.34, 0, -ry * size * 1.12);
+        ctx.bezierCurveTo(-rx * size * 0.82, -ry * size * 0.34, -rx * size * 1.14, ry * size * 0.52, 0, ry * size * 0.92);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      };
+
+      const leaves = [
+        [0.42, 0.21, 0.076, 0.102, 0.72, 236],
+        [0.58, 0.24, 0.074, 0.1, -0.68, 238],
+        [0.44, 0.36, 0.084, 0.114, 0.42, 244],
+        [0.57, 0.39, 0.082, 0.112, -0.4, 246],
+        [0.33, 0.45, 0.08, 0.11, 0.96, 235],
+        [0.22, 0.44, 0.074, 0.102, 1.2, 230],
+        [0.19, 0.56, 0.082, 0.112, 0.8, 242],
+        [0.29, 0.61, 0.086, 0.118, 0.48, 248],
+        [0.23, 0.68, 0.07, 0.096, 0.66, 238],
+        [0.67, 0.48, 0.08, 0.11, -0.94, 236],
+        [0.78, 0.47, 0.074, 0.1, -1.18, 232],
+        [0.81, 0.59, 0.082, 0.112, -0.78, 242],
+        [0.71, 0.64, 0.086, 0.116, -0.46, 250],
+        [0.77, 0.71, 0.07, 0.096, -0.64, 240],
+        [0.43, 0.56, 0.09, 0.122, 0.28, 250],
+        [0.57, 0.58, 0.088, 0.12, -0.26, 250],
+        [0.36, 0.72, 0.082, 0.112, 0.5, 246],
+        [0.64, 0.73, 0.082, 0.112, -0.48, 246],
+        [0.45, 0.77, 0.086, 0.12, 0.22, 253],
+        [0.56, 0.78, 0.084, 0.118, -0.2, 253],
+        [0.39, 0.84, 0.068, 0.095, 0.36, 245],
+        [0.61, 0.84, 0.068, 0.095, -0.34, 245],
+        [0.5, 0.87, 0.076, 0.108, 0.02, 255],
+      ];
+      for (const l of leaves) drawLeaf(...l);
+      cachedLeafCanvas = c;
+      return c;
+    }
+
+    // =========================================================================
+    // Core glTF 2.0 / Binary GLB Parser (KHR_mesh_quantization + EXT_mesh_gpu_instancing)
+    // =========================================================================
+    function parseGlb(buffer) {
+      const dv = new DataView(buffer);
+      if (buffer.byteLength < 20 || dv.getUint32(0, true) !== 0x46546c67) {
+        throw new Error("Invalid binary GLB header");
+      }
+      let offset = 12;
+      let gltf = null;
+      let binStart = 0;
+      let binLen = 0;
+
+      while (offset + 8 <= buffer.byteLength) {
+        const chunkLen = dv.getUint32(offset, true);
+        const chunkType = dv.getUint32(offset + 4, true);
+        offset += 8;
+        if (chunkType === 0x4e4f534a) {
+          const text = new TextDecoder().decode(new Uint8Array(buffer, offset, chunkLen));
+          gltf = JSON.parse(text);
+        } else if (chunkType === 0x004e4942) {
+          binStart = offset;
+          binLen = chunkLen;
+        }
+        offset += chunkLen;
+      }
+      if (!gltf) throw new Error("Missing JSON chunk in GLB");
+
+      const numCompsMap = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT4: 16 };
+      const compSizeMap = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+
+      function readAccessor(accIdx, asIndex = false) {
+        const acc = gltf.accessors[accIdx];
+        const bv = gltf.bufferViews[acc.bufferView];
+        const nComp = numCompsMap[acc.type] || 1;
+        const cSize = compSizeMap[acc.componentType] || 4;
+        const stride = bv.byteStride || (nComp * cSize);
+        const base = binStart + (bv.byteOffset || 0) + (acc.byteOffset || 0);
+        const total = acc.count * nComp;
+
+        if (asIndex) {
+          const out = new Uint32Array(acc.count);
+          for (let i = 0; i < acc.count; i++) {
+            const p = base + i * stride;
+            if (acc.componentType === 5123) out[i] = dv.getUint16(p, true);
+            else if (acc.componentType === 5125) out[i] = dv.getUint32(p, true);
+            else if (acc.componentType === 5121) out[i] = dv.getUint8(p);
+          }
+          return out;
+        }
+
+        const out = new Float32Array(total);
+        const norm = !!acc.normalized;
+        for (let i = 0; i < acc.count; i++) {
+          const row = base + i * stride;
+          for (let k = 0; k < nComp; k++) {
+            const p = row + k * cSize;
+            let v = 0;
+            switch (acc.componentType) {
+              case 5126: v = dv.getFloat32(p, true); break;
+              case 5120: v = dv.getInt8(p); if (norm) v = Math.max(-1, v / 127); break;
+              case 5121: v = dv.getUint8(p); if (norm) v /= 255; break;
+              case 5122: v = dv.getInt16(p, true); if (norm) v = Math.max(-1, v / 32767); break;
+              case 5123: v = dv.getUint16(p, true); if (norm) v /= 65535; break;
+              case 5125: v = dv.getUint32(p, true); break;
+            }
+            out[i * nComp + k] = v;
+          }
+        }
+        return { data: out, numComps: nComp, count: acc.count };
+      }
+
+      const drawPrims = [];
+      const pointClouds = [];
+      const markers = [];
+      let totalInstances = 0;
+
+      const scene = (gltf.scenes && gltf.scenes[gltf.scene || 0]) || { nodes: [] };
+      const min = [Infinity, Infinity, Infinity];
+      const max = [-Infinity, -Infinity, -Infinity];
+
+      function expandBounds(x, y, z) {
+        if (x < min[0]) min[0] = x; if (y < min[1]) min[1] = y; if (z < min[2]) min[2] = z;
+        if (x > max[0]) max[0] = x; if (y > max[1]) max[1] = y; if (z > max[2]) max[2] = z;
+      }
+
+      function expandBoundsByMat(localMin, localMax, m) {
+        for (let mask = 0; mask < 8; mask++) {
+          const px = (mask & 1) ? localMax[0] : localMin[0];
+          const py = (mask & 2) ? localMax[1] : localMin[1];
+          const pz = (mask & 4) ? localMax[2] : localMin[2];
+          expandBounds(
+            m[0] * px + m[4] * py + m[8] * pz + m[12],
+            m[1] * px + m[5] * py + m[9] * pz + m[13],
+            m[2] * px + m[6] * py + m[10] * pz + m[14]
+          );
+        }
+      }
+
+      function visitNode(nodeIdx, parentMat) {
+        const node = gltf.nodes[nodeIdx];
+        if (!node) return;
+        const localMat = node.matrix
+          ? new Float32Array(node.matrix)
+          : mat4FromTRS(node.translation, node.rotation, node.scale);
+        const worldMat = mat4Multiply(parentMat, localMat);
+        const extras = node.extras || {};
+
+        if (node.mesh !== undefined && node.mesh !== null) {
+          const mesh = gltf.meshes[node.mesh];
+          const instExt = node.extensions && node.extensions.EXT_mesh_gpu_instancing;
+          let instanceCount = 1;
+          let instMatrices = null;
+          let instTints = null;
+          let hasInstTint = false;
+
+          if (instExt && instExt.attributes) {
+            const ia = instExt.attributes;
+            const tAcc = ia.TRANSLATION !== undefined ? readAccessor(ia.TRANSLATION) : null;
+            const rAcc = ia.ROTATION !== undefined ? readAccessor(ia.ROTATION) : null;
+            const sAcc = ia.SCALE !== undefined ? readAccessor(ia.SCALE) : null;
+            const cAcc = ia._COLOR_0 !== undefined ? readAccessor(ia._COLOR_0) : null;
+            const refAcc = tAcc || rAcc || sAcc || cAcc;
+            if (refAcc && refAcc.count > 0) {
+              instanceCount = refAcc.count;
+              totalInstances += instanceCount;
+              instMatrices = new Float32Array(instanceCount * 16);
+              instTints = new Float32Array(instanceCount * 3);
+              hasInstTint = !!cAcc;
+              const tTmp = [0, 0, 0], qTmp = [0, 0, 0, 1], sTmp = [1, 1, 1];
+              for (let i = 0; i < instanceCount; i++) {
+                if (tAcc) {
+                  tTmp[0] = tAcc.data[i * 3]; tTmp[1] = tAcc.data[i * 3 + 1]; tTmp[2] = tAcc.data[i * 3 + 2];
+                } else {
+                  tTmp[0] = 0; tTmp[1] = 0; tTmp[2] = 0;
+                }
+                if (rAcc) {
+                  let qx = rAcc.data[i * 4], qy = rAcc.data[i * 4 + 1], qz = rAcc.data[i * 4 + 2], qw = rAcc.data[i * 4 + 3];
+                  const ql = Math.hypot(qx, qy, qz, qw) || 1;
+                  qTmp[0] = qx / ql; qTmp[1] = qy / ql; qTmp[2] = qz / ql; qTmp[3] = qw / ql;
+                } else {
+                  qTmp[0] = 0; qTmp[1] = 0; qTmp[2] = 0; qTmp[3] = 1;
+                }
+                if (sAcc) {
+                  sTmp[0] = sAcc.data[i * 3]; sTmp[1] = sAcc.data[i * 3 + 1]; sTmp[2] = sAcc.data[i * 3 + 2];
+                } else {
+                  sTmp[0] = 1; sTmp[1] = 1; sTmp[2] = 1;
+                }
+                const m = mat4Multiply(worldMat, mat4FromTRS(tTmp, qTmp, sTmp));
+                instMatrices.set(m, i * 16);
+                if (cAcc) {
+                  const nc = cAcc.numComps;
+                  instTints[i * 3] = cAcc.data[i * nc];
+                  instTints[i * 3 + 1] = cAcc.data[i * nc + 1];
+                  instTints[i * 3 + 2] = cAcc.data[i * nc + 2];
+                } else {
+                  instTints[i * 3] = 1; instTints[i * 3 + 1] = 1; instTints[i * 3 + 2] = 1;
+                }
+              }
+            }
+          }
+          if (!instMatrices) {
+            instMatrices = new Float32Array(16);
+            instMatrices.set(worldMat, 0);
+            instTints = new Float32Array([1, 1, 1]);
+          }
+
+          for (const prim of mesh.primitives || []) {
+            if (!prim.attributes || prim.attributes.POSITION === undefined) continue;
+            const posAcc = readAccessor(prim.attributes.POSITION);
+            const count = posAcc.count;
+
+            // Compute local primitive bounds once, then expand across instances
+            const lMin = [Infinity, Infinity, Infinity];
+            const lMax = [-Infinity, -Infinity, -Infinity];
+            for (let i = 0; i < count; i++) {
+              const px = posAcc.data[i * 3], py = posAcc.data[i * 3 + 1], pz = posAcc.data[i * 3 + 2];
+              if (px < lMin[0]) lMin[0] = px; if (py < lMin[1]) lMin[1] = py; if (pz < lMin[2]) lMin[2] = pz;
+              if (px > lMax[0]) lMax[0] = px; if (py > lMax[1]) lMax[1] = py; if (pz > lMax[2]) lMax[2] = pz;
+            }
+            if (instanceCount === 1) {
+              for (let i = 0; i < count; i++) {
+                const px = posAcc.data[i * 3], py = posAcc.data[i * 3 + 1], pz = posAcc.data[i * 3 + 2];
+                expandBounds(
+                  worldMat[0] * px + worldMat[4] * py + worldMat[8] * pz + worldMat[12],
+                  worldMat[1] * px + worldMat[5] * py + worldMat[9] * pz + worldMat[13],
+                  worldMat[2] * px + worldMat[6] * py + worldMat[10] * pz + worldMat[14]
+                );
+              }
+            } else if (Number.isFinite(lMin[0])) {
+              for (let inst = 0; inst < instanceCount; inst++) {
+                expandBoundsByMat(lMin, lMax, instMatrices.subarray(inst * 16, inst * 16 + 16));
+              }
+            }
+
+            let uvData;
+            const hasUv = prim.attributes.TEXCOORD_0 !== undefined;
+            if (hasUv) {
+              uvData = readAccessor(prim.attributes.TEXCOORD_0).data;
+            } else {
+              uvData = new Float32Array(count * 2);
+            }
+
+            let colData;
+            if (prim.attributes.COLOR_0 !== undefined) {
+              const cAcc = readAccessor(prim.attributes.COLOR_0);
+              if (cAcc.numComps === 4) {
+                colData = cAcc.data;
+              } else {
+                colData = new Float32Array(count * 4);
+                for (let i = 0; i < count; i++) {
+                  colData[i * 4] = cAcc.data[i * 3];
+                  colData[i * 4 + 1] = cAcc.data[i * 3 + 1];
+                  colData[i * 4 + 2] = cAcc.data[i * 3 + 2];
+                  colData[i * 4 + 3] = 1.0;
+                }
+              }
+            } else {
+              colData = new Float32Array(count * 4);
+              for (let i = 0; i < count; i++) {
+                colData[i * 4] = 1; colData[i * 4 + 1] = 1; colData[i * 4 + 2] = 1; colData[i * 4 + 3] = 1;
+              }
+            }
+
+            const mode = prim.mode === undefined ? 4 : prim.mode;
+            if (mode === 0) {
+              pointClouds.push({ positions: posAcc.data, colors: colData, count, worldMat });
+              continue;
+            }
+
+            let indices;
+            if (prim.indices !== undefined) {
+              indices = readAccessor(prim.indices, true);
+            } else {
+              indices = new Uint32Array(count);
+              for (let i = 0; i < count; i++) indices[i] = i;
+            }
+
+            let normData;
+            if (prim.attributes.NORMAL !== undefined) {
+              normData = readAccessor(prim.attributes.NORMAL).data;
+            } else {
+              normData = new Float32Array(count * 3);
+              for (let i = 0; i + 2 < indices.length; i += 3) {
+                const a = indices[i] * 3, b = indices[i + 1] * 3, c = indices[i + 2] * 3;
+                const abx = posAcc.data[b] - posAcc.data[a], aby = posAcc.data[b + 1] - posAcc.data[a + 1], abz = posAcc.data[b + 2] - posAcc.data[a + 2];
+                const acx = posAcc.data[c] - posAcc.data[a], acy = posAcc.data[c + 1] - posAcc.data[a + 1], acz = posAcc.data[c + 2] - posAcc.data[a + 2];
+                const nx = aby * acz - abz * acy, ny = abz * acx - abx * acz, nz = abx * acy - aby * acx;
+                normData[a] += nx; normData[a + 1] += ny; normData[a + 2] += nz;
+                normData[b] += nx; normData[b + 1] += ny; normData[b + 2] += nz;
+                normData[c] += nx; normData[c + 1] += ny; normData[c + 2] += nz;
+              }
+            }
+
+            // Build deduplicated wireframe edges
+            const edgeSet = new Set();
+            const wireList = [];
+            for (let i = 0; i + 2 < indices.length; i += 3) {
+              const tri = [indices[i], indices[i + 1], indices[i + 2]];
+              for (let e = 0; e < 3; e++) {
+                const u = tri[e], v = tri[(e + 1) % 3];
+                const a = u < v ? u : v, b = u < v ? v : u;
+                const key = (a < 16777216 && b < 16777216) ? (a * 16777216 + b) : `${a}_${b}`;
+                if (!edgeSet.has(key)) {
+                  edgeSet.add(key);
+                  wireList.push(a, b);
+                }
+              }
+            }
+
+            function hslToRgb(h, s, l) {
+              const a = s * Math.min(l, 1 - l);
+              const f = (n) => {
+                const k = (n + h * 12) % 12;
+                return l - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+              };
+              return [f(0), f(8), f(4)];
+            }
+
+            function hashMaterialColor(name) {
+              if (!name || name === "default") return [0.76, 0.77, 0.80, 1.0];
+              const low = name.toLowerCase();
+              const presets = {
+                timber: [0.48, 0.31, 0.17, 1.0],
+                wood: [0.46, 0.29, 0.16, 1.0],
+                oak: [0.54, 0.36, 0.20, 1.0],
+                bark: [0.30, 0.20, 0.13, 1.0],
+                foliage: [0.22, 0.42, 0.24, 1.0],
+                moss: [0.24, 0.40, 0.20, 1.0],
+                iron: [0.26, 0.30, 0.35, 1.0],
+                steel: [0.38, 0.42, 0.47, 1.0],
+                rust: [0.45, 0.22, 0.14, 1.0],
+                brick: [0.55, 0.25, 0.19, 1.0],
+                stone: [0.47, 0.47, 0.45, 1.0],
+                sandstone: [0.60, 0.50, 0.36, 1.0],
+                limestone: [0.64, 0.62, 0.56, 1.0],
+                concrete: [0.48, 0.50, 0.52, 1.0],
+                marble: [0.78, 0.77, 0.75, 1.0],
+                granite: [0.40, 0.42, 0.44, 1.0],
+                asphalt: [0.18, 0.19, 0.21, 1.0],
+                ground: [0.32, 0.29, 0.24, 1.0],
+              };
+              if (presets[low]) return presets[low];
+              let h = 2166136261;
+              for (let i = 0; i < low.length; i++) {
+                h ^= low.charCodeAt(i);
+                h = Math.imul(h, 16777619);
+              }
+              const hue = ((h >>> 0) % 360) / 360;
+              const [r, g, b] = hslToRgb(hue, 0.38, 0.48);
+              return [r, g, b, 1.0];
+            }
+
+            const matDef = (prim.material !== undefined && gltf.materials && gltf.materials[prim.material]) || {};
+            const pbr = matDef.pbrMetallicRoughness || {};
+            const hasAnyColor = prim.attributes.COLOR_0 !== undefined || hasInstTint;
+            const baseColor = pbr.baseColorFactor || (hasAnyColor ? [1.0, 1.0, 1.0, 1.0] : hashMaterialColor(matDef.name));
+            const alphaMode = matDef.alphaMode || "OPAQUE";
+            const alphaCutoff = matDef.alphaCutoff ?? 0.5;
+            const doubleSided = !!matDef.doubleSided;
+            const emissive = matDef.emissiveFactor || [0, 0, 0];
+            const useProcLeafAlpha = alphaMode === "MASK" && hasUv && !pbr.baseColorTexture;
+
+            drawPrims.push({
+              positions: posAcc.data,
+              normals: normData,
+              colors: colData,
+              uvs: uvData,
+              indices,
+              wireIndices: new Uint32Array(wireList),
+              worldMat,
+              instanceCount,
+              instMatrices,
+              instTints,
+              baseColor,
+              emissive,
+              alphaMode,
+              alphaCutoff,
+              doubleSided,
+              useProcLeafAlpha,
+              metallic: pbr.metallicFactor ?? 0.05,
+              roughness: pbr.roughnessFactor ?? 0.68,
+              materialName: matDef.name || "default",
+              hasColor: prim.attributes.COLOR_0 !== undefined || hasInstTint,
+              extras,
+            });
+          }
+        } else {
+          // Empty gameplay/engine marker locator
+          const pos = [worldMat[12], worldMat[13], worldMat[14]];
+          expandBounds(pos[0], pos[1], pos[2]);
+          markers.push({ name: node.name || "marker", pos, worldMat, extras });
+        }
+
+        if (node.children) {
+          for (const ch of node.children) visitNode(ch, worldMat);
+        }
+      }
+
+      const idMat = mat4Identity();
+      for (const rootIdx of scene.nodes || []) {
+        visitNode(rootIdx, idMat);
+      }
+
+      if (!Number.isFinite(min[0])) {
+        min[0] = -1; min[1] = 0; min[2] = -1;
+        max[0] = 1; max[1] = 1; max[2] = 1;
+      }
+
+      return { drawPrims, pointClouds, markers, totalInstances, bounds: { min, max } };
+    }
+
+    // =========================================================================
+    // Offline WebGL2 Viewport Engine
+    // =========================================================================
+    const gl = canvas.getContext("webgl2", { antialias: true, alpha: false });
+    let glRes = null;
+
+    function createShader(type, src) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(s));
+      }
+      return s;
+    }
+
+    function createProgram(vsSrc, fsSrc) {
+      const p = gl.createProgram();
+      gl.attachShader(p, createShader(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(p, createShader(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(p));
+      }
+      return p;
+    }
+
+    function initWebGL() {
+      if (!gl || glRes) return;
+      const meshVs = `#version 300 es
+        precision highp float;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec3 aNorm;
+        layout(location = 2) in vec4 aCol;
+        layout(location = 3) in vec2 aUv;
+        layout(location = 4) in vec4 aInstCol0;
+        layout(location = 5) in vec4 aInstCol1;
+        layout(location = 6) in vec4 aInstCol2;
+        layout(location = 7) in vec4 aInstCol3;
+        layout(location = 8) in vec3 aInstTint;
+        uniform mat4 uViewProj;
+        out vec3 vWorldPos;
+        out vec3 vWorldNorm;
+        out vec4 vCol;
+        out vec2 vUv;
+        void main() {
+          mat4 modelMat = mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3);
+          vec4 wp = modelMat * vec4(aPos, 1.0);
+          vWorldPos = wp.xyz;
+          vec3 c0 = modelMat[0].xyz;
+          vec3 c1 = modelMat[1].xyz;
+          vec3 c2 = modelMat[2].xyz;
+          vec3 k0 = cross(c1, c2);
+          vec3 k1 = cross(c2, c0);
+          vec3 k2 = cross(c0, c1);
+          float detSign = dot(c0, k0) < 0.0 ? -1.0 : 1.0;
+          vWorldNorm = (k0 * aNorm.x + k1 * aNorm.y + k2 * aNorm.z) * detSign;
+          vCol = vec4(aCol.rgb * aInstTint, aCol.a);
+          vUv = aUv;
+          gl_Position = uViewProj * wp;
+        }`;
+
+      const meshFs = `#version 300 es
+        precision highp float;
+        in vec3 vWorldPos;
+        in vec3 vWorldNorm;
+        in vec4 vCol;
+        in vec2 vUv;
+        uniform vec3 uCamPos;
+        uniform vec4 uBaseColor;
+        uniform vec3 uEmissive;
+        uniform float uRoughness;
+        uniform float uMetallic;
+        uniform float uAlphaCutoff;
+        uniform int uAlphaMode;
+        uniform int uDoubleSided;
+        uniform int uUseProcLeafAlpha;
+        uniform int uShadeMode;
+        uniform int uHasColor;
+        uniform sampler2D uLeafTex;
+        out vec4 fragColor;
+
+        vec3 acesFilm(vec3 x) {
+          const float a = 2.51;
+          const float b = 0.03;
+          const float c = 2.43;
+          const float d = 0.59;
+          const float e = 0.14;
+          return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+        }
+
+        void main() {
+          float maskA = (uUseProcLeafAlpha == 1) ? texture(uLeafTex, vUv).a : 1.0;
+          float alpha = uBaseColor.a * vCol.a * maskA;
+          if (uAlphaMode == 1 && alpha < uAlphaCutoff) {
+            discard;
+          }
+
+          vec3 n = length(vWorldNorm) > 1e-6 ? normalize(vWorldNorm) : vec3(0.0, 1.0, 0.0);
+          if (!gl_FrontFacing && uShadeMode != 2 && uUseProcLeafAlpha == 0) {
+            n = -n;
+          }
+
+          if (uShadeMode == 2) {
+            fragColor = vec4(n * 0.5 + 0.5, 1.0);
+            return;
+          }
+
+          vec3 v = normalize(uCamPos - vWorldPos);
+          vec3 lKey = normalize(vec3(0.58, 0.78, 0.45));
+          vec3 lFill = normalize(vec3(-0.62, 0.35, -0.50));
+          float diffKey = max(dot(n, lKey), 0.0);
+          float diffFill = max(dot(n, lFill), 0.0);
+          float hemi = 0.5 + 0.5 * n.y;
+          vec3 h = normalize(lKey + v);
+          float specPow = mix(56.0, 8.0, clamp(uRoughness, 0.05, 1.0));
+          float spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.14, 0.65, uMetallic);
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.10;
+
+          vec3 albedo = uBaseColor.rgb;
+          if (uShadeMode == 1) {
+            albedo = (uHasColor == 1) ? vCol.rgb : vec3(0.50);
+          } else if (uShadeMode == 0) {
+            // Spec-compliant glTF 2.0 linear baseColorFactor * COLOR_0 * _COLOR_0
+            albedo *= vCol.rgb;
+          }
+
+          vec3 ambient = 0.38 * mix(vec3(0.45, 0.52, 0.62), vec3(1.0, 0.98, 0.94), hemi);
+          vec3 lit = albedo * (ambient + 1.15 * diffKey + 0.34 * diffFill)
+                   + vec3(0.96, 0.97, 1.0) * spec + vec3(0.72, 0.82, 0.95) * fresnel
+                   + uEmissive * 1.5;
+          if (!gl_FrontFacing && uDoubleSided == 0) lit *= 0.68;
+
+          vec3 mapped = acesFilm(max(lit, vec3(0.0)) * 1.12);
+          vec3 srgb = pow(mapped, vec3(1.0 / 2.2));
+          fragColor = vec4(srgb, uAlphaMode == 2 ? alpha : 1.0);
+        }`;
+
+      const lineVs = `#version 300 es
+        precision highp float;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec4 aCol;
+        layout(location = 2) in vec4 aInstCol0;
+        layout(location = 3) in vec4 aInstCol1;
+        layout(location = 4) in vec4 aInstCol2;
+        layout(location = 5) in vec4 aInstCol3;
+        uniform mat4 uViewProj;
+        uniform mat4 uModel;
+        uniform float uPointSize;
+        out vec4 vCol;
+        void main() {
+          mat4 instMat = mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3);
+          vCol = aCol;
+          gl_PointSize = uPointSize;
+          gl_Position = uViewProj * uModel * (instMat * vec4(aPos, 1.0));
+        }`;
+
+      const lineFs = `#version 300 es
+        precision highp float;
+        in vec4 vCol;
+        uniform vec4 uFixedColor;
+        uniform int uUseAttrColor;
+        out vec4 fragColor;
+        void main() {
+          fragColor = (uUseAttrColor == 1) ? vCol : uFixedColor;
+        }`;
+
+      const meshProg = createProgram(meshVs, meshFs);
+      const lineProg = createProgram(lineVs, lineFs);
+
+      const leafTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, leafTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, getLeafSprigCanvas(256));
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      glRes = {
+        meshProg,
+        lineProg,
+        leafTex,
+        meshUniforms: {
+          uViewProj: gl.getUniformLocation(meshProg, "uViewProj"),
+          uCamPos: gl.getUniformLocation(meshProg, "uCamPos"),
+          uBaseColor: gl.getUniformLocation(meshProg, "uBaseColor"),
+          uEmissive: gl.getUniformLocation(meshProg, "uEmissive"),
+          uRoughness: gl.getUniformLocation(meshProg, "uRoughness"),
+          uMetallic: gl.getUniformLocation(meshProg, "uMetallic"),
+          uAlphaCutoff: gl.getUniformLocation(meshProg, "uAlphaCutoff"),
+          uAlphaMode: gl.getUniformLocation(meshProg, "uAlphaMode"),
+          uDoubleSided: gl.getUniformLocation(meshProg, "uDoubleSided"),
+          uUseProcLeafAlpha: gl.getUniformLocation(meshProg, "uUseProcLeafAlpha"),
+          uShadeMode: gl.getUniformLocation(meshProg, "uShadeMode"),
+          uHasColor: gl.getUniformLocation(meshProg, "uHasColor"),
+          uLeafTex: gl.getUniformLocation(meshProg, "uLeafTex"),
+        },
+        lineUniforms: {
+          uViewProj: gl.getUniformLocation(lineProg, "uViewProj"),
+          uModel: gl.getUniformLocation(lineProg, "uModel"),
+          uPointSize: gl.getUniformLocation(lineProg, "uPointSize"),
+          uFixedColor: gl.getUniformLocation(lineProg, "uFixedColor"),
+          uUseAttrColor: gl.getUniformLocation(lineProg, "uUseAttrColor"),
+        },
+        gridVao: buildGridVao(),
+        meshItems: [],
+        pointItems: [],
+        boundsVao: null,
+        markerVao: buildMarkerVao(),
+      };
+    }
+
+    function buildGridVao() {
+      const verts = [];
+      const cols = [];
+      const half = 10;
+      for (let i = -half; i <= half; i++) {
+        const major = i === 0;
+        const cZ = major ? [0.28, 0.52, 0.85, 0.85] : [0.28, 0.32, 0.38, 0.45];
+        const cX = major ? [0.85, 0.38, 0.32, 0.85] : [0.28, 0.32, 0.38, 0.45];
+        verts.push(-half, 0, i, half, 0, i);
+        cols.push(...cX, ...cX);
+        verts.push(i, 0, -half, i, 0, half);
+        cols.push(...cZ, ...cZ);
+      }
+      return makeLineVao(new Float32Array(verts), new Float32Array(cols), verts.length / 3);
+    }
+
+    function buildMarkerVao() {
+      const s = 0.14;
+      const verts = new Float32Array([
+        -s, 0, 0, s, 0, 0,
+        0, -s, 0, 0, s, 0,
+        0, 0, -s, 0, 0, s,
+      ]);
+      const cols = new Float32Array([
+        0.95, 0.38, 0.34, 1, 0.95, 0.38, 0.34, 1,
+        0.40, 0.86, 0.56, 1, 0.40, 0.86, 0.56, 1,
+        0.38, 0.66, 0.98, 1, 0.38, 0.66, 0.98, 1,
+      ]);
+      return makeLineVao(verts, cols, 6);
+    }
+
+    function makeLineVao(posArr, colArr, vertCount) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      const pBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, posArr, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+      let cBuf = null;
+      if (colArr) {
+        cBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, colArr, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 4, gl.FLOAT, false, 0, 0);
+      }
+      gl.bindVertexArray(null);
+      return { vao, bufs: cBuf ? [pBuf, cBuf] : [pBuf], vertCount };
+    }
+
+    function disposeVaoItem(item) {
+      if (!item || !gl) return;
+      if (item.vao) gl.deleteVertexArray(item.vao);
+      if (item.wireVao) gl.deleteVertexArray(item.wireVao);
+      for (const b of item.bufs || []) gl.deleteBuffer(b);
+    }
+
+    function uploadSceneToWebGL(scene) {
+      initWebGL();
+      if (!glRes) return;
+      for (const it of glRes.meshItems) disposeVaoItem(it);
+      for (const pt of glRes.pointItems) disposeVaoItem(pt);
+      if (glRes.boundsVao) disposeVaoItem(glRes.boundsVao);
+      glRes.meshItems = [];
+      glRes.pointItems = [];
+
+      for (const p of scene.drawPrims) {
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+
+        const pBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.positions, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+        const nBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, nBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.normals, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(1);
+        gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0);
+
+        const cBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.colors, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(2);
+        gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0);
+
+        const uvBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, uvBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.uvs, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(3);
+        gl.vertexAttribPointer(3, 2, gl.FLOAT, false, 0, 0);
+
+        const instMatBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, instMatBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.instMatrices, gl.STATIC_DRAW);
+        for (let col = 0; col < 4; col++) {
+          const loc = 4 + col;
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 64, col * 16);
+          gl.vertexAttribDivisor(loc, 1);
+        }
+
+        const instTintBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, instTintBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, p.instTints, gl.STATIC_DRAW);
+        gl.enableVertexAttribArray(8);
+        gl.vertexAttribPointer(8, 3, gl.FLOAT, false, 0, 0);
+        gl.vertexAttribDivisor(8, 1);
+
+        const iBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, p.indices, gl.STATIC_DRAW);
+
+        // Wireframe VAO reuses position + instance matrix buffers cleanly
+        const wireVao = gl.createVertexArray();
+        gl.bindVertexArray(wireVao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+        gl.bindBuffer(gl.ARRAY_BUFFER, instMatBuf);
+        for (let col = 0; col < 4; col++) {
+          const loc = 2 + col;
+          gl.enableVertexAttribArray(loc);
+          gl.vertexAttribPointer(loc, 4, gl.FLOAT, false, 64, col * 16);
+          gl.vertexAttribDivisor(loc, 1);
+        }
+        const wBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, wBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, p.wireIndices, gl.STATIC_DRAW);
+
+        gl.bindVertexArray(null);
+        glRes.meshItems.push({
+          vao,
+          wireVao,
+          bufs: [pBuf, nBuf, cBuf, uvBuf, instMatBuf, instTintBuf, iBuf, wBuf],
+          indexCount: p.indices.length,
+          wireCount: p.wireIndices.length,
+          instanceCount: p.instanceCount,
+          prim: p,
+        });
+      }
+
+      for (const pt of scene.pointClouds) {
+        const item = makeLineVao(pt.positions, pt.colors, pt.count);
+        item.worldMat = pt.worldMat;
+        glRes.pointItems.push(item);
+      }
+
+      const [x0, y0, z0] = scene.bounds.min;
+      const [x1, y1, z1] = scene.bounds.max;
+      const bv = new Float32Array([
+        x0,y0,z0, x1,y0,z0,  x1,y0,z0, x1,y0,z1,  x1,y0,z1, x0,y0,z1,  x0,y0,z1, x0,y0,z0,
+        x0,y1,z0, x1,y1,z0,  x1,y1,z0, x1,y1,z1,  x1,y1,z1, x0,y1,z1,  x0,y1,z1, x0,y1,z0,
+        x0,y0,z0, x0,y1,z0,  x1,y0,z0, x1,y1,z0,  x1,y0,z1, x1,y1,z1,  x0,y0,z1, x0,y1,z1,
+      ]);
+      glRes.boundsVao = makeLineVao(bv, null, 24);
+    }
+
+    function computeCameraVectors() {
+      const c = appState.cam;
+      const cp = Math.cos(c.pitch);
+      const ex = c.target[0] + c.distance * cp * Math.sin(c.yaw);
+      const ey = c.target[1] + c.distance * Math.sin(c.pitch);
+      const ez = c.target[2] + c.distance * cp * Math.cos(c.yaw);
+      return { eye: [ex, ey, ez], target: c.target };
+    }
+
+    function renderOfflineFrame() {
+      if (appState.renderer !== "offline" || !gl || !glRes) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+      gl.clearColor(0.102, 0.114, 0.129, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+      const { eye, target } = computeCameraVectors();
+      const near = Math.max(0.01, appState.cam.radius * 0.01);
+      const far = Math.max(200, appState.cam.distance + appState.cam.radius * 12);
+      const proj = mat4Perspective(42 * Math.PI / 180, w / h, near, far);
+      const view = mat4LookAt(eye, target, [0, 1, 0]);
+      const viewProj = mat4Multiply(proj, view);
+      const id = mat4Identity();
+
+      const setLineDefaultInstIdentity = () => {
+        gl.vertexAttrib4f(2, 1, 0, 0, 0);
+        gl.vertexAttrib4f(3, 0, 1, 0, 0);
+        gl.vertexAttrib4f(4, 0, 0, 1, 0);
+        gl.vertexAttrib4f(5, 0, 0, 0, 1);
+      };
+
+      // 1. Floor grid
+      if (appState.showGrid) {
+        gl.useProgram(glRes.lineProg);
+        setLineDefaultInstIdentity();
+        gl.uniformMatrix4fv(glRes.lineUniforms.uViewProj, false, viewProj);
+        gl.uniformMatrix4fv(glRes.lineUniforms.uModel, false, id);
+        gl.uniform1f(glRes.lineUniforms.uPointSize, 1.0);
+        gl.uniform1i(glRes.lineUniforms.uUseAttrColor, 1);
+        gl.bindVertexArray(glRes.gridVao.vao);
+        gl.drawArrays(gl.LINES, 0, glRes.gridVao.vertCount);
+      }
+
+      // 2. Solid primitives (hardware instanced)
+      const shadeIdx = { material: 0, cd: 1, normal: 2, collider: 0 }[appState.shading] ?? 0;
+      gl.useProgram(glRes.meshProg);
+      gl.uniformMatrix4fv(glRes.meshUniforms.uViewProj, false, viewProj);
+      gl.uniform3fv(glRes.meshUniforms.uCamPos, eye);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, glRes.leafTex);
+      gl.uniform1i(glRes.meshUniforms.uLeafTex, 0);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.0, 1.0);
+
+      for (const item of glRes.meshItems) {
+        const p = item.prim;
+        let baseCol = p.baseColor;
+        let mode = shadeIdx;
+        if (appState.shading === "collider") {
+          const extraKeys = Object.keys(p.extras || {});
+          if (p.extras?.collider === 1) {
+            baseCol = [0.22, 0.78, 0.85, 0.88];
+          } else if (extraKeys.length > 0) {
+            baseCol = [0.85, 0.56, 0.28, 0.78];
+          } else {
+            baseCol = [0.55, 0.58, 0.64, 0.92];
+          }
+          mode = 0;
+        }
+        const alphaModeIdx = p.alphaMode === "MASK" ? 1 : (p.alphaMode === "BLEND" ? 2 : 0);
+
+        gl.uniform4fv(glRes.meshUniforms.uBaseColor, baseCol);
+        gl.uniform3fv(glRes.meshUniforms.uEmissive, appState.shading === "material" ? p.emissive : [0, 0, 0]);
+        gl.uniform1f(glRes.meshUniforms.uRoughness, p.roughness);
+        gl.uniform1f(glRes.meshUniforms.uMetallic, p.metallic);
+        gl.uniform1f(glRes.meshUniforms.uAlphaCutoff, p.alphaCutoff);
+        gl.uniform1i(glRes.meshUniforms.uAlphaMode, appState.shading === "material" ? alphaModeIdx : 0);
+        gl.uniform1i(glRes.meshUniforms.uDoubleSided, p.doubleSided ? 1 : 0);
+        gl.uniform1i(glRes.meshUniforms.uUseProcLeafAlpha, (appState.shading === "material" && p.useProcLeafAlpha) ? 1 : 0);
+        gl.uniform1i(glRes.meshUniforms.uShadeMode, mode);
+        gl.uniform1i(glRes.meshUniforms.uHasColor, p.hasColor ? 1 : 0);
+
+        gl.bindVertexArray(item.vao);
+        gl.drawElementsInstanced(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, 0, item.instanceCount);
+      }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+
+      // 3. Wireframe overlay (or forced collider wireframe, hardware instanced)
+      if (appState.wireframe || appState.shading === "collider") {
+        gl.useProgram(glRes.lineProg);
+        gl.uniformMatrix4fv(glRes.lineUniforms.uViewProj, false, viewProj);
+        gl.uniformMatrix4fv(glRes.lineUniforms.uModel, false, id);
+        gl.uniform1f(glRes.lineUniforms.uPointSize, 1.0);
+        gl.uniform1i(glRes.lineUniforms.uUseAttrColor, 0);
+        for (const item of glRes.meshItems) {
+          const isCol = item.prim.extras.collider === 1;
+          if (!appState.wireframe && !isCol) continue;
+          gl.uniform4fv(
+            glRes.lineUniforms.uFixedColor,
+            isCol && appState.shading === "collider"
+              ? [0.45, 0.96, 1.0, 0.9]
+              : [0.06, 0.08, 0.10, 0.42]
+          );
+          gl.bindVertexArray(item.wireVao);
+          gl.drawElementsInstanced(gl.LINES, item.wireCount, gl.UNSIGNED_INT, 0, item.instanceCount);
+        }
+      }
+
+      // 4. Point clouds + Engine locator markers + Bounds box
+      gl.useProgram(glRes.lineProg);
+      setLineDefaultInstIdentity();
+      gl.uniformMatrix4fv(glRes.lineUniforms.uViewProj, false, viewProj);
+
+      for (const pt of glRes.pointItems) {
+        gl.uniformMatrix4fv(glRes.lineUniforms.uModel, false, pt.worldMat);
+        gl.uniform1f(glRes.lineUniforms.uPointSize, 6.0);
+        gl.uniform1i(glRes.lineUniforms.uUseAttrColor, 1);
+        gl.bindVertexArray(pt.vao);
+        gl.drawArrays(gl.POINTS, 0, pt.vertCount);
+      }
+
+      if (appState.parsedScene) {
+        for (const m of appState.parsedScene.markers) {
+          gl.uniformMatrix4fv(glRes.lineUniforms.uModel, false, m.worldMat);
+          gl.uniform1f(glRes.lineUniforms.uPointSize, 1.0);
+          gl.uniform1i(glRes.lineUniforms.uUseAttrColor, 1);
+          gl.bindVertexArray(glRes.markerVao.vao);
+          gl.drawArrays(gl.LINES, 0, glRes.markerVao.vertCount);
+        }
+      }
+
+      if (appState.showBounds && glRes.boundsVao) {
+        gl.uniformMatrix4fv(glRes.lineUniforms.uModel, false, id);
+        gl.uniform1f(glRes.lineUniforms.uPointSize, 1.0);
+        gl.uniform1i(glRes.lineUniforms.uUseAttrColor, 0);
+        gl.uniform4fv(glRes.lineUniforms.uFixedColor, [0.91, 0.61, 0.24, 0.85]);
+        gl.bindVertexArray(glRes.boundsVao.vao);
+        gl.drawArrays(gl.LINES, 0, glRes.boundsVao.vertCount);
+      }
+
+      gl.bindVertexArray(null);
+    }
+
+    // =========================================================================
+    // Camera Controls (Offline Viewport)
+    // =========================================================================
+    let dragMode = null;
+    let lastMouseX = 0, lastMouseY = 0;
+
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    canvas.addEventListener("pointerdown", (e) => {
+      canvas.setPointerCapture(e.pointerId);
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+      dragMode = (e.button === 2 || e.button === 1 || e.shiftKey) ? "pan" : "orbit";
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (!dragMode) return;
+      const dx = e.clientX - lastMouseX;
+      const dy = e.clientY - lastMouseY;
+      lastMouseX = e.clientX;
+      lastMouseY = e.clientY;
+
+      if (dragMode === "orbit") {
+        appState.cam.yaw -= dx * 0.0075;
+        appState.cam.pitch = Math.max(-1.48, Math.min(1.48, appState.cam.pitch + dy * 0.0075));
+      } else {
+        const scale = appState.cam.distance * 0.0016;
+        const sinY = Math.sin(appState.cam.yaw), cosY = Math.cos(appState.cam.yaw);
+        const rx = cosY, rz = -sinY;
+        const ux = -Math.sin(appState.cam.pitch) * sinY;
+        const uy = Math.cos(appState.cam.pitch);
+        const uz = -Math.sin(appState.cam.pitch) * cosY;
+        appState.cam.target[0] -= (rx * dx - ux * dy) * scale;
+        appState.cam.target[1] += (uy * dy) * scale;
+        appState.cam.target[2] -= (rz * dx - uz * dy) * scale;
+      }
+      renderOfflineFrame();
+    });
+    canvas.addEventListener("pointerup", () => { dragMode = null; });
+    canvas.addEventListener("pointercancel", () => { dragMode = null; });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const factor = Math.exp(e.deltaY * 0.0011);
+      appState.cam.distance = Math.max(0.15, Math.min(250, appState.cam.distance * factor));
+      renderOfflineFrame();
+    }, { passive: false });
+
+    function fitCameraToScene(preserveAngles = true) {
+      const b = (appState.serverData?.report?.bounds) || appState.parsedScene?.bounds;
+      if (!b) return;
+      const cx = (b.min[0] + b.max[0]) * 0.5;
+      const cy = (b.min[1] + b.max[1]) * 0.5;
+      const cz = (b.min[2] + b.max[2]) * 0.5;
+      const sx = b.max[0] - b.min[0];
+      const sy = b.max[1] - b.min[1];
+      const sz = b.max[2] - b.min[2];
+      const radius = Math.max(0.25, Math.hypot(sx, sy, sz) * 0.5);
+      appState.cam.center = [cx, cy, cz];
+      appState.cam.target = [cx, cy, cz];
+      appState.cam.radius = radius;
+      appState.cam.distance = radius * 2.45;
+      if (!preserveAngles) {
+        appState.cam.yaw = 0.72;
+        appState.cam.pitch = 0.48;
+      }
+      syncThreeCamera();
+      renderOfflineFrame();
+    }
+
+    function setCameraPreset(preset) {
+      if (preset === "fit") {
+        fitCameraToScene(true);
+        return;
+      }
+      fitCameraToScene(true);
+      if (preset === "iso") { appState.cam.yaw = 0.72; appState.cam.pitch = 0.48; }
+      else if (preset === "front") { appState.cam.yaw = 0.0; appState.cam.pitch = 0.02; }
+      else if (preset === "right") { appState.cam.yaw = Math.PI * 0.5; appState.cam.pitch = 0.02; }
+      else if (preset === "top") { appState.cam.yaw = 0.0; appState.cam.pitch = 1.54; }
+      syncThreeCamera();
+      renderOfflineFrame();
+    }
+
+    // =========================================================================
+    // Optional Three.js CDN Backend (Loaded ONLY when requested)
+    // =========================================================================
+    async function ensureThreeLoaded() {
+      if (appState.threeReady) return true;
+      try {
+        const [THREE, gltfMod, orbitMod, envMod] = await Promise.all([
+          import("https://esm.sh/three@0.170.0"),
+          import("https://esm.sh/three@0.170.0/examples/jsm/loaders/GLTFLoader.js"),
+          import("https://esm.sh/three@0.170.0/examples/jsm/controls/OrbitControls.js"),
+          import("https://esm.sh/three@0.170.0/examples/jsm/environments/RoomEnvironment.js"),
+        ]);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.setSize(threeContainer.clientWidth || 800, threeContainer.clientHeight || 600);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.05;
+        threeContainer.innerHTML = "";
+        threeContainer.appendChild(renderer.domElement);
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1d21);
+
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        scene.environment = pmrem.fromScene(new envMod.RoomEnvironment(), 0.04).texture;
+        scene.environmentIntensity = 0.55;
+
+        scene.add(new THREE.HemisphereLight(0xa8c8ea, 0x2c3028, 0.85));
+        const keyLight = new THREE.DirectionalLight(0xfff0d8, 2.1);
+        keyLight.position.set(12, 18, 10);
+        scene.add(keyLight);
+        const rimLight = new THREE.DirectionalLight(0x76a8e8, 0.65);
+        rimLight.position.set(-10, 8, -12);
+        scene.add(rimLight);
+
+        const camera = new THREE.PerspectiveCamera(42, (threeContainer.clientWidth || 1) / (threeContainer.clientHeight || 1), 0.01, 500);
+        const controls = new orbitMod.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+
+        const grid = new THREE.GridHelper(20, 20, 0x487cc9, 0x343b46);
+        scene.add(grid);
+
+        const modelRoot = new THREE.Group();
+        scene.add(modelRoot);
+
+        const boundsBox = new THREE.Box3Helper(new THREE.Box3(), 0xe89b3c);
+        boundsBox.visible = false;
+        scene.add(boundsBox);
+
+        const leafAlphaTex = new THREE.CanvasTexture(getLeafSprigCanvas(256));
+        leafAlphaTex.flipY = false;
+        leafAlphaTex.needsUpdate = true;
+
+        const loader = new gltfMod.GLTFLoader();
+        loader.register((parser) => ({
+          name: "EXT_mesh_gpu_instancing",
+          loadNode(nodeIndex) {
+            const nodeDef = parser.json.nodes[nodeIndex];
+            const ext = nodeDef && nodeDef.extensions && nodeDef.extensions.EXT_mesh_gpu_instancing;
+            if (!ext || nodeDef.mesh === undefined) return null;
+            const attrs = ext.attributes || {};
+            return Promise.all([
+              parser.getDependency("mesh", nodeDef.mesh),
+              attrs.TRANSLATION !== undefined ? parser.getDependency("accessor", attrs.TRANSLATION) : null,
+              attrs.ROTATION !== undefined ? parser.getDependency("accessor", attrs.ROTATION) : null,
+              attrs.SCALE !== undefined ? parser.getDependency("accessor", attrs.SCALE) : null,
+              attrs._COLOR_0 !== undefined ? parser.getDependency("accessor", attrs._COLOR_0) : null,
+            ]).then(([meshObj, tAcc, rAcc, sAcc, cAcc]) => {
+              const count = (tAcc || rAcc || sAcc || cAcc).count;
+              const matrices = new Array(count);
+              const colors = cAcc ? new Array(count) : null;
+              const pos = new THREE.Vector3(), quat = new THREE.Quaternion(), scl = new THREE.Vector3(1, 1, 1);
+              for (let i = 0; i < count; i++) {
+                if (tAcc) pos.fromBufferAttribute(tAcc, i); else pos.set(0, 0, 0);
+                if (rAcc) quat.fromBufferAttribute(rAcc, i).normalize(); else quat.identity();
+                if (sAcc) scl.fromBufferAttribute(sAcc, i); else scl.set(1, 1, 1);
+                matrices[i] = new THREE.Matrix4().compose(pos, quat, scl);
+                if (cAcc) colors[i] = new THREE.Color(cAcc.getX(i), cAcc.getY(i), cAcc.getZ(i));
+              }
+              const buildInstanced = (srcMesh) => {
+                const im = new THREE.InstancedMesh(srcMesh.geometry, srcMesh.material, count);
+                im.name = srcMesh.name || nodeDef.name || `instanced_${nodeIndex}`;
+                for (let i = 0; i < count; i++) {
+                  im.setMatrixAt(i, matrices[i]);
+                  if (colors) im.setColorAt(i, colors[i]);
+                }
+                im.instanceMatrix.needsUpdate = true;
+                if (im.instanceColor) im.instanceColor.needsUpdate = true;
+                im.frustumCulled = false;
+                return im;
+              };
+              if (meshObj.isMesh) return buildInstanced(meshObj);
+              const group = new THREE.Group();
+              meshObj.traverse((child) => { if (child.isMesh) group.add(buildInstanced(child)); });
+              return group;
+            });
+          },
+        }));
+
+        appState.threeApi = { THREE, renderer, scene, camera, controls, grid, modelRoot, boundsBox, loader, leafAlphaTex };
+        appState.threeReady = true;
+
+        function animate() {
+          if (appState.renderer === "threejs") {
+            controls.update();
+            renderer.render(scene, camera);
+          }
+          requestAnimationFrame(animate);
+        }
+        requestAnimationFrame(animate);
+        return true;
+      } catch (err) {
+        appState.threeFailedNotice = `Three.js CDN unreachable (${err.message}); using Offline WebGL2.`;
+        showErrorBanner(appState.threeFailedNotice);
+        setRendererMode("offline");
+        return false;
+      }
+    }
+
+    function syncThreeCamera() {
+      if (!appState.threeReady) return;
+      const { camera, controls } = appState.threeApi;
+      const { eye, target } = computeCameraVectors();
+      camera.position.set(eye[0], eye[1], eye[2]);
+      controls.target.set(target[0], target[1], target[2]);
+      controls.update();
+    }
+
+    async function updateThreeScene(glbBuffer) {
+      if (!appState.threeReady || !glbBuffer) return;
+      const { THREE, loader, modelRoot, grid, boundsBox } = appState.threeApi;
+      grid.visible = appState.showGrid;
+      await new Promise((resolve) => {
+        loader.parse(glbBuffer, "", (gltf) => {
+          const disposeMaterial = (m) => {
+            if (!m) return;
+            if (Array.isArray(m)) m.forEach(disposeMaterial);
+            else if (typeof m.dispose === "function") m.dispose();
+          };
+          while (modelRoot.children.length > 0) {
+            const oldChild = modelRoot.children[0];
+            oldChild.traverse((o) => {
+              if (o.geometry && typeof o.geometry.dispose === "function") o.geometry.dispose();
+              disposeMaterial(o.material);
+              if (o._origMat && o._origMat !== o.material) disposeMaterial(o._origMat);
+              if (o._overrideMat && o._overrideMat !== o.material) disposeMaterial(o._overrideMat);
+            });
+            modelRoot.remove(oldChild);
+          }
+          const { leafAlphaTex } = appState.threeApi;
+          gltf.scene.traverse((obj) => {
+            if (!obj.isMesh || !obj.material) return;
+            const m = obj.material;
+            if (m.alphaTest > 0 && !m.alphaMap && !m.map && obj.geometry.getAttribute("uv")) {
+              m.alphaMap = leafAlphaTex;
+              m.side = THREE.DoubleSide;
+              m.transparent = false;
+              m.needsUpdate = true;
+            }
+            const hasVtxCol = !!obj.geometry.getAttribute("color") || !!obj.instanceColor;
+            if (!hasVtxCol && m.name) {
+              const c = m.color;
+              if (c && c.r > 0.99 && c.g > 0.99 && c.b > 0.99) {
+                const low = m.name.toLowerCase();
+                let h = 2166136261;
+                for (let i = 0; i < low.length; i++) {
+                  h ^= low.charCodeAt(i);
+                  h = Math.imul(h, 16777619);
+                }
+                m.color.setHSL(((h >>> 0) % 360) / 360, 0.36, 0.52);
+              }
+            }
+          });
+          modelRoot.add(gltf.scene);
+          const box = new THREE.Box3().setFromObject(modelRoot);
+          boundsBox.box.copy(box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 1, 1)) : box);
+          boundsBox.visible = appState.showBounds;
+          applyThreeShading();
+          resolve();
+        }, () => resolve());
+      });
+      syncThreeCamera();
+    }
+
+    function applyThreeShading() {
+      if (!appState.threeReady) return;
+      const { THREE, modelRoot, grid, boundsBox } = appState.threeApi;
+      grid.visible = appState.showGrid;
+      boundsBox.visible = appState.showBounds;
+      modelRoot.traverse((obj) => {
+        if (!obj.isMesh) return;
+        const extras = (obj.userData && Object.keys(obj.userData).length > 0)
+          ? obj.userData
+          : (obj.parent?.userData || {});
+        if (!obj._origMat) obj._origMat = obj.material;
+        if (obj._overrideMat && typeof obj._overrideMat.dispose === "function") {
+          obj._overrideMat.dispose();
+          obj._overrideMat = null;
+        }
+        if (appState.shading === "normal") {
+          obj._overrideMat = new THREE.MeshNormalMaterial({ wireframe: appState.wireframe, side: THREE.DoubleSide });
+          obj.material = obj._overrideMat;
+        } else if (appState.shading === "cd") {
+          const hasVtxCol = !!obj.geometry.getAttribute("color");
+          const hasAnyCol = hasVtxCol || !!obj.instanceColor;
+          obj._overrideMat = new THREE.MeshStandardMaterial({
+            color: hasAnyCol ? 0xffffff : 0xb0b5be,
+            vertexColors: hasVtxCol,
+            roughness: 0.72,
+            wireframe: appState.wireframe,
+            side: THREE.DoubleSide,
+          });
+          obj.material = obj._overrideMat;
+        } else if (appState.shading === "collider") {
+          const extraKeys = Object.keys(extras || {});
+          let hex = 0x8b929d;
+          if (extras.collider === 1) hex = 0x38c8d8;
+          else if (extraKeys.length > 0) hex = 0xd98e48;
+          obj._overrideMat = new THREE.MeshStandardMaterial({
+            color: hex,
+            roughness: 0.5,
+            wireframe: appState.wireframe || extras.collider === 1,
+            side: THREE.DoubleSide,
+          });
+          obj.material = obj._overrideMat;
+        } else {
+          obj.material = obj._origMat;
+          obj.material.wireframe = appState.wireframe;
+          obj.material.side = THREE.DoubleSide;
+        }
+      });
+    }
+
+    async function setRendererMode(mode) {
+      appState.renderer = mode;
+      document.querySelectorAll("#renderer-group .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.renderer === mode);
+      });
+      if (mode === "threejs") {
+        const ok = await ensureThreeLoaded();
+        if (!ok) return;
+        canvas.style.display = "none";
+        threeContainer.style.display = "block";
+        const { renderer, camera } = appState.threeApi;
+        const w = threeContainer.clientWidth || 800;
+        const h = threeContainer.clientHeight || 600;
+        renderer.setSize(w, h);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+        await updateThreeScene(appState.lastGlbBuffer);
+      } else {
+        threeContainer.style.display = "none";
+        canvas.style.display = "block";
+        renderOfflineFrame();
+      }
+    }
+
+    // =========================================================================
+    // Inspector UI & Live Parameter Controls
+    // =========================================================================
+    function showErrorBanner(msg) {
+      if (msg) {
+        errorBanner.textContent = msg;
+        errorBanner.style.display = "block";
+      } else {
+        errorBanner.style.display = "none";
+      }
+    }
+
+    let renderedParamSignature = "";
+    function renderInspector(data) {
+      document.getElementById("asset-title").textContent = data.title || "asset";
+
+      // Node switcher
+      const nodeSel = document.getElementById("node-select");
+      const avail = data.available_nodes || [];
+      if (avail.length > 1) {
+        nodeSel.style.display = "inline-block";
+        const sig = avail.join("|");
+        if (nodeSel.dataset.sig !== sig) {
+          nodeSel.innerHTML = "";
+          for (const n of avail) {
+            const opt = document.createElement("option");
+            opt.value = n;
+            opt.textContent = `node: ${n}`;
+            nodeSel.appendChild(opt);
+          }
+          nodeSel.dataset.sig = sig;
+        }
+        nodeSel.value = data.target || avail[avail.length - 1];
+      } else {
+        nodeSel.style.display = "none";
+      }
+
+      // Parameters panel
+      const params = data.params || {};
+      const defaults = data.default_params || {};
+      const keys = Object.keys(params);
+      const resetBtn = document.getElementById("btn-reset-params");
+      resetBtn.style.display = keys.length > 0 ? "inline-block" : "none";
+
+      const paramTypeTag = (v) => {
+        if (v === null || v === undefined) return "null";
+        if (Array.isArray(v)) return "array";
+        if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
+        return typeof v;
+      };
+      const paramSig = keys.map((k) => `${k}:${paramTypeTag(defaults[k] ?? params[k])}`).join("|");
+      const paramList = document.getElementById("param-list");
+
+      if (keys.length === 0) {
+        renderedParamSignature = "";
+        const empty = document.createElement("div");
+        empty.className = "param-empty";
+        empty.textContent = data.source_kind === "static_glb"
+          ? "Inspecting static binary glTF asset. Load a .toml graph with top-level [params] for live sliders."
+          : "No top-level [params] declared in this graph yet. Add a [params] table to unlock live sliders.";
+        paramList.replaceChildren(empty);
+      } else if (paramSig !== renderedParamSignature) {
+        renderedParamSignature = paramSig;
+        paramList.replaceChildren();
+        for (const key of keys) {
+          paramList.appendChild(buildParamControl(key, params[key], defaults[key]));
+        }
+      } else {
+        // Sync existing controls cleanly without clobbering active focus unless changed externally
+        for (const key of keys) {
+          syncParamControl(key, params[key]);
+        }
+      }
+
+      // Health badges & KPIs
+      const rep = data.report;
+      if (rep) {
+        const makeEl = (tag, cls, text) => {
+          const el = document.createElement(tag);
+          if (cls) el.className = cls;
+          el.textContent = text;
+          return el;
+        };
+        const badges = document.getElementById("health-badges");
+        const th = rep.topology_health;
+        const badgeNodes = [
+          makeEl("span", `badge ${th.is_watertight ? "ok" : "warn"}`, th.is_watertight ? "Watertight" : `Open (${th.boundary_edges} boundary)`),
+          makeEl("span", `badge ${th.is_manifold ? "ok" : "warn"}`, th.is_manifold ? "2-Manifold" : "Non-manifold"),
+        ];
+        if (rep.assertion_results?.length) {
+          badgeNodes.push(makeEl("span", `badge ${rep.assertions_passed ? "ok" : "warn"}`, rep.assertions_passed ? "Assertions passed" : "Assertions failed"));
+        }
+        if (th.floating_components > 0) {
+          badgeNodes.push(makeEl("span", "badge warn", `${th.floating_components} floating`));
+        }
+        const hints = rep.craft_hints || [];
+        badgeNodes.push(
+          makeEl(
+            "span",
+            `badge ${hints.length === 0 ? "ok" : "warn"}`,
+            hints.length === 0 ? "0 craft hints" : `${hints.length} craft hint${hints.length > 1 ? "s" : ""}`
+          )
+        );
+        badges.replaceChildren(...badgeNodes);
+
+        // Craft hints detail cards
+        const hintsSec = document.getElementById("hints-section");
+        if (hints.length > 0) {
+          hintsSec.style.display = "block";
+          document.getElementById("hints-list").replaceChildren(...hints.map((h) => {
+            const card = makeEl("div", "hint-card", "");
+            card.append(
+              makeEl("div", "hint-code", `${h.code} (${h.severity || "warning"})`),
+              makeEl("div", "hint-msg", h.message || ""),
+              makeEl("div", "hint-sug", h.suggestion || "")
+            );
+            return card;
+          }));
+        } else {
+          hintsSec.style.display = "none";
+        }
+
+        // Quantitative attribute_stats table
+        const statsObj = rep.attribute_stats || {};
+        const statKeys = Object.keys(statsObj).sort();
+        const statsSec = document.getElementById("field-stats-section");
+        if (statKeys.length > 0) {
+          statsSec.style.display = "block";
+          document.getElementById("field-stats-count").textContent = `${statKeys.length} fields`;
+          const tbl = document.createElement("table");
+          tbl.className = "field-table";
+          const thead = document.createElement("thead");
+          const htr = document.createElement("tr");
+          for (const col of ["Field", "Min..Max", "Mean ± σ", "Zero"]) {
+            htr.appendChild(makeEl("th", "", col));
+          }
+          thead.appendChild(htr);
+          tbl.appendChild(thead);
+          const tbody = document.createElement("tbody");
+          for (const fk of statKeys) {
+            const s = statsObj[fk];
+            const tr = document.createElement("tr");
+            const tdName = makeEl("td", "", fk);
+            tdName.title = `${fk} (${s.data_type}, n=${s.count})`;
+            tr.append(
+              tdName,
+              makeEl("td", "", `${Number(s.min).toFixed(2)}..${Number(s.max).toFixed(2)}`),
+              makeEl("td", "", `${Number(s.mean).toFixed(2)}±${Number(s.std_dev).toFixed(2)}`),
+              makeEl("td", "", `${Math.round((s.zero_ratio || 0) * 100)}%`)
+            );
+            tbody.appendChild(tr);
+          }
+          tbl.appendChild(tbody);
+          document.getElementById("field-stats-body").replaceChildren(tbl);
+        } else {
+          statsSec.style.display = "none";
+        }
+
+        document.getElementById("eval-timing").textContent = `${rep.eval_time_ms.toFixed(1)} ms${rep.cache_hit ? " · cached" : ""}`;
+
+        const kv = document.getElementById("health-kv");
+        const sz = rep.bounds ? rep.bounds.size.map((n) => n.toFixed(2)).join(" × ") + " m" : "—";
+        const rows = [
+          ["Points / Prims", `${rep.counts.points} / ${rep.counts.primitives}`],
+          ["Bounds (W×H×D)", sz],
+          ["Components", `${th.connected_components}`],
+          ["Degenerate faces", `${th.degenerate_faces}`],
+          ["GLB size", `${(data.glb_bytes / 1024).toFixed(1)} KB`],
+        ];
+        if (rep.counts.instances > 0) rows.push(["Instances / Protos", `${rep.counts.instances} / ${rep.counts.prototypes}`]);
+        kv.replaceChildren(...rows.map(([k, v]) => {
+          const row = makeEl("div", "kv-row", "");
+          row.append(makeEl("span", "kv-key", k), makeEl("span", "kv-val", v));
+          return row;
+        }));
+
+        statsChip.textContent = `${rep.counts.points} pts · ${rep.counts.primitives} prims · ${sz} · ${rep.eval_time_ms.toFixed(1)} ms`;
+
+        // Groups & attributes
+        const grpKeys = Object.keys(rep.groups || {});
+        const attrTags = [];
+        const domShort = { point: "pt", vertex: "vtx", primitive: "prim", detail: "dtl" };
+        for (const dom of ["point", "vertex", "primitive", "detail"]) {
+          for (const ak of Object.keys(rep.attributes?.[dom] || {})) {
+            if (dom === "point" && ak === "P") continue;
+            attrTags.push(`@${ak} (${domShort[dom]})`);
+          }
+        }
+        const grpSec = document.getElementById("groups-section");
+        if (grpKeys.length || attrTags.length) {
+          grpSec.style.display = "block";
+          document.getElementById("groups-kv").replaceChildren(...grpKeys.map((g) => {
+            const info = rep.groups[g];
+            const row = makeEl("div", "kv-row", "");
+            row.append(
+              makeEl("span", "kv-key", g),
+              makeEl("span", "kv-val", `${info.domain} · ${info.selected_count}/${info.total_count}`),
+            );
+            return row;
+          }));
+          document.getElementById("attribs-tags").replaceChildren(...attrTags.map((t) => makeEl("span", "data-tag", t)));
+        } else {
+          grpSec.style.display = "none";
+        }
+
+        // Markers
+        const mSec = document.getElementById("markers-section");
+        if (rep.markers && rep.markers.length > 0) {
+          mSec.style.display = "block";
+          document.getElementById("markers-tags").replaceChildren(...rep.markers.map((m) => makeEl("span", "data-tag", m)));
+        } else {
+          mSec.style.display = "none";
+        }
+      }
+    }
+
+    function buildParamControl(key, val, defVal) {
+      const row = document.createElement("div");
+      row.className = "param-row";
+      row.dataset.paramKey = key;
+
+      const labelRow = document.createElement("div");
+      labelRow.className = "param-label-row";
+      const lbl = document.createElement("label");
+      lbl.className = "param-name";
+      lbl.textContent = key;
+      labelRow.appendChild(lbl);
+
+      if (typeof val === "boolean") {
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = val;
+        chk.dataset.role = "bool";
+        chk.addEventListener("change", () => scheduleEval({ [key]: chk.checked }));
+        labelRow.appendChild(chk);
+        row.appendChild(labelRow);
+        return row;
+      }
+
+      if (typeof val === "number") {
+        const isInt = Number.isInteger(defVal ?? val);
+        const base = Math.abs(defVal ?? val);
+        const isSeed = key.toLowerCase().includes("seed");
+        const num = document.createElement("input");
+        num.type = "number";
+        num.className = "param-num";
+        num.step = isInt ? "1" : "any";
+        num.value = val;
+        num.dataset.role = "num";
+
+        if (isSeed) {
+          const rnd = document.createElement("button");
+          rnd.className = "text-link-btn";
+          rnd.textContent = "Randomize";
+          rnd.addEventListener("click", () => {
+            const next = Math.floor(Math.random() * 9999) + 1;
+            num.value = next;
+            scheduleEval({ [key]: next });
+          });
+          labelRow.appendChild(rnd);
+        }
+        labelRow.appendChild(num);
+        row.appendChild(labelRow);
+
+        if (!isSeed) {
+          const inputRow = document.createElement("div");
+          inputRow.className = "param-input-row";
+          const slider = document.createElement("input");
+          slider.type = "range";
+          slider.className = "param-slider";
+          slider.dataset.role = "slider";
+
+          let min = 0;
+          let max = isInt ? Math.max(base * 3, base + 12, 10) : Math.max(base * 2.5, base + 1.5, 2.0);
+          if ((defVal ?? val) < 0) {
+            min = (defVal ?? val) * 2.5;
+            max = Math.abs(min);
+          } else if (isInt && base >= 1) {
+            min = 1;
+          }
+          const step = isInt ? 1 : (base < 0.08 ? 0.002 : base < 0.8 ? 0.01 : 0.05);
+          slider.min = min;
+          slider.max = max;
+          slider.step = step;
+          slider.value = Math.min(max, Math.max(min, val));
+
+          slider.addEventListener("input", () => {
+            const v = isInt ? parseInt(slider.value, 10) : parseFloat(slider.value);
+            num.value = v;
+            scheduleEval({ [key]: v }, 45);
+          });
+          num.addEventListener("change", () => {
+            const v = isInt ? parseInt(num.value, 10) : parseFloat(num.value);
+            if (!Number.isNaN(v)) {
+              if (v > parseFloat(slider.max)) slider.max = v * 1.5;
+              if (v < parseFloat(slider.min)) slider.min = v;
+              slider.value = v;
+              scheduleEval({ [key]: v }, 10);
+            }
+          });
+          inputRow.appendChild(slider);
+          row.appendChild(inputRow);
+        } else {
+          num.addEventListener("change", () => {
+            const v = parseInt(num.value, 10);
+            if (!Number.isNaN(v)) scheduleEval({ [key]: v }, 10);
+          });
+        }
+        return row;
+      }
+
+      row.appendChild(labelRow);
+      const txt = document.createElement("input");
+      txt.type = "text";
+      txt.className = "param-text";
+      txt.dataset.role = typeof val === "string" ? "str" : "json";
+      txt.value = typeof val === "string" ? val : JSON.stringify(val);
+      txt.addEventListener("change", () => {
+        if (txt.dataset.role === "str") {
+          scheduleEval({ [key]: txt.value }, 10);
+        } else {
+          try {
+            const parsed = JSON.parse(txt.value);
+            scheduleEval({ [key]: parsed }, 10);
+          } catch (e) {
+            showErrorBanner(`Invalid JSON for '${key}': ${e.message}`);
+          }
+        }
+      });
+      row.appendChild(txt);
+      return row;
+    }
+
+    function syncParamControl(key, val) {
+      const row = document.querySelector(`.param-row[data-param-key="${CSS.escape(key)}"]`);
+      if (!row) return;
+      const boolEl = row.querySelector('[data-role="bool"]');
+      if (boolEl) boolEl.checked = !!val;
+      const numEl = row.querySelector('[data-role="num"]');
+      if (numEl && document.activeElement !== numEl) numEl.value = val;
+      const sliderEl = row.querySelector('[data-role="slider"]');
+      if (sliderEl && document.activeElement !== sliderEl) {
+        if (val > parseFloat(sliderEl.max)) sliderEl.max = val * 1.5;
+        if (val < parseFloat(sliderEl.min)) sliderEl.min = val;
+        sliderEl.value = val;
+      }
+      const txtEl = row.querySelector('[data-role="str"], [data-role="json"]');
+      if (txtEl && document.activeElement !== txtEl) {
+        txtEl.value = typeof val === "string" ? val : JSON.stringify(val);
+      }
+    }
+
+    // =========================================================================
+    // Backend API Sync & Hot-Reload Loop
+    // =========================================================================
+    let pendingPatch = {};
+    function scheduleEval(patchObj, delayMs = 60) {
+      Object.assign(pendingPatch, patchObj);
+      clearTimeout(appState.evalTimer);
+      appState.evalTimer = setTimeout(async () => {
+        const patch = { ...pendingPatch };
+        pendingPatch = {};
+        await postEval({ params: patch });
+      }, delayMs);
+    }
+
+    async function postEval(body) {
+      try {
+        const res = await fetch("/api/eval", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (data.ok === false || data.error) {
+          showErrorBanner(data.error || "Evaluation error");
+          return;
+        }
+        showErrorBanner(appState.threeFailedNotice);
+        appState.revision = data.revision;
+        appState.serverData = data;
+        renderInspector(data);
+        await fetchAndUploadModel(false);
+      } catch (e) {
+        showErrorBanner(`Request failed: ${e.message}`);
+      }
+    }
+
+    async function fetchAndUploadModel(fitCam) {
+      const res = await fetch(`/api/model.glb?rev=${appState.revision}`);
+      const buf = await res.arrayBuffer();
+      appState.lastGlbBuffer = buf;
+      appState.parsedScene = parseGlb(buf);
+      uploadSceneToWebGL(appState.parsedScene);
+      if (fitCam) fitCameraToScene(false);
+      if (appState.renderer === "threejs") {
+        await updateThreeScene(buf);
+      } else {
+        renderOfflineFrame();
+      }
+    }
+
+    async function initialLoad() {
+      const res = await fetch("/api/state");
+      const data = await res.json();
+      appState.revision = data.revision;
+      appState.serverData = data;
+      renderInspector(data);
+      showErrorBanner(data.error || null);
+      await fetchAndUploadModel(true);
+      await setRendererMode(data.default_renderer || "offline");
+    }
+
+    setInterval(async () => {
+      if (document.hidden || !appState.revision) return;
+      try {
+        const res = await fetch(`/api/poll?rev=${appState.revision}`);
+        const p = await res.json();
+        if (p.error) showErrorBanner(p.error);
+        if (p.changed) {
+          const stRes = await fetch("/api/state");
+          const stData = await stRes.json();
+          appState.revision = stData.revision;
+          appState.serverData = stData;
+          renderInspector(stData);
+          showErrorBanner(stData.error || appState.threeFailedNotice);
+          await fetchAndUploadModel(false);
+        }
+      } catch (_) {}
+    }, 900);
+
+    // =========================================================================
+    // Toolbar Event Wiring & Keyboard Shortcuts
+    // =========================================================================
+    document.querySelectorAll("#shading-group .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        appState.shading = btn.dataset.shade;
+        document.querySelectorAll("#shading-group .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        applyThreeShading();
+        renderOfflineFrame();
+      });
+    });
+
+    document.querySelectorAll("#renderer-group .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setRendererMode(btn.dataset.renderer));
+    });
+
+    document.querySelectorAll(".vp-cam-bar .seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setCameraPreset(btn.dataset.cam));
+    });
+
+    const wireBtn = document.getElementById("btn-wire");
+    const gridBtn = document.getElementById("btn-grid");
+    const boundsBtn = document.getElementById("btn-bounds");
+
+    function toggleWire() {
+      appState.wireframe = !appState.wireframe;
+      wireBtn.classList.toggle("active", appState.wireframe);
+      applyThreeShading();
+      renderOfflineFrame();
+    }
+    function toggleGrid() {
+      appState.showGrid = !appState.showGrid;
+      gridBtn.classList.toggle("active", appState.showGrid);
+      applyThreeShading();
+      renderOfflineFrame();
+    }
+    function toggleBounds() {
+      appState.showBounds = !appState.showBounds;
+      boundsBtn.classList.toggle("active", appState.showBounds);
+      applyThreeShading();
+      renderOfflineFrame();
+    }
+
+    wireBtn.addEventListener("click", toggleWire);
+    gridBtn.addEventListener("click", toggleGrid);
+    boundsBtn.addEventListener("click", toggleBounds);
+
+    document.getElementById("node-select").addEventListener("change", (e) => {
+      postEval({ target: e.target.value });
+    });
+
+    document.getElementById("btn-reset-params").addEventListener("click", () => {
+      postEval({ reset_params: true });
+    });
+
+    const targetSelect = document.getElementById("target-select");
+    const dlGlbLink = document.getElementById("dl-glb");
+    targetSelect.addEventListener("change", () => {
+      dlGlbLink.href = `/api/model.glb?download=1&target=${encodeURIComponent(targetSelect.value)}`;
+    });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.target && ["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+      const k = e.key.toLowerCase();
+      if (k === "f") fitCameraToScene(true);
+      else if (k === "r") fitCameraToScene(false);
+      else if (k === "w") toggleWire();
+      else if (k === "g") toggleGrid();
+      else if (k === "b") toggleBounds();
+    });
+
+    window.addEventListener("resize", () => {
+      if (appState.threeReady && appState.renderer === "threejs") {
+        const { renderer, camera } = appState.threeApi;
+        const w = threeContainer.clientWidth || 800;
+        const h = threeContainer.clientHeight || 600;
+        renderer.setSize(w, h);
+        camera.aspect = w / h;
+        camera.updateProjectionMatrix();
+      }
+      renderOfflineFrame();
+    });
+
+    initialLoad().catch((e) => showErrorBanner(`Startup failed: ${e.message}`));
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,120 @@
+# Core SOP Example: Procedural Pedestal & Floating Orb Shrine
+# Demonstrates: `grid`, `box`, `group_by_bounds`, `transform` (group mask), `cylinder`, `sphere`, `merge`, and top-level `[params]`.
+# Run:
+#   polyi eval examples/core/shrine_pedestal.toml --out out/shrine.glb --render out/shrine.png
+#   polyi eval examples/core/shrine_pedestal.toml -p orb_radius=0.52 -p orb_height=2.8 -p plinth_taper=0.72 --out out/shrine_tall.glb
+
+[params]
+ground_size = 6.0
+plinth_width = 2.4
+plinth_taper = 0.82
+column_radius = 0.42
+column_top_radius = 0.34
+column_height = 1.6
+orb_radius = 0.36
+orb_height = 2.55
+
+[nodes.ground]
+op = "grid"
+size = ["$ground_size", "$ground_size"]
+rows = 12
+cols = 12
+
+[nodes.plinth_raw]
+op = "box"
+size = ["$plinth_width", 0.5, "$plinth_width"]
+center = [0.0, 0.25, 0.0]
+divisions = [2, 1, 2]
+
+[nodes.plinth_top_grp]
+op = "group_by_bounds"
+inputs = ["plinth_raw"]
+group_name = "plinth_top"
+domain = "point"
+min = [-2.5, 0.45, -2.5]
+max = [2.5, 0.55, 2.5]
+
+# Taper only the top points of the plinth inward to form a chamfered frustum base
+[nodes.plinth]
+op = "transform"
+inputs = ["plinth_top_grp"]
+group = "plinth_top"
+scale = ["$plinth_taper", 1.0, "$plinth_taper"]
+pivot = [0.0, 0.5, 0.0]
+
+[nodes.column]
+op = "cylinder"
+radius = "$column_radius"
+radius_top = "$column_top_radius"
+height = "$column_height"
+center = [0.0, 1.3, 0.0]
+segments = 24
+
+[nodes.orb]
+op = "sphere"
+kind = "icosphere"
+radius = "$orb_radius"
+center = [0.0, "$orb_height", 0.0]
+subdivisions = 2
+
+[nodes.ground_mat]
+op = "attrib_create"
+inputs = ["ground"]
+domain = "primitive"
+name = "material"
+value = "slate"
+
+[nodes.plinth_mat]
+op = "attrib_create"
+inputs = ["plinth"]
+domain = "primitive"
+name = "material"
+value = "granite"
+
+[nodes.column_mat]
+op = "attrib_create"
+inputs = ["column"]
+domain = "primitive"
+name = "material"
+value = "marble"
+
+[nodes.orb_mat]
+op = "attrib_create"
+inputs = ["orb"]
+domain = "primitive"
+name = "material"
+value = "gold"
+
+[nodes.orb_rough]
+op = "attrib_create"
+inputs = ["orb_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.24
+
+[nodes.merged]
+op = "merge"
+inputs = ["ground_mat", "plinth_mat", "column_mat", "orb_rough"]
+
+[nodes.shrine]
+op = "attrib_expr"
+inputs = ["merged"]
+domain = "point"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 1.6, 3);
+let h = smoothstep(0.0, 2.6, @P.y);
+let tone = mix(0.22, 0.58, h) * (0.85 + 0.30 * n);
+@Cd = vec4(tone, tone * 0.98, tone * 0.94, 1.0);
+"""
+
+[output]
+target = "shrine"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "bbox.max.y >= 2.9",
+    "prim_count > 400",
+    "has_nan == false",
+    "is_manifold == true",
+    "connected_components == 4",
+    "groups.plinth_top.selected_count == 9"
+]

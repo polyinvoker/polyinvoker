@@ -1,0 +1,645 @@
+# ==============================================================================
+# Showcase: Geometry-Derived Smart Masks + Attribute-Driven Modeling
+#
+# Demonstrates the full quantitative AI-Agent craft loop:
+#   1. Geometry-derived smart fields: AO (@ao, @sky_occlusion) + dihedral @curvature
+#      + ground proximity (@P.y) + surface orientation (@N.y) + subtle fbm breakup.
+#   2. Core modeling operators driven directly by fields:
+#      - extrude(distance_attrib, inset_attrib) -> weathered ashlar masonry relief
+#      - bevel(width_attrib)                    -> localized exposed-rim wear
+#      - sweep(radius_attrib, twist_attrib)     -> gnarled fluted climbing roots
+#      - copy_to_points(scale_attrib, color_attrib, pack_instances=true)
+#                                               -> smart-mask moss cushions (_COLOR_0)
+#   3. Quantitative self-calibration via GeoReport.attribute_stats & `attrib.*` assertions.
+#
+# Evaluate standalone hero (`after_monument`, default) or side-by-side comparison:
+#   polyi eval examples/showcases/smart_mask_shrine.toml --quantize --gpu-instancing --out shrine.glb
+#   polyi eval examples/showcases/smart_mask_shrine.toml --node before_after_comparison --out compare.glb
+# ==============================================================================
+
+[params]
+seed = 42
+plinth_w = 1.86
+shaft_w = 1.06
+shaft_h = 1.24
+relief_depth = 0.052
+wear_bevel = 0.068
+moss_density = 260
+
+# ------------------------------------------------------------------------------
+# A. SHARED BASE PRIMITIVES (used identically by BEFORE and AFTER)
+# ------------------------------------------------------------------------------
+
+[nodes.plinth_raw]
+op = "box"
+size = ["$plinth_w", 0.30, "$plinth_w"]
+center = [0.0, 0.15, 0.0]
+divisions = [6, 2, 6]
+
+[nodes.step_raw]
+op = "box"
+size = ["$eval(plinth_w * 0.78)", 0.24, "$eval(plinth_w * 0.78)"]
+center = [0.0, 0.40, 0.0]
+divisions = [6, 2, 6]
+
+[nodes.shaft_raw]
+op = "box"
+size = ["$shaft_w", "$shaft_h", "$shaft_w"]
+center = [0.0, "$eval(0.50 + shaft_h * 0.5)", 0.0]
+divisions = [5, 6, 5]
+
+[nodes.cornice_raw]
+op = "box"
+size = ["$eval(shaft_w * 1.38)", 0.26, "$eval(shaft_w * 1.38)"]
+center = [0.0, "$eval(0.50 + shaft_h + 0.11)", 0.0]
+divisions = [6, 2, 6]
+
+[nodes.finial_raw]
+op = "box"
+size = ["$eval(shaft_w * 0.76)", 0.26, "$eval(shaft_w * 0.76)"]
+center = [0.0, "$eval(0.50 + shaft_h + 0.35)", 0.0]
+divisions = [3, 2, 3]
+
+# Revolved hollow temple offering basin seated cleanly into the top finial
+[nodes.bowl_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 14
+points = [
+  [0.0,  "$eval(0.50 + shaft_h + 0.44)", 0.0],
+  [0.18, "$eval(0.50 + shaft_h + 0.45)", 0.0],
+  [0.24, "$eval(0.50 + shaft_h + 0.54)", 0.0],
+  [0.36, "$eval(0.50 + shaft_h + 0.68)", 0.0],
+  [0.39, "$eval(0.50 + shaft_h + 0.80)", 0.0],
+  [0.35, "$eval(0.50 + shaft_h + 0.84)", 0.0],
+]
+
+[nodes.bowl_revolved]
+op = "revolve"
+inputs = ["bowl_profile"]
+segments = 24
+angle_deg = 360.0
+caps = true
+thickness = 0.036
+crease_angle_deg = 38.0
+material = "weathered_stone"
+
+# Shared climbing root path curves (visibly wrapping the front-left & rear-right shrine steps & blocks)
+[nodes.root_curve_a]
+op = "curve"
+mode = "catmull_rom"
+samples = 30
+points = [
+  [-0.81, -0.02,  0.79],
+  [-0.78,  0.28,  0.74],
+  [-0.68,  0.54,  0.65],
+  [-0.58,  0.90,  0.55],
+  [-0.54,  1.30,  0.59],
+  [-0.59,  1.66,  0.57],
+  [-0.71,  1.88,  0.46],
+]
+
+[nodes.root_curve_b]
+op = "curve"
+mode = "catmull_rom"
+samples = 30
+points = [
+  [ 0.81, -0.02, -0.79],
+  [ 0.78,  0.28, -0.74],
+  [ 0.66,  0.54, -0.63],
+  [ 0.58,  0.94, -0.53],
+  [ 0.57,  1.34, -0.57],
+  [ 0.56,  1.68, -0.59],
+  [ 0.67,  1.87, -0.48],
+]
+
+[nodes.root_curves_merged]
+op = "merge"
+inputs = ["root_curve_a", "root_curve_b"]
+
+# ------------------------------------------------------------------------------
+# B. BEFORE MONUMENT (Raw uniform blockout — no smart masks or field-driven ops)
+# ------------------------------------------------------------------------------
+
+[nodes.before_root_tube_raw]
+op = "sweep"
+inputs = ["root_curves_merged"]
+radius = 0.036
+sides = 8
+scale_start = 1.0
+scale_end = 0.55
+twist_deg = 0.0
+caps = true
+material = "plain_bark"
+
+[nodes.before_root_tube]
+op = "clip"
+inputs = ["before_root_tube_raw"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+
+[nodes.before_stone_merged]
+op = "merge"
+inputs = ["plinth_raw", "step_raw", "shaft_raw", "cornice_raw", "finial_raw", "bowl_revolved"]
+
+[nodes.before_stone_mat]
+op = "attrib_create"
+inputs = ["before_stone_merged"]
+domain = "primitive"
+name = "material"
+value = "plain_stone"
+
+[nodes.before_stone_rough]
+op = "attrib_create"
+inputs = ["before_stone_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.85
+
+[nodes.before_stone_cd]
+op = "attrib_create"
+inputs = ["before_stone_rough"]
+domain = "point"
+name = "Cd"
+value = [0.34, 0.33, 0.31]
+
+[nodes.before_root_cd]
+op = "attrib_create"
+inputs = ["before_root_tube"]
+domain = "point"
+name = "Cd"
+value = [0.16, 0.12, 0.09]
+
+[nodes.before_monument]
+op = "merge"
+inputs = ["before_stone_cd", "before_root_cd"]
+
+# ------------------------------------------------------------------------------
+# C. AFTER MONUMENT — STEP 1: Field-Driven Core Modeling (extrude, bevel, sweep)
+# ------------------------------------------------------------------------------
+
+# 1. Field-driven `extrude(distance_attrib, inset_attrib)` on shaft masonry faces
+[nodes.shaft_sides_grp]
+op = "group_by_expr"
+inputs = ["shaft_raw"]
+domain = "primitive"
+group_name = "shaft_sides"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.shaft_relief_field]
+op = "attrib_expr"
+inputs = ["shaft_sides_grp"]
+domain = "primitive"
+expr = """
+  float band = 0.45 + 0.55 * sin(@P.y * 12.5 + floor(@P.x * 3.0 + @P.z * 3.0) * 1.4);
+  float n = 0.5 + 0.5 * fbm(@P * 2.9 + vec3(3.1, 1.7, 5.4), 3, ${seed});
+  @relief_mask = clamp(band * (0.35 + 0.85 * n), 0.08, 1.0);
+"""
+
+[nodes.shaft_extruded]
+op = "extrude"
+inputs = ["shaft_relief_field"]
+group = "shaft_sides"
+mode = "face_normal"
+distance = "$relief_depth"
+distance_attrib = "relief_mask"
+inset = 0.016
+inset_attrib = "relief_mask"
+divisions = 1
+individual_faces = true
+
+# Light bevel on extruded ashlar stone blocks using the same relief field
+[nodes.shaft_beveled]
+op = "bevel"
+inputs = ["shaft_extruded"]
+width = 0.012
+width_attrib = "relief_mask"
+segments = 1
+angle_threshold_deg = 40.0
+
+# 2. Field-driven `bevel(width_attrib)` on plinth, step, cornice & finial
+#    Exposed outer corners & upper weathered rims erode heavily; sheltered lower/inner zones stay crisp!
+[nodes.plinth_wear_field]
+op = "attrib_expr"
+inputs = ["plinth_raw"]
+domain = "point"
+expr = """
+  float rim = smoothstep(0.10, 0.28, @P.y);
+  float corner = smoothstep(0.55, 1.25, length(vec2(@P.x, @P.z)));
+  float n = 0.5 + 0.5 * fbm(@P * 2.4 + vec3(1.7, 4.3, 2.9), 3, ${seed});
+  @edge_wear = clamp(rim * (0.28 + 0.72 * corner) * (0.45 + 0.80 * n), 0.0, 1.0);
+"""
+
+[nodes.plinth_beveled]
+op = "bevel"
+inputs = ["plinth_wear_field"]
+width = "$wear_bevel"
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.step_wear_field]
+op = "attrib_expr"
+inputs = ["step_raw"]
+domain = "point"
+expr = """
+  float rim = smoothstep(0.32, 0.50, @P.y);
+  float corner = smoothstep(0.45, 0.98, length(vec2(@P.x, @P.z)));
+  float n = 0.5 + 0.5 * fbm(@P * 2.7 + vec3(6.2, 2.1, 0.8), 3, ${seed});
+  @edge_wear = clamp(rim * (0.30 + 0.70 * corner) * (0.40 + 0.85 * n), 0.0, 1.0);
+"""
+
+[nodes.step_beveled]
+op = "bevel"
+inputs = ["step_wear_field"]
+width = "$eval(wear_bevel * 0.85)"
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.cornice_wear_field]
+op = "attrib_expr"
+inputs = ["cornice_raw"]
+domain = "point"
+expr = """
+  float upper = smoothstep(1.76, 1.96, @P.y);
+  float corner = smoothstep(0.50, 1.02, length(vec2(@P.x, @P.z)));
+  float n = 0.5 + 0.5 * fbm(@P * 2.8 + vec3(2.5, 5.1, 4.7), 3, ${seed});
+  @edge_wear = clamp((0.20 + 0.80 * upper) * (0.35 + 0.65 * corner) * (0.50 + 0.85 * n), 0.05, 1.0);
+"""
+
+[nodes.cornice_beveled]
+op = "bevel"
+inputs = ["cornice_wear_field"]
+width = "$eval(wear_bevel * 1.08)"
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.finial_wear_field]
+op = "attrib_expr"
+inputs = ["finial_raw"]
+domain = "point"
+expr = """
+  float upper = smoothstep(1.98, 2.20, @P.y);
+  float n = 0.5 + 0.5 * fbm(@P * 3.1 + vec3(8.3, 1.4, 2.2), 3, ${seed});
+  @edge_wear = clamp((0.35 + 0.65 * upper) * (0.45 + 0.75 * n), 0.1, 1.0);
+"""
+
+[nodes.finial_beveled]
+op = "bevel"
+inputs = ["finial_wear_field"]
+width = "$eval(wear_bevel * 0.72)"
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 35.0
+
+# Promote smooth Vertex normals to Point @N before field displacement and smart-mask evaluation
+[nodes.stone_assembled]
+op = "merge"
+inputs = ["plinth_beveled", "step_beveled", "shaft_beveled", "cornice_beveled", "finial_beveled", "bowl_revolved"]
+
+[nodes.stone_point_normals]
+op = "attrib_promote"
+inputs = ["stone_assembled"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+[nodes.stone_weathered_geo]
+op = "attrib_expr"
+inputs = ["stone_point_normals"]
+domain = "point"
+expr = """
+  float ground_lock = smoothstep(0.02, 0.14, @P.y);
+  float chip = fbm(@P * 3.6 + vec3(2.3, 1.1, 4.9), 3, ${seed});
+  @P = @P + @N * (chip * 0.012 * ground_lock);
+"""
+
+[nodes.stone_mat]
+op = "attrib_create"
+inputs = ["stone_weathered_geo"]
+domain = "primitive"
+name = "material"
+value = "weathered_stone"
+
+[nodes.stone_rough]
+op = "attrib_create"
+inputs = ["stone_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.86
+
+# 3. Field-driven `sweep(radius_attrib, twist_attrib)` with 6-lobed organic root cross-section
+[nodes.root_profile]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [ 0.056,  0.000, 0.0],
+  [ 0.030,  0.024, 0.0],
+  [ 0.028,  0.048, 0.0],
+  [-0.004,  0.036, 0.0],
+  [-0.028,  0.048, 0.0],
+  [-0.032,  0.020, 0.0],
+  [-0.056,  0.000, 0.0],
+  [-0.030, -0.024, 0.0],
+  [-0.028, -0.048, 0.0],
+  [ 0.004, -0.036, 0.0],
+  [ 0.028, -0.048, 0.0],
+  [ 0.032, -0.020, 0.0],
+]
+
+[nodes.root_fields]
+op = "attrib_expr"
+inputs = ["root_curves_merged"]
+domain = "point"
+expr = """
+  float flare = 1.18 * pow(1.0 - @curveu, 1.35) + 0.30;
+  float knot = 1.0 + 0.24 * fbm(@P * 4.2 + vec3(5.7, 2.3, 1.9), 3, ${seed});
+  @root_r = clamp(flare * knot, 0.20, 1.55);
+  @root_twist = @curveu * 1.35 + 0.30 * sin(@curveu * 10.5) + 0.22 * fbm(@P * 2.5 + vec3(1.1, 3.7, 2.1), 2, ${seed});
+"""
+
+[nodes.roots_swept_raw]
+op = "sweep"
+inputs = ["root_fields", "root_profile"]
+radius = 1.0
+radius_attrib = "root_r"
+scale_start = 1.0
+scale_end = 0.85
+twist_deg = 240.0
+twist_attrib = "root_twist"
+caps = true
+material = "gnarled_bark"
+
+[nodes.roots_swept]
+op = "clip"
+inputs = ["roots_swept_raw"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+
+[nodes.roots_rough]
+op = "attrib_create"
+inputs = ["roots_swept"]
+domain = "primitive"
+name = "roughness"
+value = 0.90
+
+[nodes.roots_tag]
+op = "attrib_create"
+inputs = ["roots_rough"]
+domain = "point"
+name = "is_root"
+value = 1.0
+
+[nodes.stone_tag]
+op = "attrib_create"
+inputs = ["stone_rough"]
+domain = "point"
+name = "is_root"
+value = 0.0
+
+[nodes.after_merged_geo]
+op = "merge"
+inputs = ["stone_tag", "roots_tag"]
+
+# ------------------------------------------------------------------------------
+# D. AFTER MONUMENT — STEP 2: Geometry-Derived Smart Masks (AO + Curvature + Ground)
+# ------------------------------------------------------------------------------
+
+[nodes.after_ao]
+op = "attrib_occlusion"
+inputs = ["after_merged_geo"]
+samples = 24
+max_distance = 1.40
+compute_sky_occlusion = true
+seed = "${seed}"
+
+[nodes.after_curv]
+op = "measure"
+inputs = ["after_ao"]
+compute_area = false
+compute_perimeter = false
+compute_curvature = true
+curvature_scale = 1.0
+
+[nodes.after_ao_blur]
+op = "attrib_blur"
+inputs = ["after_curv"]
+domain = "point"
+name = "ao"
+iterations = 2
+weight = 0.45
+
+[nodes.after_smart_masks]
+op = "attrib_expr"
+inputs = ["after_ao_blur"]
+domain = "point"
+expr = """
+  float grain = 0.5 + 0.5 * fbm(@P * 4.4 + vec3(3.7, 1.9, 6.1), 3, ${seed});
+  float patch_n = 0.5 + 0.5 * fbm(@P * 2.7 + vec3(7.3, 2.4, 1.8), 3, ${seed});
+
+  float sky_open = clamp(1.0 - @sky_occlusion, 0.0, 1.0);
+
+  // 1. Convex High-Curvature Exposed Edge Wear Mask (@ao: 0=open, 1=occluded; @sky_occlusion: 0=open sky, 1=blocked)
+  float convex = smoothstep(0.12, 0.78, @curvature);
+  @wear_mask = clamp(convex * (0.40 + 0.60 * sky_open) * (0.55 + 0.65 * grain) * (1.0 - @is_root * 0.7), 0.0, 1.0);
+
+  // 2. Occluded Upward-Facing Crevice & Ledge Moss Mask
+  //    Concentrates in sheltered inner step joints & patchy damp pockets while leaving exposed outer corners bleached & dry!
+  float crevice = clamp(@ao * 1.15 + smoothstep(-0.02, -0.50, @curvature) * 0.55, 0.0, 1.0);
+  float upward = smoothstep(0.05, 0.70, @N.y + 0.18 * (patch_n - 0.5));
+  float moss_band = smoothstep(0.06, 0.22, @P.y) * (1.0 - smoothstep(1.90, 2.55, @P.y));
+  float patch_clump = smoothstep(0.32, 0.78, patch_n + crevice * 0.35);
+  @moss_mask = clamp((crevice * 0.90 + 0.18) * upward * moss_band * patch_clump, 0.0, 1.0);
+
+  // 3. Ground Proximity Wetness & Damp Stains Mask
+  float h_wet = 1.0 - smoothstep(0.0, 0.68, @P.y + 0.16 * (patch_n - 0.5));
+  float damp_crev = @ao * 0.45 * (1.0 - smoothstep(0.0, 1.45, @P.y));
+  @wet_mask = clamp(h_wet * 0.92 + damp_crev, 0.0, 1.0);
+
+  // Compose Physically-Based Linear Albedo @Cd (glTF 2.0 COLOR_0 linear space) from the 3 Smart Masks
+  vec3 stone_base = mix(vec3(0.22, 0.20, 0.17), vec3(0.35, 0.32, 0.27), grain);
+  vec3 bark_base  = mix(vec3(0.06, 0.04, 0.025), vec3(0.14, 0.095, 0.06), grain);
+  vec3 col = mix(stone_base, bark_base, @is_root);
+
+  // Crevice AO darkening (deep shadowed mortar recesses, under-cornice pockets, and hollow bowl interior)
+  col = col * clamp(1.0 - 0.68 * @ao, 0.28, 1.0);
+  // Wet ground capillary darkening & cool damp slate shift near Y=0
+  col = mix(col, col * vec3(0.28, 0.32, 0.30), @wet_mask * 0.85);
+  // High-curvature chalky bleached limestone highlights along exposed convex rims & ashlar edges
+  col = mix(col, vec3(0.46, 0.43, 0.37), @wear_mask * 0.50);
+  // Rich dark-emerald to sunlit-olive moss nestled in damp occluded crevices & ledges
+  vec3 moss_col = mix(vec3(0.035, 0.11, 0.025), vec3(0.15, 0.27, 0.055), sky_open * 0.65 + 0.35 * grain);
+  col = mix(col, moss_col, smoothstep(0.16, 0.60, @moss_mask) * 0.94);
+  @Cd = vec3(clamp(col.x, 0.02, 0.85), clamp(col.y, 0.02, 0.85), clamp(col.z, 0.02, 0.85));
+"""
+
+# ------------------------------------------------------------------------------
+# E. AFTER MONUMENT — STEP 3: Smart-Mask Driven GPU-Instanced Moss Cushions
+# ------------------------------------------------------------------------------
+
+[nodes.moss_tuft_raw_a]
+op = "sphere"
+kind = "icosphere"
+radius = 0.064
+subdivisions = 2
+
+[nodes.moss_tuft_a_shape]
+op = "attrib_expr"
+inputs = ["moss_tuft_raw_a"]
+domain = "point"
+expr = """
+  float bump = 0.72 + 0.52 * fbm(@P * 24.0 + vec3(1.2, 3.4, 2.1), 3, ${seed});
+  @P = vec3(@P.x * 1.45 * bump, max(@P.y * 0.28 * bump - 0.012, -0.024), @P.z * 1.15 * bump);
+  @Cd = vec3(0.76, 0.88, 0.66) * (0.58 + 0.44 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0));
+"""
+
+[nodes.moss_tuft_a_mat0]
+op = "attrib_create"
+inputs = ["moss_tuft_a_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_tuft_a_mat]
+op = "attrib_create"
+inputs = ["moss_tuft_a_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.96
+
+[nodes.moss_tuft_raw_b]
+op = "sphere"
+kind = "icosphere"
+radius = 0.046
+subdivisions = 2
+
+[nodes.moss_tuft_b_shape]
+op = "attrib_expr"
+inputs = ["moss_tuft_raw_b"]
+domain = "point"
+expr = """
+  float bump = 0.70 + 0.56 * fbm(@P * 28.0 + vec3(5.1, 0.9, 4.3), 3, ${seed});
+  @P = vec3(@P.x * 1.65 * bump, max(@P.y * 0.24 * bump - 0.010, -0.020), @P.z * 0.88 * bump);
+  @Cd = vec3(0.70, 0.84, 0.58) * (0.55 + 0.45 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0));
+"""
+
+[nodes.moss_tuft_b_mat0]
+op = "attrib_create"
+inputs = ["moss_tuft_b_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_tuft_b_mat]
+op = "attrib_create"
+inputs = ["moss_tuft_b_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.96
+
+[nodes.moss_scatter_raw]
+op = "scatter"
+inputs = ["after_smart_masks"]
+count = "$moss_density"
+density_attrib = "moss_mask"
+relax_iterations = 2
+seed = "$eval(seed + 19)"
+
+[nodes.moss_scatter_filtered]
+op = "blast"
+inputs = ["moss_scatter_raw"]
+domain = "point"
+expr = "@moss_mask > 0.30 && (@ao > 0.36 || @curvature < -0.04) && @N.y > 0.30 && @P.y > 0.10"
+keep_selected = true
+
+[nodes.moss_scatter_fields]
+op = "attrib_expr"
+inputs = ["moss_scatter_filtered"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 6.5 + vec3(2.2, 4.1, 1.3), 3, ${seed});
+  float shelter = clamp(@ao * 0.85 + smoothstep(0.0, -0.45, @curvature) * 0.55, 0.0, 1.0);
+  @moss_size = clamp(0.28 + 1.15 * shelter * @moss_mask + 0.32 * (n - 0.35), 0.26, 1.60);
+  @moss_tint = mix(vec3(0.045, 0.14, 0.03), vec3(0.20, 0.34, 0.065), clamp((1.0 - @sky_occlusion) * 0.60 + 0.40 * n, 0.0, 1.0));
+"""
+
+[nodes.moss_instances]
+op = "copy_to_points"
+inputs = ["moss_tuft_a_mat", "moss_tuft_b_mat", "moss_scatter_fields"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "moss_size"
+color_attrib = "moss_tint"
+scale_range = [0.60, 1.35]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 18.0
+seed = "$eval(seed + 37)"
+
+[nodes.after_monument]
+op = "merge"
+inputs = ["after_smart_masks", "moss_instances"]
+
+# ------------------------------------------------------------------------------
+# F. SIDE-BY-SIDE BEFORE / AFTER DISPLAY PAIR (`--node before_after_comparison`)
+# ------------------------------------------------------------------------------
+
+[nodes.display_stage]
+op = "box"
+size = [5.60, 0.08, 2.50]
+center = [0.0, -0.04, 0.0]
+divisions = [1, 1, 1]
+
+[nodes.display_stage_bevel]
+op = "bevel"
+inputs = ["display_stage"]
+width = 0.018
+segments = 1
+
+[nodes.display_stage_mat]
+op = "attrib_create"
+inputs = ["display_stage_bevel"]
+domain = "primitive"
+name = "material"
+value = "display_plinth"
+
+[nodes.display_stage_cd]
+op = "attrib_create"
+inputs = ["display_stage_mat"]
+domain = "point"
+name = "Cd"
+value = [0.09, 0.11, 0.14]
+
+[nodes.before_left]
+op = "transform"
+inputs = ["before_monument"]
+translate = [-1.42, 0.0, 0.0]
+
+[nodes.after_right]
+op = "transform"
+inputs = ["after_monument"]
+translate = [1.42, 0.0, 0.0]
+
+[nodes.before_after_comparison]
+op = "merge"
+inputs = ["display_stage_cd", "before_left", "after_right"]
+
+[output]
+target = "after_monument"
+assertions = [
+  "has_nan == false",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.01 && bbox.min.y <= 0.01",
+  "instances >= 60",
+  "attrib.moss_mask.std_dev > 0.08",
+  "attrib.moss_mask.mean >= 0.06 && attrib.moss_mask.mean <= 0.65",
+  "attrib.wear_mask.std_dev > 0.05",
+  "attrib.wet_mask.max > 0.55",
+  "attrib.Cd.std_dev > 0.04",
+]

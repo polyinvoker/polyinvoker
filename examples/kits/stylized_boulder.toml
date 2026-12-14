@@ -1,0 +1,139 @@
+# Parameterized Starter Kit: Faceted Stylized Boulder
+#
+# A noise-displaced icosphere chiselled by five seed-dependent cleavage planes, seated
+# into the ground, then coloured from strata bands, speckle, occlusion, and top-facing moss.
+# Every seed gives a new rock with the same art direction:
+#
+#   polyi eval examples/kits/stylized_boulder.toml --out out/rock.glb --render out/rock.png
+#   polyi eval examples/kits/stylized_boulder.toml -p seed=77 -p radius=1.2 -p moss=0.0 --out out/bare_rock.glb
+
+[params]
+seed = 101
+radius = 0.9
+squash = 0.72
+lumpiness = 0.16
+facet_depth = 0.80
+moss = 0.65
+
+[nodes.blob]
+op = "sphere"
+kind = "icosphere"
+radius = 1.0
+subdivisions = 4
+
+[nodes.blob_shaped]
+op = "transform"
+inputs = ["blob"]
+scale = ["$radius", "$eval(radius * squash)", "$eval(radius * (0.80 + 0.25 * hash(seed, 3)))"]
+rotate_deg = [0.0, "$eval(hash(seed, 1) * 360.0)", "$eval((hash(seed, 2) - 0.5) * 16.0)"]
+translate = [0.0, "$eval(radius * squash * 0.62)", 0.0]
+
+[nodes.blob_lumpy]
+op = "attrib_expr"
+inputs = ["blob_shaped"]
+domain = "point"
+expr = "d = fbm(@P * (1.4 / ${radius}), 4, ${seed}) * ${lumpiness} + (worley(@P * (2.2 / ${radius}), ${seed} + 7) - 0.5) * ${lumpiness} * 0.5; @P = @P + normalize(@N) * d * ${radius};"
+
+[nodes.cut_a]
+op = "clip"
+inputs = ["blob_lumpy"]
+origin = [0.0, "$eval(radius * squash * (0.62 + facet_depth * (0.70 + 0.2 * hash(seed, 11))))", 0.0]
+normal = ["$eval(hash(seed, 12) - 0.5)", 1.0, "$eval(hash(seed, 13) - 0.5)"]
+keep = "back"
+crease_angle_deg = 28.0
+roughness_amplitude = "$eval(radius * 0.012)"
+roughness_frequency = 3.0
+roughness_detail = 3
+seed = "$seed"
+
+[nodes.cut_b]
+op = "clip"
+inputs = ["cut_a"]
+origin = ["$eval(radius * facet_depth * (0.85 + 0.15 * hash(seed, 21)))", "$eval(radius * squash * 0.7)", 0.0]
+normal = [1.0, "$eval(0.3 + hash(seed, 22) * 0.6)", "$eval(hash(seed, 23) - 0.5)"]
+keep = "back"
+crease_angle_deg = 28.0
+roughness_amplitude = "$eval(radius * 0.012)"
+roughness_frequency = 3.0
+roughness_detail = 3
+seed = "$seed"
+
+[nodes.cut_c]
+op = "clip"
+inputs = ["cut_b"]
+origin = ["$eval(-radius * facet_depth * 0.55)", "$eval(radius * squash * 0.8)", "$eval(radius * facet_depth * 0.70)"]
+normal = [-0.8, "$eval(0.5 + hash(seed, 32) * 0.7)", "$eval(0.9 + hash(seed, 33) * 0.4)"]
+keep = "back"
+crease_angle_deg = 28.0
+roughness_amplitude = "$eval(radius * 0.012)"
+roughness_frequency = 3.0
+roughness_detail = 3
+seed = "$seed"
+
+[nodes.cut_d]
+op = "clip"
+inputs = ["cut_c"]
+origin = [0.0, "$eval(radius * squash * 0.5)", "$eval(-radius * facet_depth * (0.85 + 0.15 * hash(seed, 41)))"]
+normal = ["$eval(hash(seed, 42) - 0.5)", "$eval(0.2 + hash(seed, 43) * 0.5)", -1.0]
+keep = "back"
+crease_angle_deg = 28.0
+roughness_amplitude = "$eval(radius * 0.012)"
+roughness_frequency = 3.0
+roughness_detail = 3
+seed = "$seed"
+
+[nodes.cut_e]
+op = "clip"
+inputs = ["cut_d"]
+origin = ["$eval(-radius * facet_depth * 0.9)", "$eval(radius * squash * 0.45)", "$eval(-radius * 0.2)"]
+normal = [-1.0, "$eval(0.1 + hash(seed, 52) * 0.4)", "$eval(hash(seed, 53) - 0.7)"]
+keep = "back"
+crease_angle_deg = 28.0
+roughness_amplitude = "$eval(radius * 0.012)"
+roughness_frequency = 3.0
+roughness_detail = 3
+seed = "$seed"
+
+[nodes.grounded]
+op = "clip"
+inputs = ["cut_e"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+crease_angle_deg = 28.0
+
+[nodes.rock_mat]
+op = "tag"
+inputs = ["grounded"]
+domain = "primitive"
+name = "material"
+value = "granite"
+
+[nodes.rock_curv]
+op = "measure"
+inputs = ["rock_mat"]
+compute_area = false
+compute_curvature = true
+
+[nodes.rock_colored]
+op = "attrib_expr"
+inputs = ["rock_curv"]
+domain = "point"
+expr = "ao = clamp(0.55 + 0.45 * smoothstep(0.0, ${radius} * ${squash} * 0.9, @P.y) + 0.12 * @N.y, 0.45, 1.0); strata = sin(@P.y * (9.0 / ${radius}) + fbm(@P * 1.3, 2, ${seed} + 61) * 3.0) * 0.5 + 0.5; speck = (worley(@P * (14.0 / ${radius}), ${seed} + 67) - 0.5) * 0.10; edge = clamp(@curvature * 0.12, 0.0, 0.08); stone = vec3(0.50, 0.48, 0.45) * (0.86 + 0.16 * strata) + vec3(speck); up = smoothstep(0.45, 0.85, @N.y); m = up * (fbm(@P * (2.4 / ${radius}), 3, ${seed} + 71) * 0.5 + 0.6) * ${moss}; base = mix(stone, vec3(0.36, 0.52, 0.20), clamp(m, 0.0, 1.0)); c = clamp(base * ao + vec3(edge * (1.0 - m)), 0.03, 1.0); @Cd = vec4(c * c, 1.0);"
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["rock_colored"]
+mode = "triplanar"
+scale = 1.0
+
+[output]
+target = "textured"
+assertions = [
+    "bbox.min.y >= -0.001",
+    "has_nan == false",
+    "is_manifold == true",
+    "is_watertight == true",
+    "degenerate_faces == 0",
+    "floating_components == 0",
+]

@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/polyinvoker-geo",
+    "crates/polyinvoker-ops",
+    "crates/polyinvoker-inspect",
+    "crates/polyinvoker-dag",
+    "crates/polyinvoker-io",
+    "crates/polyinvoker-cli",
+    "crates/polyinvoker-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+keywords = ["procedural", "geometry", "mcp", "3d", "gltf"]
+categories = ["graphics", "rendering::data-formats"]
+repository = "https://github.com/polyinvoker/polyinvoker"
+
+[workspace.dependencies]
+polyinvoker-geo = { version = "0.1.0", path = "crates/polyinvoker-geo" }
+polyinvoker-ops = { version = "0.1.0", path = "crates/polyinvoker-ops" }
+polyinvoker-inspect = { version = "0.1.0", path = "crates/polyinvoker-inspect" }
+polyinvoker-dag = { version = "0.1.0", path = "crates/polyinvoker-dag" }
+polyinvoker-io = { version = "0.1.0", path = "crates/polyinvoker-io" }
+
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+glam = { version = "0.29", features = ["serde", "libm", "scalar-math"] }
+libm = "0.2"
+manifold-rust = { version = "0.19", default-features = false }
+meshopt-pure = "1.3"
+parry3d = "0.31"
+png = "0.18"
+rayon = "1.12"
+schemars = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pure-Rust SHA-256 keeps `cargo tree -i cc` empty; optional C/asm SIMD (`blake3` or `sha2/asm`) can be added later for higher hashing throughput.
+sha2 = "0.10"
+thiserror = "2.0"
+toml = "0.8"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

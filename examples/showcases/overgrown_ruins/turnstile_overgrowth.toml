@@ -1,0 +1,337 @@
+# Procedural Showcase: Ruined Transit Turnstiles + Physical Weathering + Banyan Aerial Roots
+# Self-contained procedural turnstile bank + glass debris + physical weathering + geodesic vines.
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/turnstile_overgrowth.toml \
+#     --out out/turnstile_overgrowth.glb \
+#     --render out/turnstile_overgrowth.png
+
+# 1. Self-contained procedural Metro turnstile bank (`x = -6.91 .. +7.09`, spacing 1.0m -> cabinet #10 at x = +3.09)
+[nodes.floor_slab_raw]
+op = "box"
+size = [15.2, 0.08, 3.2]
+center = [0.0, -0.04, 0.0]
+divisions = [12, 1, 4]
+
+[nodes.floor_slab_mat]
+op = "attrib_create"
+inputs = ["floor_slab_raw"]
+domain = "primitive"
+name = "material"
+value = "concrete_floor"
+
+[nodes.cabinet_unit_raw]
+op = "box"
+size = [0.24, 0.96, 1.56]
+center = [-6.91, 0.48, 0.0]
+divisions = [1, 3, 4]
+
+[nodes.cabinet_unit_bev]
+op = "bevel"
+inputs = ["cabinet_unit_raw"]
+width = 0.03
+segments = 1
+
+[nodes.cabinet_unit_mat]
+op = "attrib_create"
+inputs = ["cabinet_unit_bev"]
+domain = "primitive"
+name = "material"
+value = "painted_rust"
+
+[nodes.cabinet_bank]
+op = "duplicate"
+inputs = ["cabinet_unit_mat"]
+count = 15
+translate = [1.0, 0.0, 0.0]
+cumulative = false
+
+# Pried-open damaged hood atop Cabinet #10 (x = +3.09) & top continuous rail at y = 1.00
+[nodes.hood_10_raw]
+op = "box"
+size = [0.46, 0.14, 1.48]
+center = [3.16, 1.02, 0.05]
+divisions = [2, 1, 4]
+
+[nodes.hood_10_tilted]
+op = "transform"
+inputs = ["hood_10_raw"]
+rotate_deg = [10.0, 6.0, -24.0]
+pivot = [3.09, 0.96, 0.0]
+
+[nodes.hood_10_mat]
+op = "attrib_create"
+inputs = ["hood_10_tilted"]
+domain = "primitive"
+name = "material"
+value = "rust"
+
+# Evacuation plank bridging west cabinets (x = -4.2 .. -2.0)
+[nodes.evac_plank_raw]
+op = "box"
+size = [2.35, 0.08, 0.56]
+center = [-3.12, 1.00, -0.10]
+divisions = [6, 1, 2]
+
+[nodes.evac_plank_mat]
+op = "attrib_create"
+inputs = ["evac_plank_raw"]
+domain = "primitive"
+name = "material"
+value = "wood"
+
+# Shattered fallen glass debris shards tagged `@name = "fallen_glass"` around broken cabinet #10
+[nodes.glass_shard_proto]
+op = "box"
+size = [0.16, 0.015, 0.12]
+center = [0.0, 0.008, 0.0]
+
+[nodes.glass_shard_mat]
+op = "attrib_create"
+inputs = ["glass_shard_proto"]
+domain = "primitive"
+name = "material"
+value = "glass"
+
+[nodes.glass_shard_named]
+op = "attrib_create"
+inputs = ["glass_shard_mat"]
+domain = "primitive"
+name = "name"
+value = "fallen_glass"
+
+[nodes.glass_debris_ring]
+op = "duplicate"
+inputs = ["glass_shard_named"]
+count = 10
+translate = [0.04, 0.0, 0.05]
+rotate_deg = [0.0, 36.0, 0.0]
+cumulative = true
+
+[nodes.glass_debris]
+op = "transform"
+inputs = ["glass_debris_ring"]
+translate = [3.25, 0.0, 0.15]
+
+[nodes.sculta_raw]
+op = "merge"
+inputs = ["floor_slab_mat", "cabinet_bank", "hood_10_mat", "evac_plank_mat", "glass_debris"]
+
+# Tag floor glass shards with extra_nocollide = 1 (glTF node.extras passthrough)
+[nodes.glass_debris_grp]
+op = "group_by_expr"
+inputs = ["sculta_raw"]
+domain = "primitive"
+group_name = "fallen_glass"
+expr = 'contains(@name, "fallen_glass")'
+
+[nodes.sculta_tagged]
+op = "attrib_create"
+inputs = ["glass_debris_grp"]
+domain = "primitive"
+name = "extra_nocollide"
+value = 1
+group = "fallen_glass"
+
+# Compute signed dihedral curvature (@curvature) for convex bevel wear (COLOR_0.b)
+[nodes.measured]
+op = "measure"
+inputs = ["sculta_tagged"]
+curvature_scale = 1.25
+
+# Multi-ray BVH ambient occlusion (@ao) & overhead hood sky occlusion (@sky_occlusion)
+[nodes.occluded_raw]
+op = "attrib_occlusion"
+inputs = ["measured"]
+samples = 20
+max_distance = 0.95
+bias = 0.003
+compute_sky_occlusion = true
+sky_cone_deg = 42.0
+
+# Topological Laplacian blur on @curvature and @ao
+[nodes.curv_blurred]
+op = "attrib_blur"
+inputs = ["occluded_raw"]
+name = "curvature"
+iterations = 2
+weight = 0.42
+respect_material_seams = true
+
+[nodes.occluded]
+op = "attrib_blur"
+inputs = ["curv_blurred"]
+name = "ao"
+iterations = 2
+weight = 0.35
+
+# Bake 4-channel physical weathering COLOR_0 (R=AO/crevice, G=hood drip streaks, B=convex bevel wear, A=0.0)
+[nodes.turnstiles_weathered]
+op = "attrib_expr"
+inputs = ["occluded"]
+domain = "point"
+expr = """
+let h = max(0.0, @P.y);
+let floor_ao = smoothstep(0.28, 0.0, h) * 0.62;
+let r = clamp(@ao * 0.85 + floor_ao, 0.0, 1.0);
+
+let hood_band = smoothstep(0.42, 0.78, h) * smoothstep(0.96, 0.80, h);
+let streak_wave = 0.55 + 0.45 * sin(@P.x * 37.0 + @P.z * 29.0 + sin(@P.z * 11.0) * 2.0);
+let g = clamp(hood_band * (0.35 + 0.65 * @sky_occlusion) * (1.0 - abs(@N.y)) * streak_wave * 0.88, 0.0, 1.0);
+
+let b = clamp(max(0.0, @curvature) * 1.15, 0.0, 1.0);
+@Cd = vec4(r, g, b, 0.0);
+"""
+
+# Organic meandering cost field on turnstile surface for Dijkstra geodesic vines
+[nodes.vine_surface_cost]
+op = "attrib_noise"
+inputs = ["turnstiles_weathered"]
+domain = "point"
+name = "vine_cost"
+noise_type = "fbm"
+frequency = 3.2
+octaves = 3
+amplitude = 1.0
+remap_zero_to_one = true
+seed = 73
+
+# Vine 1: Crawls up sunlit pried-open cabinet #10 (X = +3.09) from floor sill over the ajar hood
+[nodes.vine_path_1]
+op = "shortest_path"
+inputs = ["vine_surface_cost"]
+waypoints = [
+    [2.95, 0.025, -0.78],
+    [3.22, 0.52, -0.25],
+    [3.35, 1.08, 0.15],
+    [2.96, 0.88, 0.72]
+]
+cost_attrib = "vine_cost"
+cost_weight = 1.8
+bridge_distance = 0.18
+normal_offset = 0.016
+max_segment_length = 0.045
+smooth_iterations = 3
+
+# Vine 2: Secondary aerial root branching down the east flank of damaged cabinet #10 & #11
+[nodes.vine_path_2]
+op = "shortest_path"
+inputs = ["vine_surface_cost"]
+waypoints = [
+    [3.42, 1.05, -0.10],
+    [3.22, 0.45, 0.45],
+    [3.94, 0.06, 0.60],
+    [4.20, 0.92, 0.15]
+]
+cost_attrib = "vine_cost"
+cost_weight = 1.6
+bridge_distance = 0.95
+normal_offset = 0.015
+max_segment_length = 0.045
+smooth_iterations = 3
+
+# Vine 3: Spanning west evacuation wood plank & adjacent cabinets (X = -4.1 .. -2.1)
+[nodes.vine_path_3]
+op = "shortest_path"
+inputs = ["vine_surface_cost"]
+waypoints = [
+    [-4.18, 0.03, -0.72],
+    [-4.05, 0.98, -0.35],
+    [-3.10, 1.04, -0.10],
+    [-2.40, 1.02, 0.18],
+    [-2.10, 0.12, 0.68]
+]
+cost_attrib = "vine_cost"
+cost_weight = 1.7
+bridge_distance = 0.32
+normal_offset = 0.016
+max_segment_length = 0.05
+smooth_iterations = 3
+
+# Vine 4: Thick banyan trunk root climbing the east end cabinet & service gate (X = +6.85 .. +7.14, visible in R view!)
+[nodes.vine_path_4]
+op = "shortest_path"
+inputs = ["vine_surface_cost"]
+waypoints = [
+    [7.14, 0.03, -0.74],
+    [7.14, 0.55, -0.15],
+    [7.02, 1.01,  0.32],
+    [6.85, 0.42,  0.04]
+]
+cost_attrib = "vine_cost"
+cost_weight = 1.6
+bridge_distance = 0.36
+normal_offset = 0.024
+max_segment_length = 0.045
+smooth_iterations = 3
+
+[nodes.vines_curves_raw]
+op = "merge"
+inputs = ["vine_path_1", "vine_path_2", "vine_path_3", "vine_path_4"]
+
+[nodes.vines_curves_organic]
+op = "attrib_noise"
+inputs = ["vines_curves_raw"]
+domain = "point"
+name = "P"
+displace_along_normal = false
+frequency = 4.2
+octaves = 2
+amplitude = 0.015
+seed = 311
+
+[nodes.vines_swept]
+op = "sweep"
+inputs = ["vines_curves_organic"]
+radius = 0.046
+sides = 8
+scale_start = 1.30
+scale_end = 0.25
+twist_deg = 160.0
+caps = true
+material = "bark"
+
+[nodes.vines_nocollide]
+op = "attrib_create"
+inputs = ["vines_swept"]
+domain = "primitive"
+name = "extra_nocollide"
+value = 1
+
+[nodes.vines_measured]
+op = "measure"
+inputs = ["vines_nocollide"]
+
+[nodes.vines_weathered]
+op = "attrib_expr"
+inputs = ["vines_measured"]
+domain = "point"
+expr = """
+let root_ao = smoothstep(0.32, 0.0, max(0.0, @P.y)) * 0.55;
+let ridge = clamp(max(0.0, @curvature) * 0.75, 0.0, 1.0);
+@Cd = vec4(root_ao, 0.0, ridge, 0.0);
+"""
+
+[nodes.turnstile_merged]
+op = "merge"
+inputs = ["turnstiles_weathered", "vines_weathered"]
+
+# Named focus group around pried-open damaged Cabinet #10 (X = +3.09) for instant '--focus-group broken_cabinet_10' close-up inspection
+[nodes.turnstile_overgrowth]
+op = "group_by_bounds"
+inputs = ["turnstile_merged"]
+group_name = "broken_cabinet_10"
+domain = "point"
+min = [2.65, -0.05, -0.90]
+max = [3.65,  1.20,  0.90]
+
+[output]
+target = "turnstile_overgrowth"
+assertions = [
+    "prim_count > 3000",
+    "bbox.size.x > 14.0",
+    "bbox.min.y >= -0.09",
+    "has_nan == false",
+    "is_manifold == true",
+    "degenerate_faces == 0",
+    "non_manifold_edges == 0"
+]

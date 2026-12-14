@@ -1,0 +1,310 @@
+# Procedural Showcase: Compressed GLB Import + Prerefine Shortest Path + Catenary Lianas + Dual-Input Occlusion
+# Demonstrates an end-to-end pure-Rust pipeline without external DCC scripts:
+#   1. `import_glb` decodes pure-Rust `EXT_meshopt_compression` + `KHR_mesh_quantization` `.glb` fixture,
+#      filtering by `node_prefix = "facade_"`, `exclude_prefix = "prop_"`, and world `bounds_min/max`.
+#   2. `blast` splits structural wall masonry from the ground apron and isolates climbing pier faces.
+#   3. `shortest_path(prerefine_max_edge = 0.22)` tessellates coarse CAD quads in memory so vines climb
+#      organically up both window piers and around the lintel without jumping empty window voids.
+#   4. `curve(mode = "catenary")` spans draped festoon cords across anchor pairs harvested from pier ledges.
+#   5. Multi-prototype `copy_to_points` mixes 3 curled ivy leaf clusters along stems & catenary drapes.
+#   6. Dual-input `attrib_occlusion` (`inputs = ["lianas_raw", "facade_subdiv"]`, `compute_contact_dist = true`)
+#      bakes host-wall crevice darkening & `@contact_dist` without leaking wall polygons into foliage,
+#      fed into reusable `modules/foliage_vertex_channels.toml` + `modules/weathering_vertex_channels.toml`.
+#
+# Evaluate & Export:
+#   polyinvoker eval examples/showcases/overgrown_ruins/zero_glue_facade_lianas.toml \
+#     --out out/zero_glue_facade_lianas.glb \
+#     --render out/zero_glue_facade_lianas.png
+
+# ============================================================================
+# 1. Pure-Rust Meshopt Import + Spatial/Node Filtering + Group Blast
+# ============================================================================
+
+[nodes.facade_raw]
+op = "import_glb"
+path = "../../assets/facade_meshopt_fixture.glb"
+node_prefix = "facade_"
+exclude_prefix = "prop_"
+bounds_min = [-3.2, -0.5, -2.0]
+bounds_max = [3.2, 5.0, 2.0]
+
+# Tag ground apron vs vertical structural masonry and test blast isolation
+[nodes.masonry_grp]
+op = "group_by_bounds"
+inputs = ["facade_raw"]
+group_name = "masonry_upper"
+domain = "primitive"
+min = [-3.2, -0.01, -1.0]
+max = [3.2, 5.2, 1.0]
+
+# Isolate upper masonry bay (piers + sill + lintel + cornice) for clean geodesic climbing
+[nodes.masonry_bay]
+op = "blast"
+inputs = ["masonry_grp"]
+group = "masonry_upper"
+keep_selected = true
+
+# Subdivide imported coarse architectural shell for crisp vertex weathering & shading
+[nodes.facade_subdiv]
+op = "subdivide"
+inputs = ["facade_raw"]
+mode = "linear"
+iterations = 2
+
+[nodes.facade_weathered]
+op = "subgraph"
+path = "../../modules/weathering_vertex_channels.toml"
+inputs = ["facade_subdiv"]
+args = { curvature_scale = 1.35, ao_samples = 20, ao_distance = 1.8, blur_iterations = 2 }
+
+# ============================================================================
+# 2. Coarse-Wall Geodesic Climbing Lianas (`prerefine_max_edge`)
+# ============================================================================
+
+[nodes.west_climb_raw]
+op = "shortest_path"
+inputs = ["masonry_bay"]
+waypoints = [
+    [-1.55, 0.05, 0.30],
+    [-1.35, 1.85, 0.30],
+    [-1.05, 3.32, 0.36],
+    [ 0.15, 3.90, 0.38],
+    [ 0.95, 4.45, 0.52]
+]
+prerefine_max_edge = 0.22
+normal_offset = 0.025
+bridge_distance = 0.18
+bridge_penalty = 1.6
+smooth_iterations = 3
+max_segment_length = 0.08
+
+[nodes.east_climb_raw]
+op = "shortest_path"
+inputs = ["masonry_bay"]
+waypoints = [
+    [ 1.55, 0.05, 0.30],
+    [ 1.25, 1.65, 0.30],
+    [ 0.85, 2.95, 0.30],
+    [ 1.15, 3.70, 0.38],
+    [-0.45, 4.42, 0.52]
+]
+prerefine_max_edge = 0.22
+normal_offset = 0.025
+bridge_distance = 0.18
+bridge_penalty = 1.6
+smooth_iterations = 3
+max_segment_length = 0.08
+
+[nodes.climb_curves_noisy]
+op = "attrib_noise"
+inputs = ["climb_curves_merged"]
+domain = "point"
+name = "P"
+frequency = 2.4
+amplitude = 0.035
+seed = 77
+
+[nodes.climb_curves_merged]
+op = "merge"
+inputs = ["west_climb_raw", "east_climb_raw"]
+
+[nodes.climb_bark]
+op = "sweep"
+inputs = ["climb_curves_noisy"]
+radius = 0.042
+sides = 7
+scale_start = 1.15
+scale_end = 0.15
+twist_deg = 120.0
+caps = true
+material = "bark"
+
+# ============================================================================
+# 3. Catenary Draped Window Festoons (`curve(mode = "catenary")` + `resample`)
+# ============================================================================
+
+[nodes.catenary_anchor_pair_1]
+op = "curve"
+mode = "polyline"
+points = [[-1.12, 3.30, 0.34], [1.12, 3.30, 0.34]]
+samples = 2
+
+[nodes.catenary_anchor_pair_2]
+op = "curve"
+mode = "polyline"
+points = [[-1.50, 2.45, 0.32], [1.45, 3.45, 0.38]]
+samples = 2
+
+[nodes.catenary_anchor_pair_3]
+op = "curve"
+mode = "polyline"
+points = [[-1.95, 4.32, 0.52], [0.25, 4.30, 0.52]]
+samples = 2
+
+[nodes.catenary_anchors_merged]
+op = "merge"
+inputs = ["catenary_anchor_pair_1", "catenary_anchor_pair_2", "catenary_anchor_pair_3"]
+
+[nodes.catenary_drapes_raw]
+op = "curve"
+inputs = ["catenary_anchors_merged"]
+mode = "catenary"
+sag = 0.68
+samples = 18
+
+[nodes.catenary_drapes_resampled]
+op = "resample"
+inputs = ["catenary_drapes_raw"]
+segment_length = 0.075
+
+[nodes.catenary_drapes_organic]
+op = "attrib_noise"
+inputs = ["catenary_drapes_resampled"]
+domain = "point"
+name = "P"
+frequency = 3.2
+amplitude = 0.025
+seed = 109
+
+[nodes.catenary_bark]
+op = "sweep"
+inputs = ["catenary_drapes_organic"]
+radius = 0.024
+sides = 6
+scale_start = 0.85
+scale_end = 0.85
+caps = true
+material = "bark"
+
+[nodes.all_vine_stems]
+op = "merge"
+inputs = ["climb_bark", "catenary_bark"]
+
+# ============================================================================
+# 4. Multi-Prototype Ivy Leaves (`copy_to_points` + Dual-Input Context AO)
+# ============================================================================
+
+# Build 3 distinct cupped diamond ivy leaf prototypes
+[nodes.leaf_grid_base]
+op = "grid"
+size = [0.24, 0.32]
+rows = 4
+cols = 4
+orientation = "xz"
+
+[nodes.leaf_card_shaped]
+op = "attrib_expr"
+inputs = ["leaf_grid_base"]
+domain = "point"
+expr = """
+let u = @P.x / 0.12;
+let v = (@P.z + 0.16) / 0.32;
+let width_profile = sin(clamp(v, 0.0, 1.0) * 3.14159) * (1.0 - 0.35 * v);
+@P.x = @P.x * max(0.08, width_profile);
+@P.y = -0.04 * (v * v) + 0.02 * abs(u);
+@P.z = v * 0.32;
+"""
+
+[nodes.leaf_proto_0]
+op = "attrib_create"
+inputs = ["leaf_card_shaped"]
+domain = "primitive"
+name = "material"
+value = "foliage_ivy"
+
+[nodes.leaf_proto_1_rot]
+op = "transform"
+inputs = ["leaf_proto_0"]
+rotate_deg = [18.0, 28.0, -14.0]
+scale = [1.22, 1.0, 1.15]
+
+[nodes.leaf_proto_2_rot]
+op = "transform"
+inputs = ["leaf_proto_0"]
+rotate_deg = [-14.0, -32.0, 22.0]
+scale = [0.82, 1.0, 0.90]
+
+[nodes.leaf_scatter_pts]
+op = "scatter"
+inputs = ["all_vine_stems"]
+count = 220
+relax_iterations = 2
+seed = 303
+
+[nodes.leaf_scatter_oriented]
+op = "attrib_expr"
+inputs = ["leaf_scatter_pts"]
+domain = "point"
+expr = """
+let jitter_x = sin(@ptnum * 12.9898) * 0.35;
+let jitter_z = cos(@ptnum * 78.233) * 0.35;
+@P.y = max(@P.y, 0.08);
+@N = normalize(vec3(@N.x + jitter_x, max(-0.15, @N.y + 0.18), max(0.35, @N.z) + jitter_z));
+@pscale = 0.72 + 0.55 * fract(@ptnum * 0.618034);
+"""
+
+[nodes.ivy_leaves_raw]
+op = "copy_to_points"
+inputs = ["leaf_proto_0", "leaf_proto_1_rot", "leaf_proto_2_rot", "leaf_scatter_oriented"]
+align_to_normal = true
+pack_instances = false
+seed = 55
+
+# Propagate climbing root distance along vine leaves and bake dual-input host wall occlusion
+[nodes.liana_foliage_pre]
+op = "attrib_expr"
+inputs = ["ivy_leaves_raw"]
+domain = "point"
+expr = """
+@root_dist = clamp(@P.y / 4.6, 0.0, 1.0);
+"""
+
+[nodes.liana_foliage_occ]
+op = "attrib_occlusion"
+inputs = ["liana_foliage_pre", "facade_subdiv"]
+samples = 18
+max_distance = 1.6
+bias = 0.008
+compute_sky_occlusion = true
+compute_contact_dist = true
+
+[nodes.liana_foliage_4ch]
+op = "subgraph"
+path = "../../modules/foliage_vertex_channels.toml"
+inputs = ["liana_foliage_occ"]
+args = { ecotype_base = 0.22, ecotype_span = 0.72, use_contact_dist = 1.0, contact_max_dist = 0.40 }
+
+[nodes.all_vine_stems_weathered]
+op = "subgraph"
+path = "../../modules/weathering_vertex_channels.toml"
+inputs = ["all_vine_stems"]
+args = { ao_samples = 16, ao_distance = 1.2, blur_iterations = 1 }
+
+# Gameplay markers at climber base anchors (`ivy_seed_*`)
+[nodes.ivy_seed_pts]
+op = "scatter"
+inputs = ["masonry_bay"]
+count = 3
+seed = 19
+
+[nodes.ivy_seed_markers]
+op = "points_to_markers"
+inputs = ["ivy_seed_pts"]
+prefix = "ivy_seed"
+numbered = true
+orient_mode = "align_normal"
+normal_offset = 0.04
+
+[nodes.final_facade_lianas]
+op = "merge"
+inputs = ["facade_weathered", "all_vine_stems_weathered", "liana_foliage_4ch", "ivy_seed_markers"]
+
+[output]
+target = "final_facade_lianas"
+assertions = [
+    "has_nan == false",
+    "prim_count > 400",
+    "marker_count == 3",
+    "bbox.max.y > 4.4",
+    "bbox.max.x < 3.5"
+]

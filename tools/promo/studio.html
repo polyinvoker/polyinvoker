@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>PolyInvoker promo studio</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/addons/": "/node_modules/three/examples/jsm/",
+        "gifenc": "/node_modules/gifenc/dist/gifenc.esm.js"
+      }
+    }
+  </script>
+  <style>
+    body { margin: 0; background: #0b1119; color: #cfe0f2; font: 14px/1.5 system-ui, sans-serif; }
+    #status { padding: 16px; white-space: pre-wrap; }
+    #preview { max-width: 100%; display: block; margin: 0 16px 16px; }
+  </style>
+</head>
+<body>
+  <div id="status">initialising…</div>
+  <img id="preview" alt="" />
+  <script type="module">
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+    import { GIFEncoder, quantize, applyPalette } from "gifenc";
+    import {
+      registerPolyInvokerInstancing,
+      createLeafSprigAlphaTexture,
+      enhancePolyInvokerScene,
+    } from "/examples/threejs/lib/polyinvoker-three.js";
+    import { SHOTS } from "./shots.js";
+
+    const params = new URLSearchParams(location.search);
+    const SAVE = params.get("save") !== "0";
+    const SS = Number(params.get("ss") || 2); // supersampling factor
+    const statusEl = document.getElementById("status");
+    const log = (m) => { statusEl.textContent += "\n" + m; console.log(m); };
+
+    const loader = registerPolyInvokerInstancing(new GLTFLoader(), THREE);
+    const leafAlphaTex = createLeafSprigAlphaTexture(THREE, 512);
+    const glbCache = new Map();
+    async function loadGlb(url) {
+      if (!glbCache.has(url)) glbCache.set(url, loader.loadAsync(url));
+      return glbCache.get(url);
+    }
+    async function instance(url, sceneIndex = 0) {
+      const gltf = await loadGlb(url);
+      const src = gltf.scenes[sceneIndex] || gltf.scene;
+      const root = src.clone(true);
+      enhancePolyInvokerScene(root, THREE, { leafAlphaTex });
+      return root;
+    }
+
+    // ---------- shared renderer ----------
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true, alpha: true });
+    renderer.setClearColor(0x000000, 0);
+    renderer.setPixelRatio(1);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = Number(params.get("exposure") || 0.75);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+    const BG = new THREE.Color(0x111a25);
+    const FLOOR = new THREE.Color(0x1b2633);
+
+    // Alpha-masked foliage cards are mostly transparent quads: shrink their bounds so auto-framing
+    // follows the visible silhouette instead of invisible card corners.
+    const isCard = (o) => {
+      const m = Array.isArray(o.material) ? o.material[0] : o.material;
+      return m && m.alphaTest > 0 && m.side === THREE.DoubleSide;
+    };
+    function boxOf(obj) {
+      obj.updateMatrixWorld(true);
+      const b = new THREE.Box3();
+      obj.traverse((o) => {
+        if (!o.isMesh) return;
+        if (isCard(o) && !o.isInstancedMesh) {
+          const cb = new THREE.Box3().setFromObject(o);
+          const c = cb.getCenter(new THREE.Vector3());
+          const h = cb.getSize(new THREE.Vector3()).multiplyScalar(0.3);
+          b.union(new THREE.Box3(c.clone().sub(h), c.clone().add(h)));
+          return;
+        }
+        if (o.isInstancedMesh) {
+          let gb = o.geometry.boundingBox || (o.geometry.computeBoundingBox(), o.geometry.boundingBox);
+          if (isCard(o)) {
+            const gc = gb.getCenter(new THREE.Vector3());
+            const gh = gb.getSize(new THREE.Vector3()).multiplyScalar(0.32);
+            gb = new THREE.Box3(gc.clone().sub(gh), gc.clone().add(gh));
+          }
+          const m = new THREE.Matrix4();
+          for (let i = 0; i < o.count; i++) {
+            o.getMatrixAt(i, m);
+            b.union(gb.clone().applyMatrix4(m).applyMatrix4(o.matrixWorld));
+          }
+        } else {
+          b.expandByObject(o);
+        }
+      });
+      return b;
+    }
+
+    function dirFrom(azDeg, elDeg) {
+      const az = THREE.MathUtils.degToRad(azDeg), el = THREE.MathUtils.degToRad(elDeg);
+      return new THREE.Vector3(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el));
+    }
+
+    /** Places `camera` on (az, el) so that `box` fits the frame with the given margin. */
+    function frameBox(camera, box, azDeg, elDeg, margin = 0.86) {
+      const center = box.getCenter(new THREE.Vector3());
+      const dir = dirFrom(azDeg, elDeg);
+      const corners = [];
+      for (const x of [box.min.x, box.max.x]) for (const y of [box.min.y, box.max.y]) for (const z of [box.min.z, box.max.z]) corners.push(new THREE.Vector3(x, y, z));
+      const fits = (d) => {
+        camera.position.copy(center).addScaledVector(dir, d);
+        camera.lookAt(center);
+        camera.updateMatrixWorld(true);
+        camera.updateProjectionMatrix();
+        let mx = 0, my = 0;
+        for (const c of corners) {
+          const p = c.clone().project(camera);
+          if (p.z > 1 || p.z < -1) return false;
+          mx = Math.max(mx, Math.abs(p.x));
+          my = Math.max(my, Math.abs(p.y));
+        }
+        return mx <= margin && my <= margin;
+      };
+      let lo = 0.01, hi = box.getSize(new THREE.Vector3()).length() * 20 + 1;
+      for (let i = 0; i < 48; i++) {
+        const mid = (lo + hi) / 2;
+        if (fits(mid)) hi = mid; else lo = mid;
+      }
+      fits(hi);
+      camera.near = Math.max(0.01, hi * 0.05);
+      camera.far = hi * 20;
+      camera.updateProjectionMatrix();
+      return { center, distance: hi };
+    }
+
+    // Studio look: transparent render over a 2D gradient backdrop, shadow-catcher floor.
+    function studioScene(box) {
+      const scene = new THREE.Scene();
+      scene.userData.studio = true;
+      scene.environment = envTex;
+      scene.environmentIntensity = Number(params.get("env") || 0.30);
+      const size = box.getSize(new THREE.Vector3());
+      const r = Math.max(size.x, size.y, size.z);
+
+      scene.add(new THREE.HemisphereLight(0xc4dcf5, 0x2b2620, Number(params.get("hemi") || 0.40)));
+      const key = new THREE.DirectionalLight(0xfff1de, 2.4);
+      const c = box.getCenter(new THREE.Vector3());
+      key.position.copy(c).add(new THREE.Vector3(r * 1.6, r * 2.4, r * 1.9));
+      key.target.position.copy(c);
+      key.castShadow = true;
+      key.shadow.mapSize.set(4096, 4096);
+      const s = r * 1.6;
+      Object.assign(key.shadow.camera, { left: -s, right: s, top: s, bottom: -s, near: r * 0.1, far: r * 8 });
+      key.shadow.bias = -0.0004;
+      key.shadow.normalBias = 0.02 * r;
+      key.shadow.radius = 4;
+      scene.add(key, key.target);
+      const rim = new THREE.DirectionalLight(0x8db6ff, 1.25);
+      rim.position.copy(c).add(new THREE.Vector3(-r * 2.0, r * 1.2, -r * 2.2));
+      scene.add(rim);
+
+      const floor = new THREE.Mesh(
+        new THREE.CircleGeometry(r * 12, 96),
+        new THREE.ShadowMaterial({ color: 0x02050a, opacity: 0.55 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.y = box.min.y - 0.002;
+      floor.receiveShadow = true;
+      scene.add(floor);
+      return scene;
+    }
+
+    function backdrop(ctx, w, h, flat = false) {
+      if (flat) { ctx.fillStyle = "#1b2634"; ctx.fillRect(0, 0, w, h); return; }
+      const g = ctx.createRadialGradient(w * 0.5, h * 0.42, 0, w * 0.5, h * 0.5, Math.hypot(w, h) * 0.62);
+      g.addColorStop(0, "#2c3b4f");
+      g.addColorStop(0.55, "#1b2634");
+      g.addColorStop(1, "#0f161f");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    function renderToCanvas(scene, camera, w, h, { withBackdrop = true, flat = false } = {}) {
+      renderer.setSize(w * SS, h * SS, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.render(scene, camera);
+      renderer.render(scene, camera);
+      const out = document.createElement("canvas");
+      out.width = w; out.height = h;
+      const ctx = out.getContext("2d");
+      if (scene.userData.studio && withBackdrop) backdrop(ctx, w, h, flat);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(renderer.domElement, 0, 0, w, h);
+      return out;
+    }
+
+    function vignette(canvas, strength = 0.42) {
+      const ctx = canvas.getContext("2d");
+      const { width: w, height: h } = canvas;
+      const g = ctx.createRadialGradient(w / 2, h * 0.45, Math.min(w, h) * 0.25, w / 2, h / 2, Math.hypot(w, h) * 0.62);
+      g.addColorStop(0, "rgba(0,0,0,0)");
+      g.addColorStop(1, `rgba(4,7,12,${strength})`);
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+      return canvas;
+    }
+
+    async function save(name, blob) {
+      document.getElementById("preview").src = URL.createObjectURL(blob);
+      if (!SAVE) return;
+      const resp = await fetch(`/save?name=${encodeURIComponent(name)}`, { method: "POST", body: blob });
+      if (!resp.ok) throw new Error(`save failed: ${resp.status}`);
+    }
+    // Stills default to lossy WebP (README-friendly size); pass ?fmt=png for lossless masters.
+    const FMT = params.get("fmt") || "webp";
+    const EXT = FMT === "png" ? "png" : "webp";
+    const toPng = (canvas) => new Promise((res) => canvas.toBlob(res, FMT === "png" ? "image/png" : "image/webp", 0.9));
+
+    // ---------- shot kinds ----------
+    async function shotSingle(name, s) {
+      const root = await instance(s.glb);
+      const box = boxOf(root);
+      const scene = studioScene(box);
+      scene.add(root);
+      const cam = new THREE.PerspectiveCamera(s.fov || 30, s.size[0] / s.size[1], 0.01, 1000);
+      frameBox(cam, box, s.az ?? 30, s.el ?? 16, s.margin ?? 0.82);
+      const cv = vignette(renderToCanvas(scene, cam, ...s.size));
+      await save(`${name}.${EXT}`, await toPng(cv));
+    }
+
+    async function shotPair(name, s) {
+      const a = await instance(s.left), b = await instance(s.right);
+      if (s.rightStyle === "colliders") styleColliders(b);
+      const ba = boxOf(a), bb = boxOf(b);
+      const gap = Math.max(ba.getSize(new THREE.Vector3()).x, bb.getSize(new THREE.Vector3()).x) * (s.gap ?? 0.35);
+      a.position.x -= ba.max.x + gap / 2;
+      b.position.x -= bb.min.x - gap / 2;
+      const group = new THREE.Group();
+      group.add(a, b);
+      const box = boxOf(group);
+      const scene = studioScene(box);
+      scene.add(group);
+      const cam = new THREE.PerspectiveCamera(s.fov || 30, s.size[0] / s.size[1], 0.01, 1000);
+      frameBox(cam, box, s.az ?? 20, s.el ?? 16, s.margin ?? 0.86);
+      const cv = vignette(renderToCanvas(scene, cam, ...s.size));
+      await save(`${name}.${EXT}`, await toPng(cv));
+    }
+
+    function styleColliders(root) {
+      const palette = [0xf2a65a, 0x5ab4f2, 0x7fd77a, 0xe86f8a, 0xc59af0, 0xf2d35a, 0x5ae0d0, 0xf28d5a];
+      let i = 0;
+      root.traverse((o) => {
+        if (!o.isMesh) return;
+        const col = new THREE.Color(palette[i++ % palette.length]);
+        o.material = new THREE.MeshStandardMaterial({ color: col, roughness: 0.55, metalness: 0, transparent: true, opacity: 0.88, flatShading: true });
+        const edges = new THREE.LineSegments(new THREE.EdgesGeometry(o.geometry, 20), new THREE.LineBasicMaterial({ color: col.clone().multiplyScalar(0.45) }));
+        o.add(edges);
+      });
+    }
+
+    async function shotGrid(name, s) {
+      const [cw, ch] = s.cell;
+      const rows = s.rows.length, cols = Math.max(...s.rows.map((r) => r.length));
+      const out = document.createElement("canvas");
+      out.width = cw * cols; out.height = ch * rows;
+      const ctx = out.getContext("2d");
+      backdrop(ctx, out.width, out.height);
+      for (let r = 0; r < rows; r++) {
+        const roots = await Promise.all(s.rows[r].map((u) => instance(u)));
+        // common scale per row: frame every cell with the union-size box centred on each item
+        const sizes = roots.map((rt) => boxOf(rt).getSize(new THREE.Vector3()));
+        const maxSize = sizes.reduce((m, v) => m.max(v), new THREE.Vector3());
+        for (let c = 0; c < roots.length; c++) {
+          const box = boxOf(roots[c]);
+          const center = box.getCenter(new THREE.Vector3());
+          const frame = new THREE.Box3(
+            new THREE.Vector3(center.x - maxSize.x / 2, box.min.y, center.z - maxSize.z / 2),
+            new THREE.Vector3(center.x + maxSize.x / 2, box.min.y + maxSize.y, center.z + maxSize.z / 2)
+          );
+          const scene = studioScene(frame);
+          scene.add(roots[c]);
+          const cam = new THREE.PerspectiveCamera(s.fov || 30, cw / ch, 0.01, 1000);
+          frameBox(cam, frame, s.az ?? 30, s.el ?? 15, s.margin ?? 0.84);
+          ctx.drawImage(renderToCanvas(scene, cam, cw, ch, { withBackdrop: false }), c * cw, r * ch);
+          log(`  ${name}: cell ${r},${c}`);
+        }
+      }
+      vignette(out, 0.3);
+      await save(`${name}.${EXT}`, await toPng(out));
+    }
+
+    async function shotScene(name, s) {
+      const root = await instance(s.glb, s.sceneIndex || 0);
+      const scene = new THREE.Scene();
+      if (s.preset === "courtyard") {
+        scene.background = new THREE.Color(0x14202e);
+        scene.fog = new THREE.FogExp2(0x162332, 0.019);
+        scene.environment = envTex;
+        scene.environmentIntensity = 0.42;
+        scene.add(new THREE.HemisphereLight(0x88b4dc, 0x262d20, 0.95));
+        const sun = new THREE.DirectionalLight(0xffe1b8, 2.6);
+        sun.position.set(16, 22, 12);
+        sun.castShadow = true;
+        sun.shadow.mapSize.set(4096, 4096);
+        Object.assign(sun.shadow.camera, { near: 2, far: 65, left: -18, right: 18, top: 18, bottom: -18 });
+        sun.shadow.bias = -0.0005;
+        sun.shadow.radius = 3;
+        scene.add(sun);
+        const rim = new THREE.DirectionalLight(0x6da4e8, 0.8);
+        rim.position.set(-14, 10, -16);
+        scene.add(rim);
+        for (const [x, y, z] of [[-1.85, 1.15, 6.2], [1.85, 1.15, 6.2], [-1.85, 1.05, -1.85], [1.85, 1.05, 1.85]]) {
+          const pl = new THREE.PointLight(0xffb55a, 2.2, 6.5, 1.8);
+          pl.position.set(x, y, z);
+          scene.add(pl);
+        }
+      }
+      scene.add(root);
+      const cam = new THREE.PerspectiveCamera(s.camera.fov, s.size[0] / s.size[1], 0.1, 200);
+      cam.position.set(...s.camera.pos);
+      cam.lookAt(new THREE.Vector3(...s.camera.target));
+      const cv = vignette(renderToCanvas(scene, cam, ...s.size), 0.35);
+      await save(`${name}.${EXT}`, await toPng(cv));
+    }
+
+    async function shotGif(name, s) {
+      const [w, h] = s.size;
+      const roots = await Promise.all(s.variants.map((u) => instance(u)));
+      const union = roots.reduce((b, r) => b.union(boxOf(r)), new THREE.Box3());
+      const scene = studioScene(union);
+      const cam = new THREE.PerspectiveCamera(s.fov || 30, w / h, 0.01, 1000);
+      const { center, distance } = frameBox(cam, union, s.az ?? 20, s.el ?? 14, s.margin ?? 0.8);
+      const gif = GIFEncoder();
+      const total = roots.length * s.framesPerVariant;
+      let current = null;
+      for (let f = 0; f < total; f++) {
+        const vi = Math.floor(f / s.framesPerVariant);
+        if (current !== roots[vi]) { if (current) scene.remove(current); current = roots[vi]; scene.add(current); }
+        const az = (s.az ?? 20) + (s.orbitDeg * f) / total;
+        cam.position.copy(center).addScaledVector(dirFrom(az, s.el ?? 14), distance);
+        cam.lookAt(center);
+        const cv = renderToCanvas(scene, cam, w, h, { flat: true }); // flat backdrop: no GIF banding
+        const { data } = cv.getContext("2d").getImageData(0, 0, w, h);
+        const palette = quantize(data, 256);
+        const index = applyPalette(data, palette);
+        gif.writeFrame(index, w, h, { palette, delay: s.delayMs });
+        if (f % 8 === 0) log(`  ${name}: frame ${f + 1}/${total}`);
+      }
+      gif.finish();
+      await save(`${name}.gif`, new Blob([gif.bytes()], { type: "image/gif" }));
+    }
+
+    const KINDS = { single: shotSingle, grid: shotGrid, scene: shotScene, pair: shotPair, gif: shotGif };
+
+    async function main() {
+      const want = (params.get("shots") || Object.keys(SHOTS).join(",")).split(",").filter(Boolean);
+      statusEl.textContent = `rendering ${want.length} shot(s) at ${SS}x supersampling`;
+      const t0 = performance.now();
+      for (const name of want) {
+        const s = SHOTS[name];
+        if (!s) { log(`unknown shot ${name}`); continue; }
+        const t = performance.now();
+        await KINDS[s.kind](name, s);
+        log(`✓ ${name} (${((performance.now() - t) / 1000).toFixed(1)} s)`);
+      }
+      log(`DONE in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+      document.title = "PROMO DONE";
+      window.__promoDone = true;
+    }
+    main().catch((e) => { log("ERROR: " + (e && e.stack || e)); document.title = "PROMO ERROR"; window.__promoError = String(e); });
+  </script>
+</body>
+</html>

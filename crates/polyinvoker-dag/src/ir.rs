@@ -1,0 +1,1225 @@
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use polyinvoker_ops::{OperatorParams, SubgraphParams};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::DagError;
+
+/// Single node definition inside a declarative [`GraphIr`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeDef {
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    #[serde(flatten)]
+    pub params: OperatorParams,
+}
+
+/// Target node, verification assertions, and optional glTF root `node.extras` for graph evaluation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutputSpec {
+    pub target: String,
+    #[serde(default)]
+    pub assertions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extras: Option<BTreeMap<String, Value>>,
+}
+
+/// Parameterized reusable subgraph module definition.
+///
+/// Inside `nodes`:
+/// - Input ports are referenced in `inputs = ["$in"]` (or named `input_ports` `"$<port>"` / positional `"$0"`, `"$1"`).
+/// - Parameters declared in `[params]` may be bound as typed values (`samples = "$ao_samples"` / `"${ao_samples}"`)
+///   or interpolated inside string expressions (`expr = "... * ${wear_boost} ..."`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubgraphDef {
+    /// Optional explicit input port names (defaults to `["in"]` when 1 input is supplied, plus positional `$0..$N`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_ports: Option<Vec<String>>,
+    /// Declared parameter table with default values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
+    /// Nested inline subgraphs usable within this module.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subgraphs: BTreeMap<String, SubgraphDef>,
+    /// Raw node definitions prior to `$param` / `${param}` substitution.
+    pub nodes: BTreeMap<String, Value>,
+    /// Target output node of this subgraph.
+    pub output: OutputSpec,
+}
+
+impl SubgraphDef {
+    pub fn parse_auto(src: &str) -> Result<Self, DagError> {
+        if src.trim_start().starts_with('{') {
+            Ok(serde_json::from_str(src)?)
+        } else {
+            Ok(toml::from_str(src)?)
+        }
+    }
+}
+
+/// Flat SSA-style declarative Graph IR serializable to/from TOML and JSON.
+#[derive(Debug, Clone, JsonSchema)]
+pub struct GraphIr {
+    /// Optional top-level parameters with default values. Referenced inside `[nodes.*]` and `[output]`
+    /// as `"$name"` (typed replacement) or `"${name}"` (string/expression interpolation).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subgraphs: BTreeMap<String, SubgraphDef>,
+    pub nodes: BTreeMap<String, NodeDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputSpec>,
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
+    #[serde(skip)]
+    pub sandbox_root: Option<PathBuf>,
+    #[serde(skip)]
+    raw_nodes: Option<BTreeMap<String, Value>>,
+    #[serde(skip)]
+    raw_output: Option<Value>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum NodesSerRef<'a> {
+    Raw(&'a BTreeMap<String, Value>),
+    Concrete(&'a BTreeMap<String, NodeDef>),
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OutputSerRef<'a> {
+    Raw(&'a Value),
+    Concrete(&'a OutputSpec),
+}
+
+#[derive(Serialize)]
+struct GraphIrSer<'a> {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    params: &'a BTreeMap<String, Value>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    subgraphs: &'a BTreeMap<String, SubgraphDef>,
+    nodes: NodesSerRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<OutputSerRef<'a>>,
+}
+
+impl Serialize for GraphIr {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let nodes = match &self.raw_nodes {
+            Some(raw) => NodesSerRef::Raw(raw),
+            None => NodesSerRef::Concrete(&self.nodes),
+        };
+        let output = match (&self.raw_output, &self.output) {
+            (Some(raw), _) => Some(OutputSerRef::Raw(raw)),
+            (None, Some(out)) => Some(OutputSerRef::Concrete(out)),
+            (None, None) => None,
+        };
+        GraphIrSer {
+            params: &self.params,
+            subgraphs: &self.subgraphs,
+            nodes,
+            output,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl PartialEq for GraphIr {
+    fn eq(&self, other: &Self) -> bool {
+        self.params == other.params
+            && self.subgraphs == other.subgraphs
+            && self.nodes == other.nodes
+            && self.output == other.output
+            && self.base_dir == other.base_dir
+            && self.sandbox_root == other.sandbox_root
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphIrWire {
+    #[serde(default)]
+    params: BTreeMap<String, Value>,
+    #[serde(default)]
+    subgraphs: BTreeMap<String, SubgraphDef>,
+    nodes: BTreeMap<String, Value>,
+    #[serde(default)]
+    output: Option<Value>,
+}
+
+impl<'de> serde::Deserialize<'de> for GraphIr {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = GraphIrWire::deserialize(deserializer)?;
+        GraphIr::from_wire(wire).map_err(serde::de::Error::custom)
+    }
+}
+
+const MAX_SUBGRAPH_DEPTH: usize = 16;
+const MAX_GRAPH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_INTERPOLATED_STRING_BYTES: usize = 64 * 1024;
+
+fn read_bounded_graph_file(p: &Path) -> Result<String, DagError> {
+    let file = fs::File::open(p).map_err(|source| DagError::Io {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_GRAPH_FILE_BYTES
+    {
+        return Err(DagError::Io {
+            path: p.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "graph file size ({} bytes) exceeds maximum limit ({MAX_GRAPH_FILE_BYTES} bytes)",
+                    meta.len()
+                ),
+            ),
+        });
+    }
+    let mut src = String::new();
+    file.take(MAX_GRAPH_FILE_BYTES + 1)
+        .read_to_string(&mut src)
+        .map_err(|source| DagError::Io {
+            path: p.to_path_buf(),
+            source,
+        })?;
+    if src.len() as u64 > MAX_GRAPH_FILE_BYTES {
+        return Err(DagError::Io {
+            path: p.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("graph file exceeds maximum limit ({MAX_GRAPH_FILE_BYTES} bytes)"),
+            ),
+        });
+    }
+    Ok(src)
+}
+
+fn format_missing_key(kind: &str, missing: &str, available: &[&str]) -> String {
+    let list = if available.is_empty() {
+        "<none>".to_string()
+    } else {
+        available
+            .iter()
+            .take(16)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut msg = format!("{kind} '{missing}' not found (available: [{list}])");
+    if let Some(hint) = polyinvoker_ops::suggest_closest(missing, available.iter().copied()) {
+        msg.push_str(&format!("; did you mean '{hint}'?"));
+    }
+    msg
+}
+
+fn value_uses_param_syntax(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            parse_dollar_token(s).is_some() || parse_eval_token(s).is_some() || s.contains("${")
+        }
+        Value::Array(arr) => arr.iter().any(value_uses_param_syntax),
+        Value::Object(map) => map.values().any(value_uses_param_syntax),
+        _ => false,
+    }
+}
+
+fn resolve_nodes_and_output_with_params(
+    raw_nodes: &BTreeMap<String, Value>,
+    raw_output: Option<&Value>,
+    params: &BTreeMap<String, Value>,
+) -> Result<(BTreeMap<String, NodeDef>, Option<OutputSpec>), DagError> {
+    let mut concrete_nodes = BTreeMap::new();
+    for (node_name, raw_val) in raw_nodes {
+        let mut val = raw_val.clone();
+        if !params.is_empty() || value_uses_param_syntax(&val) {
+            substitute_top_level_params_in_value(&mut val, params, node_name)?;
+        }
+        let def: NodeDef = serde_json::from_value(val)
+            .map_err(|e| DagError::Param(format!("failed to parse node '{node_name}': {e}")))?;
+        concrete_nodes.insert(node_name.clone(), def);
+    }
+
+    let concrete_output = match raw_output {
+        Some(raw_out) => {
+            let mut val = raw_out.clone();
+            if !params.is_empty() || value_uses_param_syntax(&val) {
+                substitute_top_level_params_in_value(&mut val, params, "output")?;
+            }
+            let out: OutputSpec = serde_json::from_value(val)
+                .map_err(|e| DagError::Param(format!("failed to parse [output]: {e}")))?;
+            Some(out)
+        }
+        None => None,
+    };
+
+    Ok((concrete_nodes, concrete_output))
+}
+
+impl GraphIr {
+    fn from_wire(wire: GraphIrWire) -> Result<Self, DagError> {
+        let has_templates = !wire.params.is_empty()
+            || wire.nodes.values().any(value_uses_param_syntax)
+            || wire.output.as_ref().is_some_and(value_uses_param_syntax);
+        let (nodes, output) =
+            resolve_nodes_and_output_with_params(&wire.nodes, wire.output.as_ref(), &wire.params)?;
+        Ok(Self {
+            params: wire.params,
+            subgraphs: wire.subgraphs,
+            nodes,
+            output,
+            base_dir: None,
+            sandbox_root: None,
+            raw_nodes: has_templates.then_some(wire.nodes),
+            raw_output: if has_templates { wire.output } else { None },
+        })
+    }
+
+    pub fn from_toml_str(src: &str) -> Result<Self, DagError> {
+        let wire: GraphIrWire = toml::from_str(src)?;
+        Self::from_wire(wire)
+    }
+
+    pub fn from_json_str(src: &str) -> Result<Self, DagError> {
+        let wire: GraphIrWire = serde_json::from_str(src)?;
+        Self::from_wire(wire)
+    }
+
+    /// Auto-detects JSON (starts with `{`) vs TOML and parses the Graph IR.
+    pub fn parse_auto(src: &str) -> Result<Self, DagError> {
+        if src.trim_start().starts_with('{') {
+            Self::from_json_str(src)
+        } else {
+            Self::from_toml_str(src)
+        }
+    }
+
+    /// Reads a `.toml` or `.json` Graph IR from disk and records its parent directory for relative `subgraph` paths.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, DagError> {
+        let p = path.as_ref();
+        let src = read_bounded_graph_file(p)?;
+        let mut ir = Self::parse_auto(&src)?;
+        ir.base_dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        Ok(ir)
+    }
+
+    pub fn with_base_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.base_dir = Some(dir.into());
+        self
+    }
+
+    pub fn set_sandbox_root(&mut self, root: impl Into<PathBuf>) {
+        self.sandbox_root = Some(root.into());
+    }
+
+    /// Returns a resolved [`GraphIr`] with top-level `[params]` overridden by `overrides`.
+    /// Rejects undeclared parameter keys with a list of declared `[params]` and nearest-match hint.
+    pub fn with_params<'a>(
+        &'a self,
+        overrides: &BTreeMap<String, Value>,
+    ) -> Result<Cow<'a, GraphIr>, DagError> {
+        if overrides.is_empty() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let mut cloned = self.clone();
+        cloned.set_params(overrides)?;
+        Ok(Cow::Owned(cloned))
+    }
+
+    /// Mutates declared top-level `[params]` in place and re-resolves concrete node definitions.
+    pub fn set_params(&mut self, overrides: &BTreeMap<String, Value>) -> Result<(), DagError> {
+        if overrides.is_empty() {
+            return Ok(());
+        }
+        let declared: Vec<&str> = self.params.keys().map(String::as_str).collect();
+        for k in overrides.keys() {
+            if !self.params.contains_key(k) {
+                return Err(DagError::Param(format_missing_key(
+                    "declared top-level [params] key",
+                    k,
+                    &declared,
+                )));
+            }
+        }
+        for (k, v) in overrides {
+            self.params.insert(k.clone(), v.clone());
+        }
+
+        if let Some(raw_nodes) = &self.raw_nodes {
+            let (nodes, resolved_output) = resolve_nodes_and_output_with_params(
+                raw_nodes,
+                self.raw_output.as_ref(),
+                &self.params,
+            )?;
+            self.nodes = nodes;
+            if let Some(out) = resolved_output {
+                self.output = Some(out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Inserts or replaces a node in both concrete `nodes` and the underlying parameterized template (if active).
+    pub fn upsert_node_value(
+        &mut self,
+        name: impl Into<String>,
+        raw_node: Value,
+    ) -> Result<(), DagError> {
+        let name = name.into();
+        let mut val = raw_node.clone();
+        if !self.params.is_empty() || value_uses_param_syntax(&val) {
+            substitute_top_level_params_in_value(&mut val, &self.params, &name)?;
+            let raw_map = self.raw_nodes.get_or_insert_with(|| {
+                self.nodes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), serde_json::to_value(v).unwrap_or(Value::Null)))
+                    .collect()
+            });
+            raw_map.insert(name.clone(), raw_node);
+        } else if let Some(raw_map) = &mut self.raw_nodes {
+            raw_map.insert(name.clone(), raw_node);
+        }
+
+        let node_def: NodeDef = serde_json::from_value(val)
+            .map_err(|e| DagError::Param(format!("failed to parse node '{name}': {e}")))?;
+        self.nodes.insert(name, node_def);
+        Ok(())
+    }
+
+    /// Removes a node from both concrete `nodes` and the underlying parameterized template.
+    pub fn remove_node(&mut self, name: &str) -> bool {
+        if let Some(raw_map) = &mut self.raw_nodes {
+            raw_map.remove(name);
+        }
+        self.nodes.remove(name).is_some()
+    }
+
+    /// Updates `[output]` in both concrete `output` and template `raw_output`.
+    pub fn set_output_spec(&mut self, out: OutputSpec) {
+        if let Ok(raw_val) = serde_json::to_value(&out) {
+            let uses_params = value_uses_param_syntax(&raw_val);
+            if self.raw_output.is_some() || self.raw_nodes.is_some() || uses_params {
+                if uses_params && self.raw_nodes.is_none() {
+                    self.raw_nodes = Some(
+                        self.nodes
+                            .iter()
+                            .map(|(k, v)| {
+                                (k.clone(), serde_json::to_value(v).unwrap_or(Value::Null))
+                            })
+                            .collect(),
+                    );
+                }
+                self.raw_output = Some(raw_val.clone());
+            }
+            if uses_params && !self.params.is_empty() {
+                let mut resolved_val = raw_val;
+                if substitute_top_level_params_in_value(&mut resolved_val, &self.params, "output")
+                    .is_ok()
+                    && let Ok(resolved_out) = serde_json::from_value::<OutputSpec>(resolved_val)
+                {
+                    self.output = Some(resolved_out);
+                    return;
+                }
+            }
+        }
+        self.output = Some(out);
+    }
+
+    pub fn has_subgraph_calls(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|n| matches!(n.params, OperatorParams::Subgraph(_)))
+    }
+
+    /// Recursively expands all `op = "subgraph"` macro calls into flat namespaced SSA nodes
+    /// (`<call_node>__<inner_node>`, with the subgraph's output node bound directly to `<call_node>`),
+    /// enabling granular per-inner-node content-addressed caching across incremental parameter tweaks.
+    pub fn expand_subgraphs(&self) -> Result<Cow<'_, GraphIr>, DagError> {
+        let needs_import_resolve = (self.base_dir.is_some() || self.sandbox_root.is_some())
+            && self
+                .nodes
+                .values()
+                .any(|n| matches!(n.params, OperatorParams::ImportGlb(_)));
+        if !self.has_subgraph_calls() && !needs_import_resolve {
+            return Ok(Cow::Borrowed(self));
+        }
+
+        let mut expanded_nodes = BTreeMap::new();
+        let mut expansion_steps = 0usize;
+        let ctx = ExpandCtx {
+            inline_subgraphs: &self.subgraphs,
+            base_dir: self.base_dir.as_deref(),
+            sandbox_root: self.sandbox_root.as_deref(),
+        };
+        for (node_name, node_def) in &self.nodes {
+            expand_node_into(
+                node_name,
+                node_name,
+                node_def,
+                &ctx,
+                0,
+                &mut expansion_steps,
+                &mut Vec::new(),
+                &mut expanded_nodes,
+            )?;
+        }
+
+        Ok(Cow::Owned(GraphIr {
+            params: self.params.clone(),
+            subgraphs: BTreeMap::new(),
+            nodes: expanded_nodes,
+            output: self.output.clone(),
+            base_dir: self.base_dir.clone(),
+            sandbox_root: self.sandbox_root.clone(),
+            raw_nodes: None,
+            raw_output: None,
+        }))
+    }
+
+    /// Validates all node references and returns a deterministic topological ordering of all nodes.
+    pub fn topological_order(&self) -> Result<Vec<String>, DagError> {
+        if self.nodes.is_empty() {
+            return Err(DagError::EmptyGraph);
+        }
+
+        let available: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
+        for (name, def) in &self.nodes {
+            for inp in &def.inputs {
+                if !self.nodes.contains_key(inp) {
+                    return Err(DagError::UnknownInputNode {
+                        node: name.clone(),
+                        missing_input: format_missing_key("input node", inp, &available),
+                    });
+                }
+            }
+        }
+
+        if let Some(out) = &self.output
+            && !self.nodes.contains_key(&out.target)
+        {
+            return Err(DagError::UnknownTargetNode(format_missing_key(
+                "target node",
+                &out.target,
+                &available,
+            )));
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum VisitState {
+            Visiting,
+            Visited,
+        }
+        enum TopoStep<'a> {
+            Enter(&'a str),
+            Exit(&'a str),
+        }
+
+        let mut state: BTreeMap<&str, VisitState> = BTreeMap::new();
+        let mut active_path: Vec<&str> = Vec::new();
+        let mut order: Vec<String> = Vec::with_capacity(self.nodes.len());
+        let mut dfs_stack: Vec<TopoStep<'_>> = Vec::new();
+
+        for name in self.nodes.keys().rev() {
+            dfs_stack.push(TopoStep::Enter(name.as_str()));
+        }
+
+        while let Some(step) = dfs_stack.pop() {
+            match step {
+                TopoStep::Exit(node) => {
+                    active_path.pop();
+                    state.insert(node, VisitState::Visited);
+                    order.push(node.to_string());
+                }
+                TopoStep::Enter(node) => match state.get(node).copied() {
+                    Some(VisitState::Visited) => {}
+                    Some(VisitState::Visiting) => {
+                        let pos = active_path.iter().position(|&n| n == node).unwrap_or(0);
+                        let mut cycle: Vec<&str> = active_path[pos..].to_vec();
+                        cycle.push(node);
+                        return Err(DagError::CycleDetected(cycle.join(" -> ")));
+                    }
+                    None => {
+                        state.insert(node, VisitState::Visiting);
+                        active_path.push(node);
+                        dfs_stack.push(TopoStep::Exit(node));
+                        let def = &self.nodes[node];
+                        for inp in def.inputs.iter().rev() {
+                            dfs_stack.push(TopoStep::Enter(inp.as_str()));
+                        }
+                    }
+                },
+            }
+        }
+
+        Ok(order)
+    }
+
+    /// Returns the minimal ancestor subgraph in topological order required to evaluate `target`.
+    pub fn ancestor_topological_order(&self, target: &str) -> Result<Vec<String>, DagError> {
+        let full = self.topological_order()?;
+        if !self.nodes.contains_key(target) {
+            return Err(DagError::UnknownTargetNode(target.to_string()));
+        }
+
+        let mut needed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut work = vec![target];
+        while let Some(curr) = work.pop() {
+            if needed.insert(curr) {
+                for inp in &self.nodes[curr].inputs {
+                    work.push(inp.as_str());
+                }
+            }
+        }
+
+        Ok(full
+            .into_iter()
+            .filter(|n| needed.contains(n.as_str()))
+            .collect())
+    }
+}
+
+fn normalize_lexical_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(pre) => out.push(pre.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+fn join_within_sandbox_lexical(anchor: &Path, rel: &Path, canon_root: &Path) -> Option<PathBuf> {
+    let mut curr = anchor.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => curr.push(seg),
+            Component::ParentDir => {
+                if curr == canon_root || !curr.starts_with(canon_root) {
+                    return None;
+                }
+                if !curr.pop() || !curr.starts_with(canon_root) {
+                    return None;
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => return None,
+        }
+    }
+    curr.starts_with(canon_root).then_some(curr)
+}
+
+fn resolve_existing_file_with_sandbox(
+    raw_path: &str,
+    base_dir: Option<&Path>,
+    sandbox_root: Option<&Path>,
+    node_ctx: &str,
+    allowed_exts: &[&str],
+) -> Result<PathBuf, DagError> {
+    if raw_path.trim().is_empty() || raw_path.contains('\0') {
+        return Err(DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: "invalid empty or NUL-containing file path".to_string(),
+        });
+    }
+    let candidate = Path::new(raw_path);
+    let Some(root) = sandbox_root else {
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else if let Some(dir) = base_dir {
+            dir.join(candidate)
+        } else {
+            candidate.to_path_buf()
+        };
+        return Ok(resolved);
+    };
+
+    let canon_root = fs::canonicalize(root).map_err(|source| DagError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    let lex_root = normalize_lexical_path(root);
+
+    let resolved = if candidate.is_absolute() {
+        let lex_cand = normalize_lexical_path(candidate);
+        if !lex_cand.starts_with(&canon_root) && !lex_cand.starts_with(&lex_root) {
+            return Err(DagError::Subgraph {
+                node: node_ctx.to_string(),
+                message: format!("path '{}' escapes sandbox root", candidate.display()),
+            });
+        }
+        lex_cand
+    } else if let Some(dir) = base_dir {
+        let canon_dir = fs::canonicalize(dir).map_err(|source| DagError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        if !canon_dir.starts_with(&canon_root) {
+            return Err(DagError::Subgraph {
+                node: node_ctx.to_string(),
+                message: "base directory escapes sandbox root".to_string(),
+            });
+        }
+        let Some(from_dir) = join_within_sandbox_lexical(&canon_dir, candidate, &canon_root) else {
+            return Err(DagError::Subgraph {
+                node: node_ctx.to_string(),
+                message: format!("path '{}' escapes sandbox root", candidate.display()),
+            });
+        };
+        if from_dir.exists() {
+            from_dir
+        } else if let Some(from_root) =
+            join_within_sandbox_lexical(&canon_root, candidate, &canon_root)
+        {
+            from_root
+        } else {
+            from_dir
+        }
+    } else {
+        let Some(from_root) = join_within_sandbox_lexical(&canon_root, candidate, &canon_root)
+        else {
+            return Err(DagError::Subgraph {
+                node: node_ctx.to_string(),
+                message: format!("path '{}' escapes sandbox root", candidate.display()),
+            });
+        };
+        from_root
+    };
+
+    let canon_file = fs::canonicalize(&resolved).map_err(|source| DagError::Io {
+        path: candidate.to_path_buf(),
+        source,
+    })?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: format!("path '{}' escapes sandbox root", candidate.display()),
+        });
+    }
+    if !allowed_exts.is_empty() {
+        let ok_ext = canon_file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
+        if !ok_ext {
+            return Err(DagError::Subgraph {
+                node: node_ctx.to_string(),
+                message: format!(
+                    "file extension not allowed in sandbox (expected {:?})",
+                    allowed_exts
+                ),
+            });
+        }
+    }
+    Ok(canon_file)
+}
+
+#[derive(Clone, Copy)]
+struct ExpandCtx<'a> {
+    inline_subgraphs: &'a BTreeMap<String, SubgraphDef>,
+    base_dir: Option<&'a Path>,
+    sandbox_root: Option<&'a Path>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_node_into(
+    output_name: &str,
+    ns_prefix: &str,
+    node_def: &NodeDef,
+    ctx: &ExpandCtx<'_>,
+    depth: usize,
+    expansion_steps: &mut usize,
+    active_stack: &mut Vec<String>,
+    out_nodes: &mut BTreeMap<String, NodeDef>,
+) -> Result<(), DagError> {
+    let ExpandCtx {
+        inline_subgraphs,
+        base_dir,
+        sandbox_root,
+    } = *ctx;
+    const MAX_EXPANDED_NODES: usize = 20_000;
+    const MAX_EXPANSION_STEPS: usize = 40_000;
+    *expansion_steps = expansion_steps.saturating_add(1);
+    if *expansion_steps > MAX_EXPANSION_STEPS || out_nodes.len() >= MAX_EXPANDED_NODES {
+        return Err(DagError::Subgraph {
+            node: output_name.to_string(),
+            message: format!(
+                "expanded graph exceeds maximum node count limit ({MAX_EXPANDED_NODES})"
+            ),
+        });
+    }
+    let OperatorParams::Subgraph(call) = &node_def.params else {
+        let mut resolved_def = node_def.clone();
+        if let OperatorParams::ImportGlb(ref mut glb) = resolved_def.params {
+            if sandbox_root.is_some() {
+                let safe_path = resolve_existing_file_with_sandbox(
+                    &glb.path,
+                    base_dir,
+                    sandbox_root,
+                    output_name,
+                    &["glb", "gltf"],
+                )?;
+                glb.path = safe_path.to_string_lossy().into_owned();
+            } else if let Some(dir) = base_dir
+                && Path::new(&glb.path).is_relative()
+            {
+                glb.path = dir.join(&glb.path).to_string_lossy().into_owned();
+            }
+        }
+        if out_nodes.contains_key(output_name) {
+            return Err(DagError::Subgraph {
+                node: output_name.to_string(),
+                message: format!(
+                    "expanded node name collision on '{output_name}' (avoid conflicting '__' subgraph prefixes)"
+                ),
+            });
+        }
+        out_nodes.insert(output_name.to_string(), resolved_def);
+        return Ok(());
+    };
+
+    if depth >= MAX_SUBGRAPH_DEPTH {
+        return Err(DagError::Subgraph {
+            node: output_name.to_string(),
+            message: format!("exceeded maximum subgraph nesting depth ({MAX_SUBGRAPH_DEPTH})"),
+        });
+    }
+
+    let (sub_def, sub_id, next_base_dir) =
+        resolve_subgraph_def(output_name, call, inline_subgraphs, base_dir, sandbox_root)?;
+
+    if active_stack.contains(&sub_id) {
+        let mut chain = active_stack.clone();
+        chain.push(sub_id);
+        return Err(DagError::Subgraph {
+            node: output_name.to_string(),
+            message: format!("recursive subgraph cycle detected: {}", chain.join(" -> ")),
+        });
+    }
+
+    if sub_def.nodes.is_empty() {
+        return Err(DagError::Subgraph {
+            node: output_name.to_string(),
+            message: format!("subgraph '{sub_id}' contains no nodes"),
+        });
+    }
+    if !sub_def.nodes.contains_key(&sub_def.output.target) {
+        return Err(DagError::Subgraph {
+            node: output_name.to_string(),
+            message: format!(
+                "subgraph '{sub_id}' output target '{}' does not exist in its nodes",
+                sub_def.output.target
+            ),
+        });
+    }
+
+    // Validate input ports count & build port lookup map
+    let mut port_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(ports) = &sub_def.input_ports {
+        if node_def.inputs.len() != ports.len() {
+            return Err(DagError::Subgraph {
+                node: output_name.to_string(),
+                message: format!(
+                    "subgraph '{sub_id}' expects {} input(s) {:?}, got {}",
+                    ports.len(),
+                    ports,
+                    node_def.inputs.len()
+                ),
+            });
+        }
+        for (idx, pname) in ports.iter().enumerate() {
+            let clean = pname.trim_start_matches('$');
+            port_map.insert(clean.to_string(), node_def.inputs[idx].clone());
+            port_map.insert(idx.to_string(), node_def.inputs[idx].clone());
+        }
+    } else {
+        for (idx, caller_inp) in node_def.inputs.iter().enumerate() {
+            port_map.insert(idx.to_string(), caller_inp.clone());
+        }
+        if node_def.inputs.len() == 1 {
+            port_map.insert("in".to_string(), node_def.inputs[0].clone());
+        }
+    }
+
+    // Merge declared default params with caller's overrides (strictly rejecting undeclared arg names!)
+    let mut effective_params = sub_def.params.clone();
+    for (arg_k, arg_v) in &call.args {
+        if !effective_params.contains_key(arg_k) {
+            let valid: Vec<&str> = effective_params.keys().map(String::as_str).collect();
+            return Err(DagError::Subgraph {
+                node: output_name.to_string(),
+                message: format!(
+                    "unknown argument '{arg_k}' passed to subgraph '{sub_id}' (declared params: {valid:?})"
+                ),
+            });
+        }
+        effective_params.insert(arg_k.clone(), arg_v.clone());
+    }
+
+    // Combine parent inline subgraphs with any module-local inline subgraphs
+    let mut child_subgraphs = inline_subgraphs.clone();
+    for (k, v) in &sub_def.subgraphs {
+        child_subgraphs.insert(k.clone(), v.clone());
+    }
+
+    let target_inner = sub_def.output.target.as_str();
+    let map_inner_output_name = |inner: &str| -> String {
+        if inner == target_inner {
+            output_name.to_string()
+        } else {
+            format!("{ns_prefix}__{inner}")
+        }
+    };
+
+    active_stack.push(sub_id.clone());
+
+    for (inner_name, raw_node_val) in &sub_def.nodes {
+        let expanded_name = map_inner_output_name(inner_name);
+        let child_ns_prefix = format!("{ns_prefix}__{inner_name}");
+        let mut obj = raw_node_val
+            .as_object()
+            .cloned()
+            .ok_or_else(|| DagError::Subgraph {
+                node: expanded_name.clone(),
+                message: format!(
+                    "inner node '{inner_name}' in subgraph '{sub_id}' must be a table/object"
+                ),
+            })?;
+
+        // Extract and rewrite `"inputs"` separately so `$in` / `$0` ports never collide with params
+        let raw_inputs = obj.remove("inputs");
+        let mut rewritten_inputs: Vec<String> = Vec::new();
+        if let Some(inp_val) = raw_inputs {
+            let arr = inp_val.as_array().ok_or_else(|| DagError::Subgraph {
+                node: expanded_name.clone(),
+                message: "'inputs' must be an array of strings".to_string(),
+            })?;
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| DagError::Subgraph {
+                    node: expanded_name.clone(),
+                    message: "'inputs' entries must be strings".to_string(),
+                })?;
+                if let Some(port_key) = parse_dollar_token(s) {
+                    let bound = port_map.get(port_key).ok_or_else(|| DagError::Subgraph {
+                        node: expanded_name.clone(),
+                        message: format!(
+                            "unbound subgraph input port '{s}' in '{sub_id}' (available ports: {:?})",
+                            port_map.keys().collect::<Vec<_>>()
+                        ),
+                    })?;
+                    rewritten_inputs.push(bound.clone());
+                } else if sub_def.nodes.contains_key(s) {
+                    rewritten_inputs.push(map_inner_output_name(s));
+                } else {
+                    return Err(DagError::Subgraph {
+                        node: expanded_name,
+                        message: format!(
+                            "inner node '{inner_name}' references unknown sibling or port '{s}' in subgraph '{sub_id}'"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // Substitute `$param` and `${param}` across all parameter fields
+        let mut substituted_val = Value::Object(obj);
+        substitute_params_in_value(
+            &mut substituted_val,
+            &effective_params,
+            &expanded_name,
+            &sub_id,
+        )?;
+        if let Some(map) = substituted_val.as_object_mut() {
+            map.insert(
+                "inputs".to_string(),
+                Value::Array(rewritten_inputs.into_iter().map(Value::String).collect()),
+            );
+        }
+
+        let concrete_def: NodeDef =
+            serde_json::from_value(substituted_val).map_err(|e| DagError::Subgraph {
+                node: expanded_name.clone(),
+                message: format!(
+                    "failed to deserialize expanded node '{inner_name}' in '{sub_id}': {e}"
+                ),
+            })?;
+
+        let child_ctx = ExpandCtx {
+            inline_subgraphs: &child_subgraphs,
+            base_dir: next_base_dir.as_deref().or(base_dir),
+            sandbox_root,
+        };
+        expand_node_into(
+            &expanded_name,
+            &child_ns_prefix,
+            &concrete_def,
+            &child_ctx,
+            depth + 1,
+            expansion_steps,
+            active_stack,
+            out_nodes,
+        )?;
+    }
+
+    active_stack.pop();
+    Ok(())
+}
+
+fn resolve_subgraph_def(
+    call_name: &str,
+    call: &SubgraphParams,
+    inline_subgraphs: &BTreeMap<String, SubgraphDef>,
+    base_dir: Option<&Path>,
+    sandbox_root: Option<&Path>,
+) -> Result<(SubgraphDef, String, Option<PathBuf>), DagError> {
+    match (&call.subgraph, &call.path) {
+        (Some(inline_name), None) => {
+            let def =
+                inline_subgraphs
+                    .get(inline_name)
+                    .cloned()
+                    .ok_or_else(|| DagError::Subgraph {
+                        node: call_name.to_string(),
+                        message: format!(
+                            "inline subgraph '{inline_name}' is not defined in [subgraphs]"
+                        ),
+                    })?;
+            Ok((def, format!("inline:{inline_name}"), None))
+        }
+        (None, Some(raw_path)) => {
+            let resolved = resolve_existing_file_with_sandbox(
+                raw_path,
+                base_dir,
+                sandbox_root,
+                call_name,
+                &["toml", "json"],
+            )?;
+            let canonical_id = fs::canonicalize(&resolved)
+                .unwrap_or_else(|_| resolved.clone())
+                .to_string_lossy()
+                .into_owned();
+            let src = read_bounded_graph_file(&resolved)?;
+            let def = SubgraphDef::parse_auto(&src)?;
+            let next_dir = resolved
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            Ok((def, format!("file:{canonical_id}"), next_dir))
+        }
+        (Some(_), Some(_)) => Err(DagError::Subgraph {
+            node: call_name.to_string(),
+            message: "specify either 'subgraph' (inline) or 'path' (external file), not both"
+                .to_string(),
+        }),
+        (None, None) => Err(DagError::Subgraph {
+            node: call_name.to_string(),
+            message: "subgraph node requires either 'subgraph = \"<name>\"' or 'path = \"<file>\"'"
+                .to_string(),
+        }),
+    }
+}
+
+fn parse_eval_token(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix("$eval(")
+        .and_then(|rest| rest.strip_suffix(')'))
+}
+
+fn parse_dollar_token(s: &str) -> Option<&str> {
+    if let Some(inner) = s.strip_prefix("${").and_then(|r| r.strip_suffix('}'))
+        && !inner.is_empty()
+        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Some(inner);
+    }
+    if let Some(rest) = s.strip_prefix('$')
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Some(rest);
+    }
+    None
+}
+
+fn format_value_for_string_interp(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Null => "null".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn substitute_value_params<F, G, E>(
+    val: &mut Value,
+    params: &BTreeMap<String, Value>,
+    on_missing: &F,
+    on_overflow: &G,
+    on_eval_err: &E,
+) -> Result<(), DagError>
+where
+    F: Fn(&str, bool) -> DagError,
+    G: Fn(usize) -> DagError,
+    E: Fn(&str, String) -> DagError,
+{
+    match val {
+        Value::String(s) => {
+            if let Some(expr_inner) = parse_eval_token(s) {
+                let evaluated = polyinvoker_ops::eval_param_expr(expr_inner, params)
+                    .map_err(|err| on_eval_err(expr_inner, err.to_string()))?;
+                *val = evaluated;
+                return Ok(());
+            }
+
+            if let Some(exact_key) = parse_dollar_token(s) {
+                let replacement = params
+                    .get(exact_key)
+                    .ok_or_else(|| on_missing(exact_key, false))?;
+                *val = replacement.clone();
+                return Ok(());
+            }
+
+            if s.contains("${") {
+                let mut out = String::with_capacity(s.len().min(MAX_INTERPOLATED_STRING_BYTES));
+                let mut push_checked = |chunk: &str| -> Result<(), DagError> {
+                    if out.len().saturating_add(chunk.len()) > MAX_INTERPOLATED_STRING_BYTES {
+                        return Err(on_overflow(MAX_INTERPOLATED_STRING_BYTES));
+                    }
+                    out.push_str(chunk);
+                    Ok(())
+                };
+                let mut rest = s.as_str();
+                while let Some(start) = rest.find("${") {
+                    push_checked(&rest[..start])?;
+                    let after = &rest[start + 2..];
+                    let Some(end) = after.find('}') else {
+                        push_checked(&rest[start..])?;
+                        rest = "";
+                        break;
+                    };
+                    let var_name = &after[..end];
+                    let pval = params
+                        .get(var_name)
+                        .ok_or_else(|| on_missing(var_name, true))?;
+                    if let Value::String(ps) = pval {
+                        push_checked(ps)?;
+                    } else {
+                        let formatted = format_value_for_string_interp(pval);
+                        push_checked(&formatted)?;
+                    }
+                    rest = &after[end + 1..];
+                }
+                push_checked(rest)?;
+                *s = out;
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_value_params(item, params, on_missing, on_overflow, on_eval_err)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                substitute_value_params(v, params, on_missing, on_overflow, on_eval_err)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn substitute_params_in_value(
+    val: &mut Value,
+    params: &BTreeMap<String, Value>,
+    node_ctx: &str,
+    sub_id: &str,
+) -> Result<(), DagError> {
+    substitute_value_params(
+        val,
+        params,
+        &|missing, is_interp| DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: if is_interp {
+                format!("undeclared parameter '${{{missing}}}' interpolated in subgraph '{sub_id}'")
+            } else {
+                format!("undeclared parameter '${missing}' referenced in subgraph '{sub_id}'")
+            },
+        },
+        &|limit| DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: format!(
+                "interpolated parameter string exceeds maximum size limit ({limit} bytes) in subgraph '{sub_id}'"
+            ),
+        },
+        &|expr, err| DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: format!("failed to evaluate $eval({expr}) in subgraph '{sub_id}': {err}"),
+        },
+    )
+}
+
+fn substitute_top_level_params_in_value(
+    val: &mut Value,
+    params: &BTreeMap<String, Value>,
+    ctx_name: &str,
+) -> Result<(), DagError> {
+    let declared: Vec<&str> = params.keys().map(String::as_str).collect();
+    substitute_value_params(
+        val,
+        params,
+        &|missing, is_interp| {
+            let kind = if is_interp {
+                "interpolated top-level parameter"
+            } else {
+                "declared top-level parameter"
+            };
+            DagError::Param(format!(
+                "in '{ctx_name}': {}",
+                format_missing_key(kind, missing, &declared)
+            ))
+        },
+        &|limit| {
+            DagError::Param(format!(
+                "in '{ctx_name}': interpolated parameter string exceeds maximum size limit ({limit} bytes)"
+            ))
+        },
+        &|expr, err| {
+            DagError::Param(format!(
+                "in '{ctx_name}': failed to evaluate $eval({expr}): {err}"
+            ))
+        },
+    )
+}
