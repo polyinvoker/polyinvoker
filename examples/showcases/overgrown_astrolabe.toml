@@ -983,15 +983,20 @@ angle_deg = 360.0
 caps = false
 crease_angle_deg = 30.0
 
-[nodes.colure_ring_a]
+[nodes.colure_ring_vert]
 op = "transform"
 inputs = ["colure_ring_flat"]
-rotate_deg = [90.0, 45.0, 0.0]
+rotate_deg = [90.0, 0.0, 0.0]
+
+[nodes.colure_ring_a]
+op = "transform"
+inputs = ["colure_ring_vert"]
+rotate_deg = [0.0, 45.0, 0.0]
 
 [nodes.colure_ring_b]
 op = "transform"
-inputs = ["colure_ring_flat"]
-rotate_deg = [90.0, -45.0, 0.0]
+inputs = ["colure_ring_vert"]
+rotate_deg = [0.0, -45.0, 0.0]
 
 # Inner Astrolabe Rete Ring (R = 0.39) with 6 inward celestial star pointers
 [nodes.rete_section]

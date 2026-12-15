@@ -34,11 +34,29 @@ impl RenderColorMode {
     }
 }
 
+/// Multi-view contact-sheet layout preset for [`render_quad_sheet_png`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderViewPreset {
+    /// Standard `2x2` architectural/orthographic sheet (`F`, `R`, `T`, `ISO`).
+    #[default]
+    Quad,
+    /// `2x2` `360°` 4-corner isometric turntable (`NE`, `NW`, `SW`, `SE`) eliminating rear/left blind spots in 1 image.
+    Turntable,
+    /// `3x2` 6-view all-around blueprint (`F`, `B`, `T` over `L`, `R`, `ISO`).
+    #[serde(alias = "all_around")]
+    Orbit6,
+    /// `2x2` multi-mode diagnostic sheet (`ISO CLAY`, `REAR CLAY`, `ISO NORM`, `ISO MAT`/`UV`) in a single render pass.
+    #[serde(alias = "clay_ab")]
+    Diagnostic,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
-    /// Total output square resolution in pixels (default `768` -> four `384x384` tiles).
+    /// Output resolution in pixels (default `768` -> `384x384` tiles; `orbit6` emits `3x2` tiles at `1.5 * size x size`).
     pub size: u32,
     pub color_mode: RenderColorMode,
+    pub view_preset: RenderViewPreset,
     pub outlines: bool,
     pub show_grid: bool,
     /// Optional 3D world-space section/framing box `[min, max]` for close-up inspection (clips occluding geometry outside box).
@@ -52,6 +70,7 @@ impl Default for RenderOptions {
         Self {
             size: 768,
             color_mode: RenderColorMode::Material,
+            view_preset: RenderViewPreset::Quad,
             outlines: true,
             show_grid: true,
             focus_bounds: None,
@@ -89,7 +108,14 @@ fn material_palette_rgb(name: &str) -> Vec3 {
         "concrete" => Vec3::new(0.67, 0.68, 0.70),
         "concrete_floor" => Vec3::new(0.50, 0.53, 0.57),
         "brick" => Vec3::new(0.74, 0.35, 0.27),
-        "plaster" => Vec3::new(0.84, 0.81, 0.74),
+        "plaster"
+        | "white_model"
+        | "white_clay"
+        | "sculpt_clay"
+        | "alabaster"
+        | "gypsum"
+        | "porcelain"
+        | "chalk" => Vec3::new(0.84, 0.82, 0.77),
         "tile" => Vec3::new(0.54, 0.71, 0.73),
         "asphalt" => Vec3::new(0.30, 0.32, 0.35),
         "rust" => Vec3::new(0.66, 0.35, 0.21),
@@ -484,47 +510,146 @@ struct ViewBasis {
     up: Vec3,
     forward_towards_cam: Vec3,
     is_ortho_axis: bool,
+    mode_override: Option<RenderColorMode>,
 }
 
-fn build_views() -> [ViewBasis; 4] {
-    let iso_fwd = Vec3::new(1.0, 0.76, 1.0).normalize();
-    let iso_right = Vec3::Y.cross(iso_fwd).normalize();
-    let iso_up = iso_fwd.cross(iso_right).normalize();
+fn make_iso_basis(
+    label: &'static str,
+    dir: Vec3,
+    mode_override: Option<RenderColorMode>,
+) -> ViewBasis {
+    let fwd = dir.normalize();
+    let right = Vec3::Y.cross(fwd).normalize();
+    let up = fwd.cross(right).normalize();
+    ViewBasis {
+        label,
+        right,
+        up,
+        forward_towards_cam: fwd,
+        is_ortho_axis: false,
+        mode_override,
+    }
+}
 
-    [
-        // Top-Left: Front (+Z camera looking toward -Z: +X right, +Y up)
-        ViewBasis {
-            label: "F",
-            right: Vec3::X,
-            up: Vec3::Y,
-            forward_towards_cam: Vec3::Z,
-            is_ortho_axis: true,
-        },
-        // Top-Right: Right (+X camera looking toward -X: -Z right, +Y up)
-        ViewBasis {
-            label: "R",
-            right: Vec3::NEG_Z,
-            up: Vec3::Y,
-            forward_towards_cam: Vec3::X,
-            is_ortho_axis: true,
-        },
-        // Bottom-Left: Top (+Y camera looking toward -Y: +X right, -Z up so +Z points down)
-        ViewBasis {
-            label: "T",
-            right: Vec3::X,
-            up: Vec3::NEG_Z,
-            forward_towards_cam: Vec3::Y,
-            is_ortho_axis: true,
-        },
-        // Bottom-Right: Isometric 3/4 view
-        ViewBasis {
-            label: "ISO",
-            right: iso_right,
-            up: iso_up,
-            forward_towards_cam: iso_fwd,
-            is_ortho_axis: false,
-        },
-    ]
+fn build_views_for_preset(
+    preset: RenderViewPreset,
+    base_mode: RenderColorMode,
+) -> (usize, usize, Vec<ViewBasis>) {
+    match preset {
+        RenderViewPreset::Quad => (
+            2,
+            2,
+            vec![
+                ViewBasis {
+                    label: "F",
+                    right: Vec3::X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "R",
+                    right: Vec3::NEG_Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "T",
+                    right: Vec3::X,
+                    up: Vec3::NEG_Z,
+                    forward_towards_cam: Vec3::Y,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                make_iso_basis("ISO", Vec3::new(1.0, 0.76, 1.0), None),
+            ],
+        ),
+        RenderViewPreset::Turntable => (
+            2,
+            2,
+            vec![
+                make_iso_basis("NE", Vec3::new(1.0, 0.70, 1.0), None),
+                make_iso_basis("NW", Vec3::new(-1.0, 0.70, 1.0), None),
+                make_iso_basis("SW", Vec3::new(-1.0, 0.70, -1.0), None),
+                make_iso_basis("SE", Vec3::new(1.0, 0.70, -1.0), None),
+            ],
+        ),
+        RenderViewPreset::Orbit6 => (
+            3,
+            2,
+            vec![
+                ViewBasis {
+                    label: "F",
+                    right: Vec3::X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "B",
+                    right: Vec3::NEG_X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::NEG_Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "T",
+                    right: Vec3::X,
+                    up: Vec3::NEG_Z,
+                    forward_towards_cam: Vec3::Y,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "L",
+                    right: Vec3::Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::NEG_X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "R",
+                    right: Vec3::NEG_Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                make_iso_basis("ISO", Vec3::new(1.0, 0.76, 1.0), None),
+            ],
+        ),
+        RenderViewPreset::Diagnostic => {
+            let fourth_mode = if base_mode == RenderColorMode::UvChecker {
+                RenderColorMode::UvChecker
+            } else {
+                RenderColorMode::Material
+            };
+            (
+                2,
+                2,
+                vec![
+                    make_iso_basis("ISO", Vec3::new(1.0, 0.74, 1.0), Some(RenderColorMode::Clay)),
+                    make_iso_basis(
+                        "REAR",
+                        Vec3::new(-0.92, 0.66, -1.0),
+                        Some(RenderColorMode::Clay),
+                    ),
+                    make_iso_basis(
+                        "ISO",
+                        Vec3::new(1.0, 0.74, 1.0),
+                        Some(RenderColorMode::Normal),
+                    ),
+                    make_iso_basis("ISO", Vec3::new(1.0, 0.74, 1.0), Some(fourth_mode)),
+                ],
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -985,7 +1110,8 @@ fn render_tile(
     options: &RenderOptions,
 ) -> Vec<PixelSample> {
     let [tile_w, tile_h] = tile_size;
-    let bg = if options.color_mode == RenderColorMode::Clay {
+    let tile_mode = view.mode_override.unwrap_or(options.color_mode);
+    let bg = if tile_mode == RenderColorMode::Clay {
         [28u8, 31, 37]
     } else {
         [24u8, 27, 34]
@@ -1008,7 +1134,7 @@ fn render_tile(
             tile_w,
             tile_h,
             view.label,
-            options.color_mode,
+            tile_mode,
             is_focused,
         );
         return buf;
@@ -1044,7 +1170,7 @@ fn render_tile(
             tile_w,
             tile_h,
             view.label,
-            options.color_mode,
+            tile_mode,
             is_focused,
         );
         return buf;
@@ -1219,13 +1345,18 @@ fn render_tile(
             let w1 = vslot.w1;
             let w2 = 1.0 - w0 - w1;
             let mut interp_n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
-            if interp_n.dot(view_fwd_norm) < 0.0 && options.color_mode != RenderColorMode::Normal {
+            if interp_n.dot(view_fwd_norm) < 0.0 && tile_mode != RenderColorMode::Normal {
                 interp_n = -interp_n;
             }
-            let key_shadow = shadow_map.map_or(1.0, |sm| {
-                let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
-                sm.sample(wp, interp_n)
-            });
+            let use_shadow = matches!(tile_mode, RenderColorMode::Clay | RenderColorMode::Material);
+            let key_shadow = if use_shadow {
+                shadow_map.map_or(1.0, |sm| {
+                    let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                    sm.sample(wp, interp_n)
+                })
+            } else {
+                1.0
+            };
             let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
             let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
             let shaded = shade_fragment(
@@ -1243,7 +1374,7 @@ fn render_tile(
                 tri.roughness,
                 tri.has_cd,
                 tri.has_explicit_base_color,
-                options.color_mode,
+                tile_mode,
             );
             let slot = &mut buf[row_off + px];
             slot.depth = vslot.depth;
@@ -1259,7 +1390,7 @@ fn render_tile(
     }
 
     // Matte ground-plane shadow catcher in ISO/T views + Screen-space AO & Signed Curvature Cavity in Clay mode
-    if options.color_mode == RenderColorMode::Clay {
+    if tile_mode == RenderColorMode::Clay {
         if let Some(sm) = shadow_map
             && view.forward_towards_cam.y.abs() > 0.18
             && clip_box.is_none()
@@ -1386,6 +1517,51 @@ fn render_tile(
                 }
             }
         }
+
+        // Edge-aware FXAA-lite smoothing along high-contrast diagonal silhouette steps
+        if tile_w >= 64 && tile_h >= 64 {
+            let post_outline: Vec<[u8; 3]> = buf.iter().map(|p| p.rgb).collect();
+            let luma = |c: [u8; 3]| -> f32 {
+                0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
+            };
+            for y in 1..(tile_h - 1) {
+                for x in 1..(tile_w - 1) {
+                    let idx = y * tile_w + x;
+                    let c_m = post_outline[idx];
+                    let c_n = post_outline[(y - 1) * tile_w + x];
+                    let c_s = post_outline[(y + 1) * tile_w + x];
+                    let c_w = post_outline[y * tile_w + (x - 1)];
+                    let c_e = post_outline[y * tile_w + (x + 1)];
+                    let lm = luma(c_m);
+                    let ln = luma(c_n);
+                    let ls = luma(c_s);
+                    let lw = luma(c_w);
+                    let le = luma(c_e);
+                    let l_min = lm.min(ln).min(ls).min(lw).min(le);
+                    let l_max = lm.max(ln).max(ls).max(lw).max(le);
+                    let range = l_max - l_min;
+                    if range < 36.0 {
+                        continue;
+                    }
+                    // Blend slightly along the dominant tangent direction of the edge
+                    let horiz = (ln + ls - 2.0 * lm).abs();
+                    let vert = (lw + le - 2.0 * lm).abs();
+                    let (nb0, nb1) = if horiz >= vert { (c_w, c_e) } else { (c_n, c_s) };
+                    let blend = 0.24f32;
+                    buf[idx].rgb = [
+                        (f32::from(c_m[0]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[0]) + f32::from(nb1[0])) * blend)
+                            .round() as u8,
+                        (f32::from(c_m[1]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[1]) + f32::from(nb1[1])) * blend)
+                            .round() as u8,
+                        (f32::from(c_m[2]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[2]) + f32::from(nb1[2])) * blend)
+                            .round() as u8,
+                    ];
+                }
+            }
+        }
     }
 
     draw_hud(
@@ -1393,7 +1569,7 @@ fn render_tile(
         tile_w,
         tile_h,
         view.label,
-        options.color_mode,
+        tile_mode,
         is_focused,
     );
     buf
@@ -1520,8 +1696,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [
             0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
         ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
         'I' => [
             0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
         ],
         'L' => [
             0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
@@ -1534,6 +1716,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         'O' => [
             0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
         ],
         'R' => [
             0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
@@ -1550,8 +1738,17 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'V' => [
             0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
         ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
         'Y' => [
             0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
         ],
         '[' => [
             0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
@@ -1735,7 +1932,7 @@ fn clip_segment_2d(a: Vec3, b: Vec3, w: f32, h: f32) -> Option<(Vec3, Vec3)> {
     Some((a + d * t0, a + d * t1))
 }
 
-/// Renders a `2x2` four-view (`F` / `R` / `T` / `ISO`) Z-buffer snapshot of `geo` into PNG bytes.
+/// Renders a multi-view (`quad` `2x2`, `turntable` `2x2`, `orbit6` `3x2`, or `diagnostic` `2x2`) Z-buffer snapshot of `geo` into PNG bytes.
 pub fn render_quad_sheet_png(
     geo: &Geometry,
     options: &RenderOptions,
@@ -1760,11 +1957,14 @@ pub fn render_quad_sheet_png(
     )?;
     let clip_box = resolve_focus_aabb(geo, options)?;
     let bounds = clip_box.or_else(|| geo.compute_bounds());
-    let views = build_views();
-    let shadow_map = if matches!(
-        options.color_mode,
-        RenderColorMode::Clay | RenderColorMode::Material
-    ) {
+    let (grid_cols, grid_rows, views) = build_views_for_preset(options.view_preset, options.color_mode);
+    let any_tile_uses_shadows = views.iter().any(|v| {
+        matches!(
+            v.mode_override.unwrap_or(options.color_mode),
+            RenderColorMode::Clay | RenderColorMode::Material
+        )
+    });
+    let shadow_map = if any_tile_uses_shadows {
         KeyLightShadowMap::build(&tris, bounds, clip_box)
     } else {
         None
@@ -1812,13 +2012,15 @@ pub fn render_quad_sheet_png(
         })
         .collect();
 
-    let mut rgba = vec![255u8; even_size * even_size * 4];
+    let out_w = grid_cols * tile_size;
+    let out_h = grid_rows * tile_size;
+    let mut rgba = vec![255u8; out_w * out_h * 4];
     for (q_idx, tile) in tiles.iter().enumerate() {
-        let qx = (q_idx % 2) * tile_size;
-        let qy = (q_idx / 2) * tile_size;
+        let qx = (q_idx % grid_cols) * tile_size;
+        let qy = (q_idx / grid_cols) * tile_size;
         for ty in 0..tile_size {
             for tx in 0..tile_size {
-                let dst_idx = ((qy + ty) * even_size + (qx + tx)) * 4;
+                let dst_idx = ((qy + ty) * out_w + (qx + tx)) * 4;
                 let rgb = tile[ty * tile_size + tx].rgb;
                 rgba[dst_idx] = rgb[0];
                 rgba[dst_idx + 1] = rgb[1];
@@ -1828,21 +2030,34 @@ pub fn render_quad_sheet_png(
         }
     }
 
-    // Crisp 2px crosshair divider between the 4 viewports
+    // Crisp 2px grid dividers between all viewport tiles
     let div_col = [68u8, 76, 94];
-    let mid = tile_size;
-    for i in 0..even_size {
-        for d in [mid.saturating_sub(1), mid] {
-            let h_idx = (d * even_size + i) * 4;
-            rgba[h_idx..h_idx + 3].copy_from_slice(&div_col);
-            let v_idx = (i * even_size + d) * 4;
-            rgba[v_idx..v_idx + 3].copy_from_slice(&div_col);
+    for r in 1..grid_rows {
+        let mid_y = r * tile_size;
+        for x in 0..out_w {
+            for dy in [mid_y.saturating_sub(1), mid_y] {
+                if dy < out_h {
+                    let h_idx = (dy * out_w + x) * 4;
+                    rgba[h_idx..h_idx + 3].copy_from_slice(&div_col);
+                }
+            }
+        }
+    }
+    for c in 1..grid_cols {
+        let mid_x = c * tile_size;
+        for y in 0..out_h {
+            for dx in [mid_x.saturating_sub(1), mid_x] {
+                if dx < out_w {
+                    let v_idx = (y * out_w + dx) * 4;
+                    rgba[v_idx..v_idx + 3].copy_from_slice(&div_col);
+                }
+            }
         }
     }
 
     let mut png_bytes = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut png_bytes, even_size as u32, even_size as u32);
+        let mut encoder = png::Encoder::new(&mut png_bytes, out_w as u32, out_h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);

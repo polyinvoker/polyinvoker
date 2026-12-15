@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 pub use crate::assertions::eval_single_assertion;
 pub use crate::error::InspectError;
 pub use crate::render::{
-    RenderColorMode, RenderOptions, render_quad_sheet_png, render_quad_sheet_to_file,
+    RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
+    render_quad_sheet_to_file,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1182,6 +1183,19 @@ fn compute_craft_hints(
                 });
             }
         }
+
+        // 3c. Coplanar same-facing overlapping polygon detector (catches visible Z-fighting duplicates!)
+        if poly_count >= 2 && poly_count <= 40_000 {
+            if let Some(z_fight_pairs) = detect_coplanar_z_fighting_faces(geo) {
+                hints.push(CraftHint {
+                    code: "coplanar_overlapping_faces".to_string(),
+                    message: format!(
+                        "detected {z_fight_pairs} coplanar same-facing overlapping polygon pair(s) causing Z-fighting flicker"
+                    ),
+                    suggestion: "Inset or offset overlapping coplanar slabs by >= 1-2 mm, or fuse/boolean-union coplanar shells instead of stacking duplicate faces.".to_string(),
+                });
+            }
+        }
     }
 
     // 4. Instanced prototype checks (collapsed/zero-area prototypes & heavy prototypes)
@@ -1571,6 +1585,244 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
 
 pub fn analyze_topology_health(geo: &Geometry) -> TopologyHealth {
     analyze_topology_health_with_details(geo).0
+}
+
+fn polygon_intersection_area_2d(poly_a: &[Vec2], poly_b: &[Vec2]) -> f32 {
+    if poly_a.len() < 3 || poly_b.len() < 3 {
+        return 0.0;
+    }
+    let clip_convex_tri = |mut subj: Vec<Vec2>, clip: [Vec2; 3]| -> f32 {
+        // Ensure `clip` is CCW in 2D
+        let cross_c = (clip[1] - clip[0]).perp_dot(clip[2] - clip[0]);
+        if cross_c.abs() < 1e-10 {
+            return 0.0;
+        }
+        let tri = if cross_c > 0.0 {
+            clip
+        } else {
+            [clip[0], clip[2], clip[1]]
+        };
+        for e in 0..3 {
+            if subj.len() < 3 {
+                return 0.0;
+            }
+            let c0 = tri[e];
+            let c1 = tri[(e + 1) % 3];
+            let edge = c1 - c0;
+            let mut next = Vec::with_capacity(subj.len() + 1);
+            for k in 0..subj.len() {
+                let s = subj[k];
+                let p = subj[(k + subj.len() - 1) % subj.len()];
+                let ds = edge.perp_dot(s - c0);
+                let dp = edge.perp_dot(p - c0);
+                if ds >= -1e-7 {
+                    if dp < -1e-7 {
+                        let t = dp / (dp - ds);
+                        next.push(p + (s - p) * t);
+                    }
+                    next.push(s);
+                } else if dp >= -1e-7 {
+                    let t = dp / (dp - ds);
+                    next.push(p + (s - p) * t);
+                }
+            }
+            subj = next;
+        }
+        if subj.len() < 3 {
+            return 0.0;
+        }
+        let mut twice_a = 0.0f32;
+        for i in 0..subj.len() {
+            let u = subj[i];
+            let v = subj[(i + 1) % subj.len()];
+            twice_a += u.perp_dot(v);
+        }
+        0.5 * twice_a.abs()
+    };
+
+    let mut total = 0.0f32;
+    for ia in 1..(poly_a.len() - 1) {
+        let ta = vec![poly_a[0], poly_a[ia], poly_a[ia + 1]];
+        for ib in 1..(poly_b.len() - 1) {
+            let tb = [poly_b[0], poly_b[ib], poly_b[ib + 1]];
+            total += clip_convex_tri(ta.clone(), tb);
+        }
+    }
+    total
+}
+
+fn detect_coplanar_z_fighting_faces(geo: &Geometry) -> Option<usize> {
+    struct PlaneFace<'a> {
+        comp_root: usize,
+        pts: &'a [u32],
+        normal: Vec3,
+        centroid: Vec3,
+        min3: Vec3,
+        max3: Vec3,
+        area: f32,
+        diag: f32,
+    }
+
+    let positions = geo.positions();
+    let collider_i32 = geo
+        .get_attrib(AttributeDomain::Primitive, "extra_collider")
+        .and_then(|c| c.as_i32());
+    let collider_f32 = geo
+        .get_attrib(AttributeDomain::Primitive, "extra_collider")
+        .and_then(|c| c.as_f32());
+    let is_collider_prim = |p_idx: usize| -> bool {
+        collider_i32.is_some_and(|v| v.get(p_idx).copied().unwrap_or(0) != 0)
+            || collider_f32.is_some_and(|v| v.get(p_idx).copied().unwrap_or(0.0).abs() > 1e-6)
+    };
+
+    let mut dsu = DisjointSet::new(positions.len());
+    let mut global_min_y = f32::INFINITY;
+    for &p in positions {
+        if p.y.is_finite() {
+            global_min_y = global_min_y.min(p.y);
+        }
+    }
+    for p_idx in 0..geo.prim_count() {
+        if geo.topology.prim_kind(p_idx) != PrimKind::Polygon || is_collider_prim(p_idx) {
+            continue;
+        }
+        let pts = geo.topology.prim_points(p_idx);
+        if pts.len() >= 3 {
+            let p0 = pts[0] as usize;
+            for &pk in &pts[1..] {
+                dsu.union(p0, pk as usize);
+            }
+        }
+    }
+
+    let mut buckets: HashMap<(i32, i32, i32, i32), Vec<PlaneFace<'_>>> = HashMap::new();
+    for p_idx in 0..geo.prim_count() {
+        if geo.topology.prim_kind(p_idx) != PrimKind::Polygon || is_collider_prim(p_idx) {
+            continue;
+        }
+        let pts = geo.topology.prim_points(p_idx);
+        if pts.len() < 3 {
+            continue;
+        }
+        let comp_root = dsu.find(pts[0] as usize);
+        let p0 = positions[pts[0] as usize];
+        let mut newell = Vec3::ZERO;
+        let mut min3 = Vec3::splat(f32::INFINITY);
+        let mut max3 = Vec3::splat(f32::NEG_INFINITY);
+        let mut c_sum = Vec3::ZERO;
+        for i in 0..pts.len() {
+            let pu = positions[pts[i] as usize];
+            let pv = positions[pts[(i + 1) % pts.len()] as usize];
+            newell.x += (pu.y - pv.y) * (pu.z + pv.z);
+            newell.y += (pu.z - pv.z) * (pu.x + pv.x);
+            newell.z += (pu.x - pv.x) * (pu.y + pv.y);
+            min3 = min3.min(pu);
+            max3 = max3.max(pu);
+            c_sum += pu;
+        }
+        let area = 0.5 * newell.length();
+        if !area.is_finite() || area < 4e-4 {
+            continue;
+        }
+        let n = newell / (2.0 * area);
+        let centroid = c_sum / (pts.len() as f32);
+        // Ignore downward-facing ground base caps clipped flush to `global_min_y`
+        if n.y < -0.98 && (centroid.y - global_min_y).abs() < 2e-3 {
+            continue;
+        }
+        let diag = (max3 - min3).length();
+        if diag < 0.02 {
+            continue;
+        }
+        let d = p0.dot(n);
+        let qnx = (n.x * 20.0).round() as i32;
+        let qny = (n.y * 20.0).round() as i32;
+        let qnz = (n.z * 20.0).round() as i32;
+        let qd = (d * 500.0).round() as i32;
+        buckets
+            .entry((qnx, qny, qnz, qd))
+            .or_default()
+            .push(PlaneFace {
+                comp_root,
+                pts,
+                normal: n,
+                centroid,
+                min3,
+                max3,
+                area,
+                diag,
+            });
+    }
+
+    let mut pairs = 0usize;
+    for list in buckets.values() {
+        if list.len() < 2 || list.len() > 256 {
+            continue;
+        }
+        for i in 0..list.len() {
+            let a = &list[i];
+            let up_ref = if a.normal.y.abs() < 0.9 {
+                Vec3::Y
+            } else {
+                Vec3::X
+            };
+            let tu = up_ref.cross(a.normal).normalize_or_zero();
+            let tv = a.normal.cross(tu).normalize_or_zero();
+            let mut poly_a_2d: Option<Vec<Vec2>> = None;
+
+            for b in &list[(i + 1)..] {
+                if a.comp_root == b.comp_root {
+                    continue;
+                }
+                if a.normal.dot(b.normal) < 0.998 {
+                    continue;
+                }
+                if (b.centroid - a.centroid).dot(a.normal).abs() > 1.5e-4 {
+                    continue;
+                }
+                if a.max3.x < b.min3.x - 1e-3
+                    || b.max3.x < a.min3.x - 1e-3
+                    || a.max3.y < b.min3.y - 1e-3
+                    || b.max3.y < a.min3.y - 1e-3
+                    || a.max3.z < b.min3.z - 1e-3
+                    || b.max3.z < a.min3.z - 1e-3
+                {
+                    continue;
+                }
+                let min_diag = a.diag.min(b.diag);
+                if a.centroid.distance(b.centroid) > 0.12 * min_diag {
+                    continue;
+                }
+                let pa = poly_a_2d.get_or_insert_with(|| {
+                    a.pts
+                        .iter()
+                        .map(|&pt| {
+                            let p = positions[pt as usize];
+                            Vec2::new(p.dot(tu), p.dot(tv))
+                        })
+                        .collect()
+                });
+                let pb: Vec<Vec2> = b
+                    .pts
+                    .iter()
+                    .map(|&pt| {
+                        let p = positions[pt as usize];
+                        Vec2::new(p.dot(tu), p.dot(tv))
+                    })
+                    .collect();
+                let inter_area = polygon_intersection_area_2d(pa, &pb);
+                let larger_area = a.area.max(b.area);
+                if inter_area > 0.72 * larger_area {
+                    pairs += 1;
+                    if pairs >= 32 {
+                        return Some(pairs);
+                    }
+                }
+            }
+        }
+    }
+
+    (pairs > 0).then_some(pairs)
 }
 
 /// Builds a [`GeoReport`] for a node's evaluated geometry and optionally evaluates assertions.
@@ -2579,5 +2831,60 @@ mod tests {
             "expected stale_or_inverted_normals hint, got {:?}",
             rep_bad.craft_hints
         );
+
+        // 3. Coplanar same-facing duplicate quads trigger `coplanar_overlapping_faces` Z-fighting hint
+        let dup_quads = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.05, 0.0, 0.05),
+                Vec3::new(0.95, 0.0, 0.05),
+                Vec3::new(0.95, 0.0, 0.95),
+                Vec3::new(0.05, 0.0, 0.95),
+            ],
+            &[vec![0, 3, 2, 1], vec![4, 7, 6, 5]],
+        )
+        .unwrap();
+        let rep_z = inspect_geometry("z_fight", &dup_quads, 0.1, false, &[]).unwrap();
+        assert!(
+            rep_z
+                .craft_hints
+                .iter()
+                .any(|h| h.code == "coplanar_overlapping_faces"),
+            "expected coplanar_overlapping_faces hint, got {:?}",
+            rep_z.craft_hints
+        );
+
+        // 4. Multi-view `Orbit6` (`3x2`) and `Diagnostic` (`2x2`) sheets decode with exact dimensions
+        let orbit6_png = render_quad_sheet_png(
+            &geo,
+            &RenderOptions {
+                size: 256,
+                color_mode: RenderColorMode::Clay,
+                view_preset: RenderViewPreset::Orbit6,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dec6 = png::Decoder::new(std::io::Cursor::new(&orbit6_png));
+        let info6 = dec6.read_info().unwrap();
+        assert_eq!(info6.info().width, 384);
+        assert_eq!(info6.info().height, 256);
+
+        let diag_png = render_quad_sheet_png(
+            &geo,
+            &RenderOptions {
+                size: 256,
+                view_preset: RenderViewPreset::Diagnostic,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let dec_d = png::Decoder::new(std::io::Cursor::new(&diag_png));
+        let info_d = dec_d.read_info().unwrap();
+        assert_eq!(info_d.info().width, 256);
+        assert_eq!(info_d.info().height, 256);
     }
 }

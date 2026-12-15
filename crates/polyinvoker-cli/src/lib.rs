@@ -14,7 +14,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr};
 use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
-use polyinvoker_inspect::{GeoReport, RenderColorMode, RenderOptions, render_quad_sheet_to_file};
+use polyinvoker_inspect::{
+    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_to_file,
+};
 use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered};
 use schemars::schema_for;
@@ -113,6 +115,27 @@ impl From<ColorModeArg> for RenderColorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ViewPresetArg {
+    Quad,
+    Turntable,
+    #[value(alias = "all-around", alias = "all_around")]
+    Orbit6,
+    #[value(alias = "clay-ab", alias = "clay_ab")]
+    Diagnostic,
+}
+
+impl From<ViewPresetArg> for RenderViewPreset {
+    fn from(value: ViewPresetArg) -> Self {
+        match value {
+            ViewPresetArg::Quad => RenderViewPreset::Quad,
+            ViewPresetArg::Turntable => RenderViewPreset::Turntable,
+            ViewPresetArg::Orbit6 => RenderViewPreset::Orbit6,
+            ViewPresetArg::Diagnostic => RenderViewPreset::Diagnostic,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Evaluate a declarative Graph IR (.toml / .json or '-' for stdin), verify assertions, and optionally export assets or 4-view snapshots
@@ -156,6 +179,10 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
 
+        /// Contact-sheet camera layout (`quad`, `turntable`, `orbit6`, `diagnostic`)
+        #[arg(long, value_enum, default_value_t = ViewPresetArg::Quad)]
+        views: ViewPresetArg,
+
         /// Square pixel resolution for '--render' snapshot (alias: '--size')
         #[arg(long, alias = "size", default_value_t = 768)]
         render_size: u32,
@@ -194,9 +221,13 @@ enum Commands {
         #[arg(short, long)]
         node: Option<String>,
 
-        /// Shading color mode (`material`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`, `uv-checker` / `uv_checker`)
+        /// Shading color mode (`material`, `clay`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`, `uv-checker` / `uv_checker`)
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
+
+        /// Contact-sheet camera layout (`quad`, `turntable`, `orbit6`, `diagnostic`)
+        #[arg(long, value_enum, default_value_t = ViewPresetArg::Quad)]
+        views: ViewPresetArg,
 
         /// Output square image size in pixels (alias: '--render-size')
         #[arg(long, alias = "render-size", default_value_t = 768)]
@@ -490,6 +521,7 @@ fn run() -> Result<ExitCode> {
             gpu_instancing,
             render,
             color_mode,
+            views,
             render_size,
             focus_group,
             focus_bounds,
@@ -539,6 +571,7 @@ fn run() -> Result<ExitCode> {
                 let opts = RenderOptions {
                     size: render_size,
                     color_mode: color_mode.into(),
+                    view_preset: views.into(),
                     outlines: true,
                     show_grid: true,
                     focus_bounds: fb,
@@ -562,6 +595,7 @@ fn run() -> Result<ExitCode> {
             params,
             node,
             color_mode,
+            views,
             size,
             focus_group,
             focus_bounds,
@@ -585,6 +619,7 @@ fn run() -> Result<ExitCode> {
             let opts = RenderOptions {
                 size,
                 color_mode: color_mode.into(),
+                view_preset: views.into(),
                 outlines: !no_outlines,
                 show_grid: true,
                 focus_bounds: fb,
