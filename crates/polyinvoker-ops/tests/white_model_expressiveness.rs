@@ -563,3 +563,128 @@ fn thicken_miter_compensates_90_deg_corners_and_subdivide_creases_and_bevel_groo
         "expected coplanar panel groove vertices recessed ~15mm below Y=1.0 top face"
     );
 }
+
+#[test]
+fn parametric_curve_profiles_and_multistep_solid_extrude_are_watertight() {
+    // 1. Involute spur gear curve -> 2-step chamfered solid extrusion -> axle bore boolean difference
+    let gear_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Gear,
+        sides: 16,
+        radius: 0.48,
+        inner_radius: Some(0.38),
+        tooth_taper: 0.26,
+        ..Default::default()
+    })
+    .unwrap();
+    let gear_blank = eval_extrude(
+        &gear_curve,
+        &ExtrudeParams {
+            steps: vec![[0.0, 0.08], [0.008, 0.015]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gear_blank, "gear_2step_extrude");
+
+    let axle_bore = eval_cylinder(&CylinderParams {
+        radius: 0.14,
+        height: 0.30,
+        center: [0.0, 0.05, 0.0],
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let machined_gear = eval_boolean(
+        &[&gear_blank, &axle_bore],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&machined_gear, "machined_gear_csg");
+
+    // 2. RoundedRect, Ngon, and non-convex Star curves directly extruded into watertight 3D solids
+    for (label, params) in [
+        (
+            "rounded_rect_bezel",
+            CurveParams {
+                mode: CurveMode::RoundedRect,
+                width: 1.4,
+                depth: 0.9,
+                corner_radius: 0.22,
+                samples: 32,
+                ..Default::default()
+            },
+        ),
+        (
+            "ngon_octagon",
+            CurveParams {
+                mode: CurveMode::Ngon,
+                sides: 8,
+                radius: 0.5,
+                ..Default::default()
+            },
+        ),
+        (
+            "star_rosette",
+            CurveParams {
+                mode: CurveMode::Star,
+                sides: 8,
+                radius: 0.55,
+                inner_radius: Some(0.28),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let profile = eval_curve(&params).unwrap();
+        let solid = eval_extrude(
+            &profile,
+            &ExtrudeParams {
+                steps: vec![[0.0, 0.10], [0.015, 0.02]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&solid, label);
+    }
+
+    // 3. Multi-step individual_faces coffered vault slab on a 3x3 box top
+    let slab = eval_box(&BoxParams {
+        size: [2.4, 0.4, 2.4],
+        center: [0.0, 0.2, 0.0],
+        divisions: [3, 1, 3],
+    })
+    .unwrap();
+    let slab_top = eval_group_by_expr(
+        &slab,
+        &GroupByExprParams {
+            group_name: "top".to_string(),
+            domain: AttributeDomain::Primitive,
+            expr: "@N.y > 0.9".to_string(),
+        },
+    )
+    .unwrap();
+    let coffered = eval_extrude(
+        &slab_top,
+        &ExtrudeParams {
+            group: Some("top".to_string()),
+            individual_faces: true,
+            steps: vec![[0.08, 0.0], [0.0, -0.06], [0.06, 0.0], [0.0, -0.05]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&coffered, "coffered_3x3_vault");
+    assert_eq!(
+        coffered
+            .get_group("extrude_front")
+            .unwrap()
+            .selected_count(),
+        9
+    );
+    assert_eq!(
+        coffered.get_group("extrude_side").unwrap().selected_count(),
+        9 * 4 * 4
+    );
+}

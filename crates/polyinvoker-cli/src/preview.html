@@ -171,6 +171,7 @@
       border-color: var(--border);
       color: var(--text);
       height: 24px;
+      flex-shrink: 0;
       max-width: 140px;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -537,6 +538,13 @@
           <button class="seg-btn" data-shade="collider">Colliders</button>
         </div>
 
+        <select class="tool-select" id="clay-preset-select" title="Sculptor clay material stock" style="display:none">
+          <option value="plaster">Plaster</option>
+          <option value="chavant">Chavant</option>
+          <option value="terracotta">Terracotta</option>
+          <option value="alabaster">Alabaster</option>
+        </select>
+
         <button class="tool-btn" id="btn-wire" title="Toggle wireframe overlay (W)">Wire</button>
         <button class="tool-btn active" id="btn-grid" title="Toggle floor grid (G)">Grid</button>
         <button class="tool-btn" id="btn-bounds" title="Toggle bounding box (B)">Bounds</button>
@@ -569,16 +577,19 @@
           <div class="vp-cam-bar">
             <button class="seg-btn" data-cam="iso" title="Isometric view">Iso</button>
             <button class="seg-btn" data-cam="front" title="Front (+Z) view">Front</button>
+            <button class="seg-btn" data-cam="rear" title="Rear (-Z) view">Rear</button>
             <button class="seg-btn" data-cam="right" title="Right (+X) view">Right</button>
             <button class="seg-btn" data-cam="top" title="Top (+Y) view">Top</button>
             <button class="seg-btn" data-cam="fit" title="Fit to screen (F)">Fit</button>
+            <button class="seg-btn" id="btn-turntable" title="Toggle auto-turntable orbit (T)">Spin</button>
+            <button class="seg-btn" id="btn-snapshot" title="Save high-DPI viewport PNG snapshot">PNG</button>
           </div>
           <div class="vp-error" id="error-banner"></div>
         </div>
 
         <div class="vp-overlay-bottom">
           <div class="vp-status-chip" id="vp-stats">Initializing...</div>
-          <div class="vp-status-chip">Drag orbit · Right-drag pan · Scroll zoom · C clay · W wire · F fit</div>
+          <div class="vp-status-chip">Drag orbit · Right-drag pan · Scroll zoom · C clay · T spin · W wire · F fit</div>
         </div>
       </section>
 
@@ -642,11 +653,22 @@
     // =========================================================================
     // Shared Application State
     // =========================================================================
+    const CLAY_PRESETS = {
+      plaster:    { albedo: [0.425, 0.406, 0.380], sheen: 0.085, sheenExp: 24.0, bg: [0.118, 0.129, 0.149], threeHex: 0xc9c3b9, roughness: 0.78 },
+      chavant:    { albedo: [0.292, 0.302, 0.316], sheen: 0.145, sheenExp: 34.0, bg: [0.106, 0.114, 0.128], threeHex: 0x9ea3aa, roughness: 0.64 },
+      terracotta: { albedo: [0.392, 0.218, 0.150], sheen: 0.095, sheenExp: 26.0, bg: [0.122, 0.116, 0.126], threeHex: 0xb9826c, roughness: 0.74 },
+      alabaster:  { albedo: [0.455, 0.462, 0.472], sheen: 0.115, sheenExp: 32.0, bg: [0.112, 0.124, 0.145], threeHex: 0xd5d8dd, roughness: 0.70 },
+    };
+
     const appState = {
       revision: 0,
       serverData: null,
       renderer: "offline",
       shading: "material",
+      clayPreset: "plaster",
+      turntable: false,
+      turntableRaf: 0,
+      turntableLastTs: 0,
       userPickedShading: false,
       wireframe: false,
       showGrid: true,
@@ -1558,6 +1580,8 @@
         uniform int uDoubleSided;
         uniform int uUseProcLeafAlpha;
         uniform int uShadeMode;
+        uniform vec3 uClayAlbedo;
+        uniform vec2 uClaySpec;
         uniform int uHasColor;
         uniform int uHasUv;
         uniform sampler2D uLeafTex;
@@ -1711,13 +1735,13 @@
             float ridgeLift = (curv > 0.0) ? (0.085 * curv) : 0.0;
             float clayDiffKey = rawKey * (0.04 + 0.96 * keyShadow);
 
-            vec3 plaster = vec3(0.425, 0.406, 0.380);
+            vec3 plaster = uClayAlbedo;
             vec3 skyAmb = mix(vec3(0.10, 0.12, 0.16), vec3(0.24, 0.25, 0.27), hemi) * aoShaped;
             vec3 groundBounce = vec3(0.09, 0.075, 0.06) * max(0.5 - 0.5 * n.y, 0.0) * mix(0.35, 1.0, aoShaped);
             vec3 keyLight = vec3(1.06, 1.00, 0.93) * (1.28 * clayDiffKey);
             vec3 fillLight = vec3(0.76, 0.86, 1.00) * (0.20 * diffFill * mix(0.45, 1.0, aoShaped));
             vec3 rimLight = vec3(0.86, 0.92, 1.00) * (0.15 * diffRim * mix(0.50, 1.0, aoShaped));
-            float sheen = pow(max(dot(n, h), 0.0), 24.0) * 0.085 * keyShadow;
+            float sheen = pow(max(dot(n, h), 0.0), max(uClaySpec.y, 4.0)) * uClaySpec.x * keyShadow;
 
             vec3 clayLit = plaster * (skyAmb + groundBounce + keyLight + fillLight + rimLight) * cavityMul
                          + vec3(1.0, 0.985, 0.96) * (sheen + ridgeLift * mix(0.55, 1.0, aoShaped) + fresnel * 0.55 * aoShaped);
@@ -1907,6 +1931,8 @@
           uDoubleSided: gl.getUniformLocation(meshProg, "uDoubleSided"),
           uUseProcLeafAlpha: gl.getUniformLocation(meshProg, "uUseProcLeafAlpha"),
           uShadeMode: gl.getUniformLocation(meshProg, "uShadeMode"),
+          uClayAlbedo: gl.getUniformLocation(meshProg, "uClayAlbedo"),
+          uClaySpec: gl.getUniformLocation(meshProg, "uClaySpec"),
           uHasColor: gl.getUniformLocation(meshProg, "uHasColor"),
           uHasUv: gl.getUniformLocation(meshProg, "uHasUv"),
           uLeafTex: gl.getUniformLocation(meshProg, "uLeafTex"),
@@ -2232,8 +2258,9 @@
       // Pass 3: Main MSAA Viewport Composite
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, w, h);
+      const clayPresetCfg = CLAY_PRESETS[appState.clayPreset] || CLAY_PRESETS.plaster;
       if (appState.shading === "clay") {
-        gl.clearColor(0.118, 0.129, 0.149, 1.0);
+        gl.clearColor(clayPresetCfg.bg[0], clayPresetCfg.bg[1], clayPresetCfg.bg[2], 1.0);
       } else {
         gl.clearColor(0.102, 0.114, 0.129, 1.0);
       }
@@ -2289,6 +2316,8 @@
       gl.uniform2f(glRes.meshUniforms.uProjScale, proj[0], proj[5]);
       gl.uniform2f(glRes.meshUniforms.uNearFar, near, far);
       gl.uniform1f(glRes.meshUniforms.uSceneRadius, sceneRadius);
+      gl.uniform3fv(glRes.meshUniforms.uClayAlbedo, clayPresetCfg.albedo);
+      gl.uniform2f(glRes.meshUniforms.uClaySpec, clayPresetCfg.sheen, clayPresetCfg.sheenExp);
 
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, glRes.leafTex);
@@ -2421,6 +2450,7 @@
       lastMouseY = e.clientY;
 
       if (dragMode === "orbit") {
+        if (appState.turntable) setTurntable(false);
         appState.cam.yaw -= dx * 0.0075;
         appState.cam.pitch = Math.max(-1.48, Math.min(1.48, appState.cam.pitch + dy * 0.0075));
       } else {
@@ -2475,6 +2505,7 @@
       fitCameraToScene(true);
       if (preset === "iso") { appState.cam.yaw = 0.72; appState.cam.pitch = 0.48; }
       else if (preset === "front") { appState.cam.yaw = 0.0; appState.cam.pitch = 0.02; }
+      else if (preset === "rear") { appState.cam.yaw = Math.PI; appState.cam.pitch = 0.02; }
       else if (preset === "right") { appState.cam.yaw = Math.PI * 0.5; appState.cam.pitch = 0.02; }
       else if (preset === "top") { appState.cam.yaw = 0.0; appState.cam.pitch = 1.54; }
       syncThreeCamera();
@@ -2714,9 +2745,10 @@
           obj._overrideMat = null;
         }
         if (appState.shading === "clay") {
+          const cp = CLAY_PRESETS[appState.clayPreset] || CLAY_PRESETS.plaster;
           obj._overrideMat = new THREE.MeshStandardMaterial({
-            color: 0xc9c3b9,
-            roughness: 0.78,
+            color: cp.threeHex,
+            roughness: cp.roughness,
             metalness: 0.0,
             wireframe: appState.wireframe,
             side: THREE.DoubleSide,
@@ -2974,7 +3006,17 @@
           statsSec.style.display = "none";
         }
 
-        document.getElementById("eval-timing").textContent = `${rep.eval_time_ms.toFixed(1)} ms${rep.cache_hit ? " · cached" : ""}`;
+        const timingEl = document.getElementById("eval-timing");
+        const totalMs = typeof rep.total_eval_time_ms === "number" ? rep.total_eval_time_ms : rep.eval_time_ms;
+        timingEl.textContent = `${totalMs.toFixed(1)} ms${rep.cache_hit ? " · cached" : ""}`;
+        if (Array.isArray(rep.hot_nodes) && rep.hot_nodes.length > 0) {
+          timingEl.title = "Hot nodes: " + rep.hot_nodes
+            .slice(0, 5)
+            .map((h) => `${h.node} (${h.op}: ${Number(h.eval_time_ms).toFixed(2)}ms)`)
+            .join(", ");
+        } else {
+          timingEl.title = "";
+        }
 
         const kv = document.getElementById("health-kv");
         const sz = rep.bounds ? rep.bounds.size.map((n) => n.toFixed(2)).join(" × ") + " m" : "—";
@@ -3214,12 +3256,21 @@
       }
     }
 
+    const clayPresetSelect = document.getElementById("clay-preset-select");
+    function syncClayPresetUi() {
+      if (clayPresetSelect) {
+        clayPresetSelect.style.display = appState.shading === "clay" ? "inline-block" : "none";
+        clayPresetSelect.value = appState.clayPreset;
+      }
+    }
+
     function setShadingMode(mode, fromUser = false) {
       appState.shading = mode;
       if (fromUser) appState.userPickedShading = true;
       document.querySelectorAll("#shading-group .seg-btn").forEach((b) => {
         b.classList.toggle("active", b.dataset.shade === mode);
       });
+      syncClayPresetUi();
       applyThreeShading();
       renderOfflineFrame();
     }
@@ -3253,6 +3304,7 @@
           b.classList.toggle("active", b.dataset.shade === "clay");
         });
       }
+      syncClayPresetUi();
       uploadSceneToWebGL(appState.parsedScene);
       if (fitCam) fitCameraToScene(false);
       if (appState.renderer === "threejs") {
@@ -3302,9 +3354,71 @@
       btn.addEventListener("click", () => setRendererMode(btn.dataset.renderer));
     });
 
-    document.querySelectorAll(".vp-cam-bar .seg-btn").forEach((btn) => {
+    document.querySelectorAll(".vp-cam-bar .seg-btn[data-cam]").forEach((btn) => {
       btn.addEventListener("click", () => setCameraPreset(btn.dataset.cam));
     });
+
+    if (clayPresetSelect) {
+      clayPresetSelect.addEventListener("change", () => {
+        appState.clayPreset = clayPresetSelect.value;
+        applyThreeShading();
+        renderOfflineFrame();
+      });
+    }
+
+    const turntableBtn = document.getElementById("btn-turntable");
+    function setTurntable(enabled) {
+      appState.turntable = !!enabled;
+      if (turntableBtn) turntableBtn.classList.toggle("active", appState.turntable);
+      if (!appState.turntable) {
+        if (appState.turntableRaf) cancelAnimationFrame(appState.turntableRaf);
+        appState.turntableRaf = 0;
+        appState.turntableLastTs = 0;
+        return;
+      }
+      const step = (ts) => {
+        if (!appState.turntable) return;
+        const dt = appState.turntableLastTs ? Math.min(0.1, (ts - appState.turntableLastTs) * 0.001) : 0.016;
+        appState.turntableLastTs = ts;
+        appState.cam.yaw += dt * 0.52;
+        if (appState.renderer === "threejs" && appState.threeReady) {
+          syncThreeCamera();
+        } else {
+          renderOfflineFrame();
+        }
+        appState.turntableRaf = requestAnimationFrame(step);
+      };
+      appState.turntableRaf = requestAnimationFrame(step);
+    }
+    if (turntableBtn) {
+      turntableBtn.addEventListener("click", () => setTurntable(!appState.turntable));
+    }
+
+    const snapshotBtn = document.getElementById("btn-snapshot");
+    function downloadViewportSnapshot() {
+      const safeTitle = ((appState.serverData && appState.serverData.title) || "polyinvoker")
+        .replace(/[^a-zA-Z0-9._-]+/g, "_");
+      let srcCanvas = canvas;
+      if (appState.renderer === "threejs" && appState.threeReady) {
+        const { renderer, scene, camera } = appState.threeApi;
+        renderer.render(scene, camera);
+        srcCanvas = renderer.domElement;
+      } else {
+        renderOfflineFrame();
+      }
+      srcCanvas.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${safeTitle}_${appState.shading}.png`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      }, "image/png");
+    }
+    if (snapshotBtn) {
+      snapshotBtn.addEventListener("click", downloadViewportSnapshot);
+    }
 
     const wireBtn = document.getElementById("btn-wire");
     const gridBtn = document.getElementById("btn-grid");
@@ -3353,6 +3467,7 @@
       if (k === "f") fitCameraToScene(true);
       else if (k === "r") fitCameraToScene(false);
       else if (k === "c") setShadingMode(appState.shading === "clay" ? "material" : "clay", true);
+      else if (k === "t") setTurntable(!appState.turntable);
       else if (k === "w") toggleWire();
       else if (k === "g") toggleGrid();
       else if (k === "b") toggleBounds();

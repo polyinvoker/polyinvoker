@@ -253,8 +253,7 @@ fn parse_node_def_with_hints(node_name: &str, val: Value) -> Result<NodeDef, Dag
                                 .and_then(|s| s.get("properties"))
                                 .and_then(Value::as_object)
                             {
-                                let mut valid_fields: Vec<&str> =
-                                    vec!["op", "inputs"];
+                                let mut valid_fields: Vec<&str> = vec!["op", "inputs"];
                                 valid_fields.extend(props.keys().map(String::as_str));
                                 valid_fields.sort_unstable();
                                 valid_fields.dedup();
@@ -488,9 +487,7 @@ impl GraphIr {
         if !self.nodes.contains_key(old_name) {
             let available: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
             return Err(DagError::UnknownTargetNode(format_missing_key(
-                "node",
-                old_name,
-                &available,
+                "node", old_name, &available,
             )));
         }
         if old_name == new_name {

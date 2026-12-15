@@ -1,0 +1,1066 @@
+# ==============================================================================
+# Flagship Pure White-Model Showcase C (Precision Horological Sculpture):
+#   Mechanical Astrolabe Orrery & Planetary Chronometer
+#
+# Zero textures, zero @Cd vertex-color camouflage (`@material = "white_model"`).
+# 100% of visual expressiveness comes from pure geometric craft & Clay lighting:
+#   - `curve(mode = "gear")` + `extrude(steps = ...)` + `boolean(subtract)`
+#     phase-meshed 18T sun gear & triple 12T spoked planetary spur gear train
+#   - `curve(mode = "star")` 12-point coaxial escapement wheel
+#   - `curve(mode = "rounded_rect")` + 4-step `extrude.steps` cardinal plaques
+#   - `curve(mode = "ngon")` + 5-step `extrude.steps` molded octagonal plinth
+#     + `extrude(individual_faces = true, steps = ...)` 24-bay coffered drum
+#   - `curve(mode = "helix")` + `sweep` chronometer torsion balance hairspring
+#   - `loft` heterogeneous `rounded_rect -> octagon -> circle` central pedestal
+#   - `deform` (`taper`, `bend`, `twist`) + `mirror` bilateral gimbal cradle &
+#     helical colonnettes
+#   - `revolve` (`angle_deg = $canopy_arc_deg`) + `thicken(even_thickness = true)`
+#     cutaway observatory dome hood framing the inclined 23.5° armillary sphere
+#   - `subdivide` (`crease_angle_deg = 42.0, crease_weight = 1.6`) + `bevel`
+#     superellipse machined arrises & `normals(mode = "face_weighted")`
+#
+# Usage:
+#   polyi eval examples/showcases/clay_horological_orrery_chronometer.toml \
+#     --out out/clay_orrery.glb --render out/clay_orrery.png \
+#     --color-mode clay --views orbit6 --render-size 1440
+# ==============================================================================
+
+[params]
+plinth_radius = 1.12
+ecliptic_tilt_deg = 23.5
+orrery_phase_deg = 28.0
+cradle_bend_deg = 34.0
+canopy_arc_deg = 146.0
+
+# ==============================================================================
+# 1. Octagonal 5-Step Molded Museum Plinth, Coffered Drum & Rounded-Rect Plaques
+# ==============================================================================
+[nodes.plinth_oct_curve]
+op = "curve"
+mode = "ngon"
+sides = 8
+radius = "$plinth_radius"
+start_angle_deg = 22.5
+center = [0.0, 0.0, 0.0]
+
+[nodes.plinth_molded]
+op = "extrude"
+inputs = ["plinth_oct_curve"]
+steps = [
+  [0.00, 0.09],
+  [0.05, 0.04],
+  [0.06, 0.00],
+  [0.00, 0.12],
+  [0.05, 0.035],
+]
+
+# 24-Bay Coffered Frieze Drum (`Y = 0.24 .. 0.36`)
+[nodes.drum_cyl_raw]
+op = "cylinder"
+radius = 0.91
+height = 0.12
+center = [0.0, 0.30, 0.0]
+segments = 24
+caps = true
+
+[nodes.drum_sides_grp]
+op = "group_by_expr"
+inputs = ["drum_cyl_raw"]
+group_name = "drum_wall"
+domain = "primitive"
+expr = "abs(@N.y) < 0.25"
+
+[nodes.drum_coffered]
+op = "extrude"
+inputs = ["drum_sides_grp"]
+group = "drum_wall"
+individual_faces = true
+steps = [
+  [0.016, 0.00],
+  [0.000, -0.024],
+]
+
+# Sunken Horological Gear Basin & Graduated Chapter Bezel (`Y = 0.33 .. 0.45`)
+[nodes.basin_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.00, 0.33, 0.0],
+  [0.88, 0.33, 0.0],
+  [0.88, 0.43, 0.0],
+  [0.85, 0.45, 0.0],
+  [0.77, 0.45, 0.0],
+  [0.75, 0.365, 0.0],
+  [0.21, 0.365, 0.0],
+  [0.21, 0.44, 0.0],
+  [0.00, 0.44, 0.0],
+]
+
+[nodes.dial_basin]
+op = "revolve"
+inputs = ["basin_profile"]
+segments = 48
+caps = true
+
+# 4 Cardinal Rounded-Rect Maker's Escutcheon Plaques (`Y = 0.17`)
+[nodes.plaque_curve]
+op = "curve"
+mode = "rounded_rect"
+width = 0.42
+depth = 0.15
+corner_radius = 0.042
+samples = 24
+
+[nodes.plaque_extruded]
+op = "extrude"
+inputs = ["plaque_curve"]
+steps = [
+  [0.000, 0.036],
+  [0.014, 0.010],
+  [0.018, 0.000],
+  [0.000, -0.010],
+]
+
+[nodes.plaque_front]
+op = "transform"
+inputs = ["plaque_extruded"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 0.165, 0.90]
+
+[nodes.cardinal_plaques]
+op = "duplicate"
+inputs = ["plaque_front"]
+count = 4
+radial_axis = [0.0, 1.0, 0.0]
+radial_total_deg = 360.0
+
+# 12 Graduated Chapter Ring Hour Indices (`R = 0.81, Y = 0.448`)
+[nodes.hour_stud_raw]
+op = "box"
+size = [0.028, 0.028, 0.062]
+center = [0.0, 0.452, 0.81]
+
+[nodes.hour_stud_bev]
+op = "bevel"
+inputs = ["hour_stud_raw"]
+width = 0.006
+segments = 2
+profile = 0.78
+
+[nodes.hour_indices]
+op = "duplicate"
+inputs = ["hour_stud_bev"]
+count = 12
+radial_axis = [0.0, 1.0, 0.0]
+radial_total_deg = 360.0
+
+# ==============================================================================
+# 2. Phase-Meshed Planetary Spur Gear Train, Star Escapement & Balance Spring
+#    Module m = 0.034: Sun (18T, Rp=0.306) + 3 Planets (12T, Rp=0.204, D=0.510)
+# ==============================================================================
+[nodes.sun_gear_curve]
+op = "curve"
+mode = "gear"
+sides = 18
+radius = 0.335
+inner_radius = 0.270
+tooth_taper = 0.26
+center = [0.0, 0.390, 0.0]
+
+[nodes.sun_gear_blank]
+op = "extrude"
+inputs = ["sun_gear_curve"]
+steps = [
+  [0.000, 0.056],
+  [0.007, 0.010],
+]
+
+[nodes.sun_hole_single]
+op = "cylinder"
+radius = 0.048
+height = 0.20
+center = [0.195, 0.42, 0.0]
+segments = 18
+
+[nodes.sun_holes_ring]
+op = "duplicate"
+inputs = ["sun_hole_single"]
+count = 6
+radial_axis = [0.0, 1.0, 0.0]
+radial_total_deg = 360.0
+
+[nodes.sun_gear]
+op = "boolean"
+mode = "subtract"
+inputs = ["sun_gear_blank", "sun_holes_ring"]
+
+# 12-Tooth Spoked Planetary Spur Gears (`start_angle_deg = 15.0` aligns valley to -X!)
+[nodes.planet_gear_curve]
+op = "curve"
+mode = "gear"
+sides = 12
+radius = 0.233
+inner_radius = 0.168
+tooth_taper = 0.26
+start_angle_deg = 15.0
+center = [0.0, 0.398, 0.0]
+
+[nodes.planet_gear_blank]
+op = "extrude"
+inputs = ["planet_gear_curve"]
+steps = [
+  [0.000, 0.054],
+  [0.006, 0.009],
+]
+
+[nodes.planet_hole_single]
+op = "cylinder"
+radius = 0.034
+height = 0.20
+center = [0.098, 0.42, 0.0]
+segments = 16
+
+[nodes.planet_holes_ring]
+op = "duplicate"
+inputs = ["planet_hole_single"]
+count = 3
+radial_axis = [0.0, 1.0, 0.0]
+radial_total_deg = 360.0
+pivot = [0.0, 0.42, 0.0]
+
+[nodes.planet_gear_machined]
+op = "boolean"
+mode = "subtract"
+inputs = ["planet_gear_blank", "planet_holes_ring"]
+
+[nodes.planet_pin_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.000, 0.350, 0.0],
+  [0.072, 0.350, 0.0],
+  [0.072, 0.398, 0.0],
+  [0.052, 0.398, 0.0],
+  [0.052, 0.478, 0.0],
+  [0.038, 0.496, 0.0],
+  [0.000, 0.496, 0.0],
+]
+
+[nodes.planet_axle_pin]
+op = "revolve"
+inputs = ["planet_pin_profile"]
+segments = 20
+caps = true
+
+[nodes.planet_unit_local]
+op = "merge"
+inputs = ["planet_gear_machined", "planet_axle_pin"]
+
+[nodes.planet_unit_offset]
+op = "transform"
+inputs = ["planet_unit_local"]
+translate = [0.510, 0.0, 0.0]
+
+[nodes.planetary_gear_trio]
+op = "duplicate"
+inputs = ["planet_unit_offset"]
+count = 3
+radial_axis = [0.0, 1.0, 0.0]
+radial_total_deg = 360.0
+
+[nodes.planetary_train_rot]
+op = "transform"
+inputs = ["planetary_gear_trio"]
+rotate_deg = [0.0, "$orrery_phase_deg", 0.0]
+
+# 12-Point Coaxial Star Escapement Wheel (`Y = 0.495 .. 0.542`)
+[nodes.escapement_star_curve]
+op = "curve"
+mode = "star"
+sides = 12
+radius = 0.255
+inner_radius = 0.162
+center = [0.0, 0.495, 0.0]
+
+[nodes.escapement_wheel]
+op = "extrude"
+inputs = ["escapement_star_curve"]
+steps = [
+  [0.000, 0.036],
+  [0.007, 0.010],
+]
+
+# Helical Torsion Balance Spring (`Y = 0.53 .. 0.75`)
+[nodes.balance_helix_path]
+op = "curve"
+mode = "helix"
+center = [0.0, 0.535, 0.0]
+radius = 0.185
+radius_end = 0.135
+height = 0.205
+turns = 2.25
+samples = 64
+
+[nodes.balance_hairspring]
+op = "sweep"
+inputs = ["balance_helix_path"]
+radius = 0.015
+sides = 10
+caps = true
+
+[nodes.spring_anchor_strut_b]
+op = "box"
+size = [0.19, 0.026, 0.026]
+center = [0.095, 0.536, 0.0]
+
+[nodes.spring_anchor_strut_t]
+op = "box"
+size = [0.026, 0.026, 0.145]
+center = [0.0, 0.738, 0.072]
+
+# ==============================================================================
+# 3. Heterogeneous Lofted Central Pedestal, Twisted Colonnettes & Gimbal Cradle
+# ==============================================================================
+[nodes.ped_prof_0]
+op = "curve"
+mode = "rounded_rect"
+width = 0.27
+depth = 0.27
+corner_radius = 0.045
+samples = 24
+center = [0.0, 0.43, 0.0]
+
+[nodes.ped_prof_1]
+op = "curve"
+mode = "ngon"
+sides = 8
+radius = 0.132
+start_angle_deg = 22.5
+center = [0.0, 0.68, 0.0]
+
+[nodes.ped_prof_2]
+op = "curve"
+mode = "arc"
+radius = 0.118
+samples = 24
+closed = true
+center = [0.0, 0.92, 0.0]
+
+[nodes.central_pedestal]
+op = "loft"
+inputs = ["ped_prof_0", "ped_prof_1", "ped_prof_2"]
+interpolation = "catmull_rom"
+subdivisions = 5
+caps = true
+
+# Gimbal Saddle Hub (`Y = 0.88 .. 1.02`) + Swept Bilateral Cradle Yoke (`deform` + `mirror`)
+[nodes.cradle_hub_raw]
+op = "box"
+size = [0.76, 0.14, 0.26]
+center = [0.0, 0.94, 0.0]
+divisions = [3, 1, 2]
+
+[nodes.cradle_hub]
+op = "bevel"
+inputs = ["cradle_hub_raw"]
+width = 0.020
+segments = 2
+profile = 0.80
+
+[nodes.cradle_arm_raw]
+op = "box"
+size = [0.11, 0.82, 0.20]
+center = [0.56, 1.28, 0.0]
+divisions = [2, 12, 2]
+
+[nodes.cradle_arm_taper]
+op = "deform"
+inputs = ["cradle_arm_raw"]
+mode = "taper"
+axis = [0.0, 1.0, 0.0]
+scale_start = 1.10
+scale_end = 0.82
+taper_profile = "smooth"
+
+[nodes.cradle_arm_bent]
+op = "deform"
+inputs = ["cradle_arm_taper"]
+mode = "bend"
+axis = [0.0, 1.0, 0.0]
+up_axis = [-1.0, 0.0, 0.0]
+angle_deg = "$cradle_bend_deg"
+
+[nodes.cradle_arm_bev]
+op = "bevel"
+inputs = ["cradle_arm_bent"]
+width = 0.014
+segments = 2
+profile = 0.80
+
+[nodes.cradle_shoulder_tie_raw]
+op = "box"
+size = [0.32, 0.11, 0.16]
+center = [0.46, 0.94, 0.0]
+
+[nodes.cradle_shoulder_tie]
+op = "bevel"
+inputs = ["cradle_shoulder_tie_raw"]
+width = 0.015
+segments = 2
+profile = 0.78
+
+# Twisted Fluted Support Colonnettes anchoring outer dial bezel to gimbal shoulders
+[nodes.colonnette_raw]
+op = "box"
+size = [0.085, 0.56, 0.085]
+center = [0.58, 0.69, 0.0]
+divisions = [2, 14, 2]
+
+[nodes.colonnette_twisted]
+op = "deform"
+inputs = ["colonnette_raw"]
+mode = "twist"
+axis = [0.0, 1.0, 0.0]
+angle_deg = 135.0
+
+[nodes.colonnette_cap_b]
+op = "cylinder"
+radius = 0.072
+height = 0.06
+center = [0.58, 0.435, 0.0]
+segments = 16
+
+[nodes.colonnette_cap_t]
+op = "cylinder"
+radius = 0.070
+height = 0.06
+center = [0.58, 0.92, 0.0]
+segments = 16
+
+# Equatorial Trunnion Bearings at top of cradle arms
+[nodes.trunnion_cyl]
+op = "cylinder"
+radius = 0.082
+height = 0.34
+center = [0.0, 0.0, 0.0]
+segments = 24
+
+[nodes.trunnion_rot]
+op = "transform"
+inputs = ["trunnion_cyl"]
+rotate_deg = [0.0, 0.0, 90.0]
+translate = [0.76, 1.62, 0.0]
+
+[nodes.trunnion_bev]
+op = "bevel"
+inputs = ["trunnion_rot"]
+width = 0.012
+segments = 2
+profile = 0.80
+
+[nodes.cradle_half]
+op = "merge"
+inputs = [
+  "cradle_arm_bev",
+  "cradle_shoulder_tie",
+  "colonnette_twisted",
+  "colonnette_cap_b",
+  "colonnette_cap_t",
+  "trunnion_bev",
+]
+
+[nodes.cradle_bilateral]
+op = "mirror"
+inputs = ["cradle_half"]
+axis = "x"
+clip_plane = true
+weld_seam = true
+
+# ==============================================================================
+# 4. Armillary Sphere Rings, Thickened Ecliptic Band & Tellurion Orrery Core
+#    Sphere center = [0.0, 1.62, 0.0]
+# ==============================================================================
+[nodes.meridian_ring_backbone]
+op = "curve"
+mode = "arc"
+radius = 0.74
+samples = 56
+closed = true
+
+[nodes.meridian_ring_xsec]
+op = "curve"
+mode = "rounded_rect"
+width = 0.056
+depth = 0.044
+corner_radius = 0.009
+samples = 16
+
+[nodes.meridian_ring_xz]
+op = "sweep"
+inputs = ["meridian_ring_backbone", "meridian_ring_xsec"]
+caps = true
+
+[nodes.meridian_ring]
+op = "transform"
+inputs = ["meridian_ring_xz"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 1.62, 0.0]
+
+# Thickened 23.5° Ecliptic Band (`R = 0.67`, `thicken` + `bevel`)
+[nodes.ecliptic_open_cyl]
+op = "cylinder"
+radius = 0.665
+height = 0.13
+center = [0.0, 0.0, 0.0]
+segments = 48
+caps = false
+
+[nodes.ecliptic_thick]
+op = "thicken"
+inputs = ["ecliptic_open_cyl"]
+thickness = 0.034
+offset_ratio = 0.0
+even_thickness = true
+rim_divisions = 2
+
+[nodes.ecliptic_bev]
+op = "bevel"
+inputs = ["ecliptic_thick"]
+width = 0.007
+segments = 2
+profile = 0.82
+
+[nodes.ecliptic_band]
+op = "transform"
+inputs = ["ecliptic_bev"]
+rotate_deg = [0.0, 0.0, "$ecliptic_tilt_deg"]
+translate = [0.0, 1.62, 0.0]
+
+# Inner Solstitial Colure Ring (`R = 0.58`, rotated 90° around Y)
+[nodes.colure_backbone]
+op = "curve"
+mode = "arc"
+radius = 0.58
+samples = 48
+closed = true
+
+[nodes.colure_xsec]
+op = "curve"
+mode = "rounded_rect"
+width = 0.040
+depth = 0.034
+corner_radius = 0.007
+samples = 12
+
+[nodes.colure_xz]
+op = "sweep"
+inputs = ["colure_backbone", "colure_xsec"]
+caps = true
+
+[nodes.colure_vert]
+op = "transform"
+inputs = ["colure_xz"]
+rotate_deg = [90.0, 0.0, 0.0]
+
+[nodes.colure_ring]
+op = "transform"
+inputs = ["colure_vert"]
+rotate_deg = [0.0, 90.0, 0.0]
+translate = [0.0, 1.62, 0.0]
+
+# Continuous Central Polar Drive Spindle (`Y = 0.40 .. 2.44`)
+[nodes.polar_spindle]
+op = "cylinder"
+radius = 0.026
+height = 2.04
+center = [0.0, 1.42, 0.0]
+segments = 20
+
+# Equatorial Cross-Bars Pinning Meridian, Ecliptic & Colure Rings to Spindle
+[nodes.equatorial_axle_raw]
+op = "cylinder"
+radius = 0.022
+height = 1.54
+center = [0.0, 0.0, 0.0]
+segments = 18
+
+[nodes.equatorial_axle]
+op = "transform"
+inputs = ["equatorial_axle_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+translate = [0.0, 1.62, 0.0]
+
+[nodes.solstice_axle_raw]
+op = "cylinder"
+radius = 0.018
+height = 1.38
+center = [0.0, 0.0, 0.0]
+segments = 16
+
+[nodes.solstice_axle]
+op = "transform"
+inputs = ["solstice_axle_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 1.62, 0.0]
+
+# Tellurion Radiant Celestial Sunburst Core & Dual Orbiting Planet Arms
+[nodes.tellurion_sun_sphere]
+op = "sphere"
+kind = "icosphere"
+radius = 0.108
+subdivisions = 2
+center = [0.0, 1.62, 0.0]
+
+[nodes.sun_corona_curve]
+op = "curve"
+mode = "star"
+sides = 12
+radius = 0.178
+inner_radius = 0.098
+center = [0.0, 1.608, 0.0]
+
+[nodes.sun_corona_horiz]
+op = "extrude"
+inputs = ["sun_corona_curve"]
+steps = [
+  [0.000, 0.016],
+  [0.008, 0.008],
+]
+
+[nodes.sun_corona_vert]
+op = "transform"
+inputs = ["sun_corona_horiz"]
+pivot = [0.0, 1.62, 0.0]
+rotate_deg = [90.0, 15.0, 0.0]
+
+[nodes.tellurion_sun_core]
+op = "merge"
+inputs = ["tellurion_sun_sphere", "sun_corona_horiz", "sun_corona_vert"]
+
+[nodes.tellurion_sun_collar]
+op = "cylinder"
+radius = 0.135
+height = 0.040
+center = [0.0, 1.535, 0.0]
+segments = 24
+
+[nodes.tellurion_arm_raw]
+op = "box"
+size = [0.40, 0.028, 0.040]
+center = [0.20, 1.535, 0.0]
+
+[nodes.tellurion_arm]
+op = "bevel"
+inputs = ["tellurion_arm_raw"]
+width = 0.006
+segments = 2
+
+[nodes.tellurion_planet_pin]
+op = "cylinder"
+radius = 0.016
+height = 0.17
+center = [0.38, 1.605, 0.0]
+segments = 16
+
+[nodes.tellurion_earth]
+op = "sphere"
+kind = "icosphere"
+radius = 0.064
+subdivisions = 2
+center = [0.38, 1.675, 0.0]
+
+[nodes.tellurion_moon_arm]
+op = "box"
+size = [0.11, 0.014, 0.016]
+center = [0.435, 1.635, 0.0]
+
+[nodes.tellurion_moon]
+op = "sphere"
+kind = "icosphere"
+radius = 0.024
+subdivisions = 2
+center = [0.485, 1.66, 0.0]
+
+[nodes.tellurion_moon_pin]
+op = "cylinder"
+radius = 0.009
+height = 0.04
+center = [0.485, 1.645, 0.0]
+segments = 12
+
+[nodes.tellurion_pinion_curve]
+op = "curve"
+mode = "gear"
+sides = 10
+radius = 0.072
+inner_radius = 0.050
+tooth_taper = 0.24
+center = [0.38, 1.545, 0.0]
+
+[nodes.tellurion_pinion]
+op = "extrude"
+inputs = ["tellurion_pinion_curve"]
+distance = 0.024
+
+[nodes.tellurion_subassembly]
+op = "merge"
+inputs = [
+  "tellurion_arm",
+  "tellurion_planet_pin",
+  "tellurion_earth",
+  "tellurion_moon_arm",
+  "tellurion_moon",
+  "tellurion_moon_pin",
+  "tellurion_pinion",
+]
+
+[nodes.tellurion_orbit_rot]
+op = "transform"
+inputs = ["tellurion_subassembly"]
+rotate_deg = [0.0, "$orrery_phase_deg", 0.0]
+
+# Secondary Counter-Weighted Ringed Jovian/Saturnian Orbiter (`Y = 1.48`)
+[nodes.saturn_arm_raw]
+op = "box"
+size = [0.48, 0.024, 0.034]
+center = [-0.24, 1.485, 0.0]
+
+[nodes.saturn_arm]
+op = "bevel"
+inputs = ["saturn_arm_raw"]
+width = 0.005
+segments = 2
+
+[nodes.saturn_pin]
+op = "cylinder"
+radius = 0.014
+height = 0.14
+center = [-0.46, 1.545, 0.0]
+segments = 16
+
+[nodes.saturn_globe]
+op = "sphere"
+kind = "icosphere"
+radius = 0.052
+subdivisions = 2
+center = [-0.46, 1.60, 0.0]
+
+[nodes.saturn_ring_cyl]
+op = "cylinder"
+radius = 0.095
+height = 0.012
+center = [-0.46, 1.60, 0.0]
+segments = 24
+
+[nodes.saturn_ring_tilted]
+op = "transform"
+inputs = ["saturn_ring_cyl"]
+pivot = [-0.46, 1.60, 0.0]
+rotate_deg = [18.0, 0.0, -22.0]
+
+[nodes.saturn_assembly_raw]
+op = "merge"
+inputs = ["saturn_arm", "saturn_pin", "saturn_globe", "saturn_ring_tilted"]
+
+[nodes.saturn_orbit_rot]
+op = "transform"
+inputs = ["saturn_assembly_raw"]
+rotate_deg = [0.0, -36.0, 0.0]
+
+# ==============================================================================
+# 5. Cutaway Thickened Observatory Hood & Top Astrolabe Throne Suspension Finial
+# ==============================================================================
+[nodes.hood_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 22
+points = [
+  [0.10, 2.38, 0.0],
+  [0.44, 2.31, 0.0],
+  [0.74, 2.08, 0.0],
+  [0.86, 1.72, 0.0],
+  [0.82, 1.34, 0.0],
+]
+
+[nodes.hood_surface_raw]
+op = "revolve"
+inputs = ["hood_profile"]
+segments = 28
+angle_deg = "$canopy_arc_deg"
+caps = false
+
+[nodes.hood_shell_thick]
+op = "thicken"
+inputs = ["hood_surface_raw"]
+thickness = 0.042
+offset_ratio = 1.0
+even_thickness = true
+rim_divisions = 2
+
+[nodes.hood_shell_bev]
+op = "bevel"
+inputs = ["hood_shell_thick"]
+width = 0.008
+segments = 2
+profile = 0.80
+
+# Center the cutaway hood symmetrically around the rear (-Z) hemisphere
+[nodes.observatory_hood_solid]
+op = "transform"
+inputs = ["hood_shell_bev"]
+rotate_deg = [0.0, 17.0, 0.0]
+
+# Punch a Star-Sighting Observatory Oculus Porthole through the rear cupola shoulder
+[nodes.oculus_cutter_raw]
+op = "cylinder"
+radius = 0.21
+height = 0.44
+center = [0.0, 0.0, 0.0]
+segments = 32
+
+[nodes.oculus_cutter]
+op = "transform"
+inputs = ["oculus_cutter_raw"]
+rotate_deg = [-52.0, 0.0, 0.0]
+translate = [0.0, 2.02, -0.68]
+
+[nodes.observatory_hood]
+op = "boolean"
+mode = "subtract"
+inputs = ["observatory_hood_solid", "oculus_cutter"]
+
+# Raised Molded Sighting Oculus Bezel Collar framing the rear porthole
+[nodes.oculus_collar_prof]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.210, -0.040, 0.0],
+  [0.258, -0.040, 0.0],
+  [0.258,  0.028, 0.0],
+  [0.238,  0.044, 0.0],
+  [0.210,  0.044, 0.0],
+]
+closed = true
+
+[nodes.oculus_collar_local]
+op = "revolve"
+inputs = ["oculus_collar_prof"]
+segments = 32
+caps = true
+
+[nodes.oculus_collar]
+op = "transform"
+inputs = ["oculus_collar_local"]
+rotate_deg = [-52.0, 0.0, 0.0]
+translate = [0.0, 2.04, -0.70]
+
+# Horizontal Latitude Compression Bands across the Cupola Exterior
+[nodes.hood_band_prof]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.845, 1.66, 0.0],
+  [0.915, 1.66, 0.0],
+  [0.915, 1.72, 0.0],
+  [0.845, 1.72, 0.0],
+]
+closed = true
+
+[nodes.hood_band_raw]
+op = "revolve"
+inputs = ["hood_band_prof"]
+segments = 28
+angle_deg = "$canopy_arc_deg"
+caps = true
+
+[nodes.hood_band_rot]
+op = "transform"
+inputs = ["hood_band_raw"]
+rotate_deg = [0.0, 17.0, 0.0]
+
+[nodes.hood_latitude_band]
+op = "boolean"
+mode = "subtract"
+inputs = ["hood_band_rot", "oculus_cutter"]
+
+# Triple Meridian Buttress Ribs (`0°` + `±44°`) anchoring Observatory Hood
+[nodes.rear_spine_path]
+op = "curve"
+mode = "catmull_rom"
+samples = 24
+points = [
+  [0.0, 0.42, -0.82],
+  [0.0, 0.92, -0.88],
+  [0.0, 1.48, -0.88],
+  [0.0, 1.72, -0.86],
+]
+
+[nodes.rear_spine_xsec]
+op = "curve"
+mode = "rounded_rect"
+width = 0.082
+depth = 0.062
+corner_radius = 0.014
+samples = 16
+
+[nodes.rear_buttress_spine]
+op = "sweep"
+inputs = ["rear_spine_path", "rear_spine_xsec"]
+caps = true
+
+[nodes.side_hood_rib_path]
+op = "curve"
+mode = "catmull_rom"
+samples = 24
+points = [
+  [0.0, 0.43, -0.82],
+  [0.0, 0.92, -0.88],
+  [0.0, 1.36, -0.875],
+  [0.0, 1.72, -0.912],
+  [0.0, 2.09, -0.790],
+  [0.0, 2.33, -0.465],
+  [0.0, 2.39, -0.10],
+]
+
+[nodes.side_hood_rib_raw]
+op = "sweep"
+inputs = ["side_hood_rib_path", "rear_spine_xsec"]
+caps = true
+
+[nodes.side_hood_rib_r]
+op = "transform"
+inputs = ["side_hood_rib_raw"]
+rotate_deg = [0.0, 44.0, 0.0]
+
+[nodes.side_hood_ribs]
+op = "mirror"
+inputs = ["side_hood_rib_r"]
+axis = "x"
+clip_plane = true
+weld_seam = true
+
+# Astrolabe Throne (*Kursi*) & Top Suspension Shackle Ring (`Y = 2.34 .. 2.64`)
+[nodes.throne_pedestal_prof]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.00, 2.33, 0.0],
+  [0.14, 2.33, 0.0],
+  [0.16, 2.38, 0.0],
+  [0.10, 2.43, 0.0],
+  [0.11, 2.48, 0.0],
+  [0.05, 2.52, 0.0],
+  [0.00, 2.52, 0.0],
+]
+
+[nodes.throne_cap]
+op = "revolve"
+inputs = ["throne_pedestal_prof"]
+segments = 24
+caps = true
+
+[nodes.throne_scroll_raw]
+op = "box"
+size = [0.16, 0.09, 0.048]
+center = [0.14, 2.39, 0.0]
+
+[nodes.throne_scroll_bev]
+op = "bevel"
+inputs = ["throne_scroll_raw"]
+width = 0.010
+segments = 2
+profile = 0.78
+
+[nodes.throne_scrolls]
+op = "mirror"
+inputs = ["throne_scroll_bev"]
+axis = "x"
+clip_plane = true
+weld_seam = true
+
+[nodes.shackle_ring_path]
+op = "curve"
+mode = "arc"
+radius = 0.095
+samples = 32
+closed = true
+
+[nodes.shackle_ring_xz]
+op = "sweep"
+inputs = ["shackle_ring_path"]
+radius = 0.020
+sides = 14
+caps = true
+
+[nodes.shackle_ring]
+op = "transform"
+inputs = ["shackle_ring_xz"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 2.58, 0.0]
+
+# ==============================================================================
+# 6. Final Assembly, Face-Weighted Normals, Box UVs & White-Model Tag
+# ==============================================================================
+[nodes.orrery_merged]
+op = "merge"
+inputs = [
+  "plinth_molded",
+  "drum_coffered",
+  "dial_basin",
+  "cardinal_plaques",
+  "hour_indices",
+  "sun_gear",
+  "planetary_train_rot",
+  "escapement_wheel",
+  "balance_hairspring",
+  "spring_anchor_strut_b",
+  "spring_anchor_strut_t",
+  "central_pedestal",
+  "cradle_hub",
+  "cradle_bilateral",
+  "meridian_ring",
+  "ecliptic_band",
+  "colure_ring",
+  "polar_spindle",
+  "equatorial_axle",
+  "solstice_axle",
+  "tellurion_sun_core",
+  "tellurion_sun_collar",
+  "tellurion_orbit_rot",
+  "saturn_orbit_rot",
+  "observatory_hood",
+  "oculus_collar",
+  "hood_latitude_band",
+  "rear_buttress_spine",
+  "side_hood_ribs",
+  "throne_cap",
+  "throne_scrolls",
+  "shackle_ring",
+]
+
+[nodes.orrery_fwn]
+op = "normals"
+inputs = ["orrery_merged"]
+mode = "face_weighted"
+crease_angle_deg = 42.0
+weight_power = 2.0
+
+[nodes.clay_horological_orrery]
+op = "attrib_create"
+inputs = ["orrery_fwn"]
+name = "material"
+domain = "primitive"
+value = "white_model"
+
+[output]
+target = "clay_horological_orrery"
+assertions = [
+  "is_watertight == true",
+  "is_manifold == true",
+  "has_nan == false",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.002",
+  "bbox.min.y <= 0.005",
+  "bbox.size.y > 2.4",
+]

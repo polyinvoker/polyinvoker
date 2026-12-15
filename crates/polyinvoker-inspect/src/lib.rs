@@ -587,11 +587,7 @@ fn detect_floating_components(
             if lb >= nearest {
                 break;
             }
-            nearest = nearest.min(pairwise_component_distance(
-                &comps[cid],
-                &comps[m],
-                nearest,
-            ));
+            nearest = nearest.min(pairwise_component_distance(&comps[cid], &comps[m], nearest));
         }
         floating.push(FloatingComponentReport {
             component_index: cid,
@@ -1185,16 +1181,16 @@ fn compute_craft_hints(
         }
 
         // 3c. Coplanar same-facing overlapping polygon detector (catches visible Z-fighting duplicates!)
-        if poly_count >= 2 && poly_count <= 40_000 {
-            if let Some(z_fight_pairs) = detect_coplanar_z_fighting_faces(geo) {
-                hints.push(CraftHint {
-                    code: "coplanar_overlapping_faces".to_string(),
-                    message: format!(
-                        "detected {z_fight_pairs} coplanar same-facing overlapping polygon pair(s) causing Z-fighting flicker"
-                    ),
-                    suggestion: "Inset or offset overlapping coplanar slabs by >= 1-2 mm, or fuse/boolean-union coplanar shells instead of stacking duplicate faces.".to_string(),
-                });
-            }
+        if (2..=40_000).contains(&poly_count)
+            && let Some(z_fight_pairs) = detect_coplanar_z_fighting_faces(geo)
+        {
+            hints.push(CraftHint {
+                code: "coplanar_overlapping_faces".to_string(),
+                message: format!(
+                    "detected {z_fight_pairs} coplanar same-facing overlapping polygon pair(s) causing Z-fighting flicker"
+                ),
+                suggestion: "Inset or offset overlapping coplanar slabs by >= 1-2 mm, or fuse/boolean-union coplanar shells instead of stacking duplicate faces.".to_string(),
+            });
         }
     }
 

@@ -24,10 +24,26 @@ pub enum CurveMode {
     Arc,
     Helix,
     Catenary,
+    RoundedRect,
+    Ngon,
+    Star,
+    Gear,
 }
 
 fn default_catenary_sag() -> f32 {
     0.35
+}
+
+fn default_corner_radius() -> f32 {
+    0.15
+}
+
+fn default_profile_sides() -> u32 {
+    6
+}
+
+fn default_tooth_taper() -> f32 {
+    0.25
 }
 
 fn default_samples() -> u32 {
@@ -54,10 +70,12 @@ fn default_360() -> f32 {
     360.0
 }
 
-/// Parameters for `curve`: creates polylines, splines, arcs, helices, or hanging catenaries.
+/// Parameters for `curve`: creates polylines, splines, arcs, helices, hanging catenaries,
+/// or closed architectural/mechanical profiles (`rounded_rect`, `ngon`, `star`, `gear`).
 ///
-/// Orientation convention: `mode = "arc"` defaults to the horizontal `XZ` plane centered at `center`
-/// (`[center.x + radius * cos(a), center.y, center.z + radius * sin(a)]`); apply `transform` to tilt into `XY`/`YZ`.
+/// Orientation convention: `arc`, `rounded_rect`, `ngon`, `star`, and `gear` generate points in the
+/// horizontal `XZ` plane centered at `center` (`rounded_rect`, `ngon`, `star`, and `gear` always emit closed profile loops);
+/// apply `transform` to tilt into `XY`/`YZ`, or pipe directly into `extrude`, `loft`, or `sweep`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CurveParams {
@@ -74,7 +92,7 @@ pub struct CurveParams {
     pub samples: u32,
     #[serde(default)]
     pub closed: bool,
-    /// Arc / Helix center point. Note: `mode = "arc"` generates points in the horizontal `XZ` plane by default.
+    /// Center point for `arc`, `helix`, `rounded_rect`, `ngon`, `star`, and `gear`.
     #[serde(default = "default_zero_3")]
     pub center: [f32; 3],
     #[serde(default = "default_half")]
@@ -92,6 +110,24 @@ pub struct CurveParams {
     /// Sag drop in meters for `catenary` mode (positive dips along `-Y`, negative arches upward).
     #[serde(default = "default_catenary_sag")]
     pub sag: f32,
+    /// `X` span in meters for `rounded_rect` (`> 0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub width: f32,
+    /// `Z` span in meters for `rounded_rect` (`> 0`, default `1.0`).
+    #[serde(default = "default_one")]
+    pub depth: f32,
+    /// Corner fillet radius in meters for `rounded_rect` (`>= 0`, clamped to `0.5 * min(width, depth)`, default `0.15`).
+    #[serde(default = "default_corner_radius")]
+    pub corner_radius: f32,
+    /// Vertex count for `ngon` (`3..=512`), point count for `star` (`3..=512`), or tooth count for `gear` (`3..=512`, default `6`).
+    #[serde(default = "default_profile_sides")]
+    pub sides: u32,
+    /// Inner valley radius for `star` (default `0.5 * radius`) or dedendum root radius for `gear` (default `0.78 * radius`).
+    #[serde(default)]
+    pub inner_radius: Option<f32>,
+    /// Involute tooth flank taper fraction (`0.0..=0.45`, default `0.25`) for `gear`.
+    #[serde(default = "default_tooth_taper")]
+    pub tooth_taper: f32,
 }
 
 impl Default for CurveParams {
@@ -111,6 +147,12 @@ impl Default for CurveParams {
             start_angle_deg: 0.0,
             end_angle_deg: 360.0,
             sag: default_catenary_sag(),
+            width: 1.0,
+            depth: 1.0,
+            corner_radius: default_corner_radius(),
+            sides: default_profile_sides(),
+            inner_radius: None,
+            tooth_taper: default_tooth_taper(),
         }
     }
 }
@@ -262,6 +304,13 @@ pub fn eval_curve_with_input(
     )?;
     crate::limits::EvalLimits::require_finite_f32("curve", "end_angle_deg", params.end_angle_deg)?;
     crate::limits::EvalLimits::require_finite_f32("curve", "sag", params.sag)?;
+    crate::limits::EvalLimits::require_finite_f32("curve", "width", params.width)?;
+    crate::limits::EvalLimits::require_finite_f32("curve", "depth", params.depth)?;
+    crate::limits::EvalLimits::require_finite_f32("curve", "corner_radius", params.corner_radius)?;
+    crate::limits::EvalLimits::require_finite_f32("curve", "tooth_taper", params.tooth_taper)?;
+    if let Some(ir) = params.inner_radius {
+        crate::limits::EvalLimits::require_finite_f32("curve", "inner_radius", ir)?;
+    }
     if params.points.len() > crate::limits::EvalLimits::MAX_CURVE_SAMPLES as usize {
         return Err(OpError::InvalidParam {
             op: "curve",
@@ -491,11 +540,203 @@ pub fn eval_curve_with_input(
                 })
                 .collect()
         }
+        CurveMode::RoundedRect => {
+            if params.width <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "width",
+                    reason: format!("rounded_rect width must be > 0, got {}", params.width),
+                });
+            }
+            if params.depth <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "depth",
+                    reason: format!("rounded_rect depth must be > 0, got {}", params.depth),
+                });
+            }
+            if params.corner_radius < 0.0 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "corner_radius",
+                    reason: format!(
+                        "rounded_rect corner_radius must be >= 0, got {}",
+                        params.corner_radius
+                    ),
+                });
+            }
+            let c = Vec3::from_array(params.center);
+            let hx = 0.5 * params.width;
+            let hz = 0.5 * params.depth;
+            let r = params.corner_radius.min(hx.min(hz));
+            let phase = params.start_angle_deg.to_radians();
+            let (cos_p, sin_p) = (libm::cosf(phase), libm::sinf(phase));
+            let rot_xz = |x: f32, z: f32| -> Vec3 {
+                c + Vec3::new(x * cos_p - z * sin_p, 0.0, x * sin_p + z * cos_p)
+            };
+            let mut raw = Vec::new();
+            if r <= 1e-6 {
+                raw.push(rot_xz(hx, hz));
+                raw.push(rot_xz(-hx, hz));
+                raw.push(rot_xz(-hx, -hz));
+                raw.push(rot_xz(hx, -hz));
+            } else {
+                let corner_segs = (samples / 4).max(2);
+                let corners = [
+                    (hx - r, hz - r, 0.0_f32),
+                    (-hx + r, hz - r, std::f32::consts::FRAC_PI_2),
+                    (-hx + r, -hz + r, std::f32::consts::PI),
+                    (hx - r, -hz + r, 3.0 * std::f32::consts::FRAC_PI_2),
+                ];
+                for &(cx, cz, a_start) in &corners {
+                    for s in 0..=corner_segs {
+                        let a =
+                            a_start + std::f32::consts::FRAC_PI_2 * (s as f32 / corner_segs as f32);
+                        let pt = rot_xz(cx + r * libm::cosf(a), cz + r * libm::sinf(a));
+                        if raw
+                            .last()
+                            .is_none_or(|prev: &Vec3| prev.distance_squared(pt) > 1e-10)
+                        {
+                            raw.push(pt);
+                        }
+                    }
+                }
+                while raw.len() > 3
+                    && raw.first().unwrap().distance_squared(*raw.last().unwrap()) <= 1e-10
+                {
+                    raw.pop();
+                }
+            }
+            raw
+        }
+        CurveMode::Ngon => {
+            let k = crate::limits::EvalLimits::require_range_u32(
+                "curve",
+                "sides",
+                params.sides,
+                3,
+                512,
+            )? as usize;
+            if params.radius <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "radius",
+                    reason: format!("ngon radius must be > 0, got {}", params.radius),
+                });
+            }
+            let c = Vec3::from_array(params.center);
+            let phase = params.start_angle_deg.to_radians();
+            (0..k)
+                .map(|i| {
+                    let a = phase + std::f32::consts::TAU * (i as f32 / k as f32);
+                    c + Vec3::new(
+                        params.radius * libm::cosf(a),
+                        0.0,
+                        params.radius * libm::sinf(a),
+                    )
+                })
+                .collect()
+        }
+        CurveMode::Star => {
+            let k = crate::limits::EvalLimits::require_range_u32(
+                "curve",
+                "sides",
+                params.sides,
+                3,
+                512,
+            )? as usize;
+            if params.radius <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "radius",
+                    reason: format!("star radius must be > 0, got {}", params.radius),
+                });
+            }
+            let r_in = params.inner_radius.unwrap_or(0.5 * params.radius);
+            if r_in <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "inner_radius",
+                    reason: format!("star inner_radius must be > 0, got {r_in}"),
+                });
+            }
+            let c = Vec3::from_array(params.center);
+            let phase = params.start_angle_deg.to_radians();
+            let total = 2 * k;
+            (0..total)
+                .map(|j| {
+                    let a = phase + std::f32::consts::TAU * (j as f32 / total as f32);
+                    let r = if j % 2 == 0 { params.radius } else { r_in };
+                    c + Vec3::new(r * libm::cosf(a), 0.0, r * libm::sinf(a))
+                })
+                .collect()
+        }
+        CurveMode::Gear => {
+            let teeth = crate::limits::EvalLimits::require_range_u32(
+                "curve",
+                "sides",
+                params.sides,
+                3,
+                512,
+            )? as usize;
+            if params.radius <= 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "radius",
+                    reason: format!("gear outer radius must be > 0, got {}", params.radius),
+                });
+            }
+            let r_out = params.radius;
+            let r_in = params.inner_radius.unwrap_or(0.78 * r_out);
+            if r_in <= 1e-6 || r_in >= r_out - 1e-6 {
+                return Err(OpError::InvalidParam {
+                    op: "curve",
+                    param: "inner_radius",
+                    reason: format!("gear inner_radius ({r_in}) must be in (0, radius ({r_out}))"),
+                });
+            }
+            let taper = crate::limits::EvalLimits::require_range_f32(
+                "curve",
+                "tooth_taper",
+                params.tooth_taper,
+                0.0,
+                0.45,
+            )?;
+            let c = Vec3::from_array(params.center);
+            let phase = params.start_angle_deg.to_radians();
+            let d_theta = std::f32::consts::TAU / teeth as f32;
+            let flank = taper * 0.25 * d_theta;
+            let mut out = Vec::with_capacity(teeth * 6);
+            for i in 0..teeth {
+                let tc = phase + (i as f32) * d_theta;
+                let a_root_l = tc - (0.25 * d_theta + flank);
+                let a_tip_l = tc - (0.25 * d_theta - flank);
+                let a_tip_m = tc;
+                let a_tip_r = tc + (0.25 * d_theta - flank);
+                let a_root_r = tc + (0.25 * d_theta + flank);
+                let a_valley_m = tc + 0.5 * d_theta;
+                for (r, a) in [
+                    (r_in, a_root_l),
+                    (r_out, a_tip_l),
+                    (r_out, a_tip_m),
+                    (r_out, a_tip_r),
+                    (r_in, a_root_r),
+                    (r_in, a_valley_m),
+                ] {
+                    out.push(c + Vec3::new(r * libm::cosf(a), 0.0, r * libm::sinf(a)));
+                }
+            }
+            out
+        }
         CurveMode::Catenary => unreachable!(),
     };
 
+    let is_closed = matches!(
+        params.mode,
+        CurveMode::RoundedRect | CurveMode::Ngon | CurveMode::Star | CurveMode::Gear
+    ) || params.closed;
     crate::limits::EvalLimits::check_output_budget("curve", "points/samples", positions.len(), 1)?;
-    build_polyline_geometry(positions, params.closed)
+    build_polyline_geometry(positions, is_closed)
 }
 
 /// Resamples polyline primitives to uniform arc-length steps while interpolating all Point attributes.
@@ -852,6 +1093,10 @@ pub struct ExtrudeParams {
     pub direction: [f32; 3],
     #[serde(default)]
     pub individual_faces: bool,
+    /// Optional multi-step molding profile `[[inset_1, distance_1], [inset_2, distance_2], ...]`
+    /// applied sequentially to the extruded front cap(s) (`1..=64` steps; overrides single-step `inset`/`distance` when non-empty).
+    #[serde(default)]
+    pub steps: Vec<[f32; 2]>,
 }
 
 impl Default for ExtrudeParams {
@@ -866,6 +1111,7 @@ impl Default for ExtrudeParams {
             divisions: 1,
             direction: [0.0, 1.0, 0.0],
             individual_faces: false,
+            steps: Vec::new(),
         }
     }
 }
@@ -983,7 +1229,289 @@ fn resolve_extrude_field(
     }
 }
 
+/// Converts closed `Polyline` primitives into ear-clipped planar `Polygon` patches when `input`
+/// contains no `Polygon` primitives, enabling direct 2-node `curve(closed=true) -> extrude` solid prisms.
+fn cap_closed_polylines_for_extrude(
+    input: &Geometry,
+    group: Option<&str>,
+    fixed_dir: Vec3,
+) -> Result<Option<(Geometry, Option<String>)>, OpError> {
+    let prim_count = input.prim_count();
+    if (0..prim_count).any(|p| input.topology.prim_kind(p) == PrimKind::Polygon) {
+        return Ok(None);
+    }
+
+    let selected_prims: Vec<bool> = match group {
+        None => vec![true; prim_count],
+        Some(gname) => {
+            let grp = input
+                .get_group(gname)
+                .ok_or_else(|| OpError::group_not_found(input, gname))?;
+            match grp.domain {
+                AttributeDomain::Primitive => grp.mask.as_ref().clone(),
+                _ => {
+                    let pt_mask = input
+                        .resolve_point_mask(gname)
+                        .ok_or_else(|| OpError::group_not_found(input, gname))?;
+                    (0..prim_count)
+                        .map(|p| {
+                            let pts = input.topology.prim_points(p);
+                            !pts.is_empty() && pts.iter().all(|&pt| pt_mask[pt as usize])
+                        })
+                        .collect()
+                }
+            }
+        }
+    };
+
+    let positions = input.positions();
+    let mut new_v2p: Vec<u32> = Vec::new();
+    let mut new_offsets: Vec<u32> = vec![0];
+    let mut new_kinds: Vec<PrimKind> = Vec::new();
+    let mut prim_gather: Vec<usize> = Vec::new();
+    let mut capped_mask: Vec<bool> = Vec::new();
+    let mut converted_any = false;
+
+    for (p_idx, &sel) in selected_prims.iter().enumerate() {
+        let kind = input.topology.prim_kind(p_idx);
+        let pts = input.topology.prim_points(p_idx);
+        if let PrimKind::Polyline { closed } = kind
+            && sel
+            && pts.len() >= 3
+        {
+            let implicitly_closed = pts.len() >= 4
+                && positions[pts[0] as usize].distance(positions[*pts.last().unwrap() as usize])
+                    < 1e-5;
+            if closed || implicitly_closed {
+                let mut ring: Vec<u32> = Vec::with_capacity(pts.len());
+                for &pt in pts {
+                    if ring.last().is_none_or(|&prev| {
+                        positions[prev as usize].distance_squared(positions[pt as usize]) > 1e-12
+                    }) {
+                        ring.push(pt);
+                    }
+                }
+                while ring.len() > 3
+                    && positions[ring[0] as usize]
+                        .distance_squared(positions[*ring.last().unwrap() as usize])
+                        <= 1e-10
+                {
+                    ring.pop();
+                }
+                if ring.len() >= 3 {
+                    let n_raw = crate::normals::polygon_newell_twice_area_vec(positions, &ring)
+                        .normalize_or_zero();
+                    let pref = if fixed_dir.dot(n_raw).abs() > 1e-4 {
+                        fixed_dir
+                    } else if n_raw.z.abs() > 1e-4 {
+                        Vec3::Z
+                    } else if n_raw.y.abs() > 1e-4 {
+                        Vec3::Y
+                    } else {
+                        Vec3::X
+                    };
+                    if n_raw.dot(pref) < 0.0 {
+                        ring.reverse();
+                    }
+                    let tris = crate::loft_thicken::triangulate_planar_loop_3d(positions, &ring);
+                    if !tris.is_empty() {
+                        converted_any = true;
+                        for tri in tris {
+                            new_v2p.extend_from_slice(&tri);
+                            new_offsets.push(new_v2p.len() as u32);
+                            new_kinds.push(PrimKind::Polygon);
+                            prim_gather.push(p_idx);
+                            capped_mask.push(true);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        new_v2p.extend_from_slice(pts);
+        new_offsets.push(new_v2p.len() as u32);
+        new_kinds.push(kind);
+        prim_gather.push(p_idx);
+        capped_mask.push(false);
+    }
+
+    if !converted_any {
+        return Ok(None);
+    }
+
+    crate::limits::EvalLimits::check_output_budget(
+        "extrude",
+        "inputs",
+        input.point_count(),
+        new_kinds.len(),
+    )?;
+
+    let prim_attribs = input
+        .prim_attribs
+        .iter()
+        .map(|(k, col)| (k.clone(), col.gather(&prim_gather)))
+        .collect();
+    let mut groups = BTreeMap::new();
+    for (gname, grp) in &input.groups {
+        match grp.domain {
+            AttributeDomain::Point | AttributeDomain::Detail => {
+                groups.insert(gname.clone(), grp.clone());
+            }
+            AttributeDomain::Primitive => {
+                groups.insert(
+                    gname.clone(),
+                    ElementGroup::new(
+                        AttributeDomain::Primitive,
+                        prim_gather.iter().map(|&i| grp.mask[i]).collect(),
+                    ),
+                );
+            }
+            AttributeDomain::Vertex => {}
+        }
+    }
+    let has_uncapped = capped_mask.iter().any(|&c| !c);
+    let override_group = if has_uncapped {
+        groups.insert(
+            "__extrude_capped".to_string(),
+            ElementGroup::new(AttributeDomain::Primitive, capped_mask),
+        );
+        Some("__extrude_capped".to_string())
+    } else {
+        None
+    };
+
+    let sheet = Geometry {
+        point_count: input.point_count(),
+        topology: Topology::from_raw(new_v2p, new_offsets, new_kinds)?,
+        point_attribs: input.point_attribs.clone(),
+        vertex_attribs: BTreeMap::new(),
+        prim_attribs,
+        detail_attribs: input.detail_attribs.clone(),
+        groups,
+        prototypes: input.prototypes.clone(),
+    };
+    Ok(Some((sheet, override_group)))
+}
+
 pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry, OpError> {
+    crate::limits::EvalLimits::require_finite_vec3("extrude", "direction", params.direction)?;
+    let fixed_dir = {
+        let d = Vec3::from_array(params.direction);
+        if d.length_squared() > 1e-12 {
+            d.normalize()
+        } else {
+            Vec3::Y
+        }
+    };
+
+    let capped_opt = cap_closed_polylines_for_extrude(input, params.group.as_deref(), fixed_dir)?;
+    let from_closed_curve = capped_opt.is_some();
+    let (working_input, first_group) = match &capped_opt {
+        Some((sheet, Some(ovr))) => (sheet, Some(ovr.clone())),
+        Some((sheet, None)) => (sheet, None),
+        None => (input, params.group.clone()),
+    };
+
+    let mut out = if params.steps.is_empty() {
+        let mut step_params = params.clone();
+        step_params.group = first_group;
+        eval_extrude_single(working_input, &step_params, !from_closed_curve)?
+    } else {
+        if params.steps.len() > crate::limits::EvalLimits::MAX_EXTRUDE_DIVISIONS as usize {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "steps",
+                reason: format!(
+                    "extrude steps count ({}) exceeds safety limit ({})",
+                    params.steps.len(),
+                    crate::limits::EvalLimits::MAX_EXTRUDE_DIVISIONS
+                ),
+            });
+        }
+        for &[s_inset, s_dist] in &params.steps {
+            crate::limits::EvalLimits::require_finite_f32("extrude", "steps", s_inset)?;
+            crate::limits::EvalLimits::require_finite_f32("extrude", "steps", s_dist)?;
+            if s_inset.abs() <= 1e-7 && s_dist.abs() <= 1e-7 {
+                return Err(OpError::InvalidParam {
+                    op: "extrude",
+                    param: "steps",
+                    reason: "each extrude step [inset, distance] must have non-zero inset or distance to avoid zero-area faces".to_string(),
+                });
+            }
+        }
+
+        let mut cur: Option<Geometry> = None;
+        let mut acc_side: Vec<bool> = Vec::new();
+        for (step_idx, &[s_inset, s_dist]) in params.steps.iter().enumerate() {
+            let mut step_params = params.clone();
+            step_params.steps.clear();
+            step_params.inset = s_inset;
+            step_params.distance = s_dist;
+            if step_idx == 0 {
+                step_params.group = first_group.clone();
+                let next = eval_extrude_single(working_input, &step_params, false)?;
+                acc_side = next.get_group("extrude_side").map_or_else(
+                    || vec![false; next.prim_count()],
+                    |g| g.mask.as_ref().clone(),
+                );
+                cur = Some(next);
+            } else {
+                step_params.group = Some("extrude_front".to_string());
+                step_params.distance_attrib = None;
+                step_params.inset_attrib = None;
+                let mut prev = cur.take().unwrap();
+                prev.insert_group("__extrude_acc_side", AttributeDomain::Primitive, acc_side)?;
+                let mut next = eval_extrude_single(&prev, &step_params, false)?;
+                let mapped_prev = next.groups.remove("__extrude_acc_side").map_or_else(
+                    || vec![false; next.prim_count()],
+                    |g| g.mask.as_ref().clone(),
+                );
+                let step_side = next.get_group("extrude_side").map_or_else(
+                    || vec![false; next.prim_count()],
+                    |g| g.mask.as_ref().clone(),
+                );
+                acc_side = mapped_prev
+                    .into_iter()
+                    .zip(step_side)
+                    .map(|(a, b)| a || b)
+                    .collect();
+                cur = Some(next);
+            }
+        }
+        let mut finished = cur.unwrap();
+        finished.insert_group("extrude_side", AttributeDomain::Primitive, acc_side)?;
+        if !from_closed_curve
+            && (finished.get_attrib(AttributeDomain::Point, "N").is_some()
+                || finished
+                    .get_attrib(AttributeDomain::Primitive, "N")
+                    .is_some())
+        {
+            crate::normals::refresh_deformed_normals(&mut finished, 42.0, 1.5)?;
+        }
+        finished
+    };
+
+    out.groups.remove("__extrude_capped");
+    if from_closed_curve {
+        out = crate::normals::eval_normals(
+            &out,
+            &crate::normals::NormalsParams {
+                mode: crate::normals::NormalsMode::FaceWeighted,
+                crease_angle_deg: 42.0,
+                weight_power: 2.0,
+                ..Default::default()
+            },
+        )?;
+    }
+    out.validate()?;
+    Ok(out)
+}
+
+fn eval_extrude_single(
+    input: &Geometry,
+    params: &ExtrudeParams,
+    refresh_normals: bool,
+) -> Result<Geometry, OpError> {
     let divs = crate::limits::EvalLimits::require_range_u32(
         "extrude",
         "divisions",
@@ -1228,6 +1756,7 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
         // A directed half-edge (u -> v) on a selected face is on the patch boundary iff (v -> u) is NOT in selected_half_edges!
         let mut boundary_edges: Vec<(u32, u32, usize)> = Vec::new();
         let mut pt_inset_dir: HashMap<u32, Vec3> = HashMap::new();
+        let mut pt_inset_first: HashMap<u32, Vec3> = HashMap::new();
 
         for &(u, v) in &selected_half_edges {
             if !selected_half_edges.contains(&(v, u)) {
@@ -1239,6 +1768,10 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
                 let inward = prim_normals[owner].cross(edge_dir).normalize_or_zero();
                 *pt_inset_dir.entry(u).or_insert(Vec3::ZERO) += inward;
                 *pt_inset_dir.entry(v).or_insert(Vec3::ZERO) += inward;
+                if inward != Vec3::ZERO {
+                    pt_inset_first.entry(u).or_insert(inward);
+                    pt_inset_first.entry(v).or_insert(inward);
+                }
             }
         }
         // Sort boundary edges deterministically
@@ -1282,12 +1815,15 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
                     params.distance * dist_pt_scale.as_ref().map_or(1.0, |s| s[pt as usize]);
                 let pt_inset =
                     params.inset * inset_pt_scale.as_ref().map_or(1.0, |s| s[pt as usize]);
-                let inset_vec = pt_inset_dir
+                let bisector = pt_inset_dir
                     .get(&pt)
                     .copied()
                     .unwrap_or(Vec3::ZERO)
-                    .normalize_or_zero()
-                    * (pt_inset * frac);
+                    .normalize_or_zero();
+                let miter_scale = pt_inset_first
+                    .get(&pt)
+                    .map_or(1.0, |n0| 1.0 / bisector.dot(*n0).abs().max(0.45));
+                let inset_vec = bisector * (pt_inset * frac * miter_scale);
                 let p_new = p0 + inset_vec + ext_dir * (pt_dist * frac);
                 let new_idx = new_positions.len() as u32;
                 new_positions.push(p_new);
@@ -1436,8 +1972,9 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
         groups,
         prototypes: input.prototypes.clone(),
     };
-    if out.get_attrib(AttributeDomain::Point, "N").is_some()
-        || out.get_attrib(AttributeDomain::Primitive, "N").is_some()
+    if refresh_normals
+        && (out.get_attrib(AttributeDomain::Point, "N").is_some()
+            || out.get_attrib(AttributeDomain::Primitive, "N").is_some())
     {
         crate::normals::refresh_deformed_normals(&mut out, 42.0, 1.5)?;
     }

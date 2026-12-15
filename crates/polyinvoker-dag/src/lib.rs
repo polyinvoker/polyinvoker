@@ -444,12 +444,18 @@ impl DagEngine {
 
             if inspect_all_nodes && node_name != target {
                 let known_hash = Some(self.content_hash_of(&geo));
-                let report =
-                    inspect_geometry_with_hash(node_name.clone(), &geo, known_hash, elapsed_ms, cache_hit, &[])
-                        .map_err(|source| DagError::Inspect {
-                            node: node_name.clone(),
-                            source,
-                        })?;
+                let report = inspect_geometry_with_hash(
+                    node_name.clone(),
+                    &geo,
+                    known_hash,
+                    elapsed_ms,
+                    cache_hit,
+                    &[],
+                )
+                .map_err(|source| DagError::Inspect {
+                    node: node_name.clone(),
+                    source,
+                })?;
                 node_reports.insert(node_name.clone(), report);
             }
 

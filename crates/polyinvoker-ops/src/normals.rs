@@ -602,40 +602,39 @@ fn extract_fallback_vertex_normals(geo: &Geometry) -> Vec<Vec3> {
 struct InlineEdgePolys {
     inline: [u32; 2],
     len: u8,
-    extra: Option<Box<Vec<u32>>>,
+    extra: Vec<u32>,
 }
 
 impl InlineEdgePolys {
     #[inline]
     fn push_unique(&mut self, p: u32) {
-        for i in 0..(self.len.min(2) as usize) {
-            if self.inline[i] == p {
-                return;
-            }
-        }
-        if let Some(ex) = &self.extra
-            && ex.contains(&p)
+        if self
+            .inline
+            .iter()
+            .take(self.len.min(2) as usize)
+            .any(|&v| v == p)
         {
+            return;
+        }
+        if self.extra.contains(&p) {
             return;
         }
         if self.len < 2 {
             self.inline[self.len as usize] = p;
             self.len += 1;
         } else {
-            self.extra.get_or_insert_with(|| Box::new(Vec::with_capacity(2))).push(p);
+            self.extra.push(p);
             self.len = self.len.saturating_add(1);
         }
     }
 
     #[inline]
     fn for_each(&self, mut f: impl FnMut(usize)) {
-        for i in 0..(self.len.min(2) as usize) {
-            f(self.inline[i] as usize);
+        for &v in self.inline.iter().take(self.len.min(2) as usize) {
+            f(v as usize);
         }
-        if let Some(ex) = &self.extra {
-            for &p in ex.iter() {
-                f(p as usize);
-            }
+        for &p in &self.extra {
+            f(p as usize);
         }
     }
 }

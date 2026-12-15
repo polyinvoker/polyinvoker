@@ -330,7 +330,7 @@ enum Commands {
         #[arg(required_unless_present = "demo", conflicts_with = "demo")]
         input: Option<PathBuf>,
 
-        /// Launch a built-in interactive demo without cloning the repository (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree)
+        /// Launch a built-in interactive demo without cloning the repository (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree, clay_chronometer)
         #[arg(
             long,
             num_args = 0..=1,

@@ -1826,16 +1826,18 @@ pub fn eval_clip(input: &Geometry, params: &ClipParams) -> Result<Geometry, OpEr
     if params.keep != ClipKeep::Both
         && input.prim_count() > 0
         && (0..input.prim_count()).all(|p| input.topology.prim_kind(p) == PrimKind::Polygon)
+        && let Some(partitioned) = try_partitioned_halfspace_clip(input, params, origin, norm)?
     {
-        if let Some(partitioned) = try_partitioned_halfspace_clip(input, params, origin, norm)? {
-            return Ok(partitioned);
-        }
+        return Ok(partitioned);
     }
 
     eval_clip_manifold_core(input, &bounds, params, origin, norm)
 }
 
-fn ensure_vertex_normals_for_clip_merge(geo: &mut Geometry, crease_angle_deg: f32) -> Result<(), OpError> {
+fn ensure_vertex_normals_for_clip_merge(
+    geo: &mut Geometry,
+    crease_angle_deg: f32,
+) -> Result<(), OpError> {
     if geo.get_attrib(AttributeDomain::Vertex, "N").is_some() || geo.prim_count() == 0 {
         return Ok(());
     }
@@ -1854,7 +1856,10 @@ fn ensure_vertex_normals_for_clip_merge(geo: &mut Geometry, crease_angle_deg: f3
     Ok(())
 }
 
-fn subset_polygon_primitives(input: &Geometry, keep_prim_mask: &[bool]) -> Result<Geometry, OpError> {
+fn subset_polygon_primitives(
+    input: &Geometry,
+    keep_prim_mask: &[bool],
+) -> Result<Geometry, OpError> {
     let mut pt_remap: Vec<u32> = vec![u32::MAX; input.point_count()];
     let mut pt_gather: Vec<usize> = Vec::new();
     let mut new_v2p: Vec<u32> = Vec::new();
@@ -2090,7 +2095,8 @@ fn try_partitioned_halfspace_clip(
     if n_straddle > 0 {
         let straddle_geo = subset_polygon_primitives(input, &straddle_mask)?;
         if let Some(sb) = straddle_geo.compute_bounds() {
-            let clipped_straddle = eval_clip_manifold_core(&straddle_geo, &sb, params, origin, norm)?;
+            let clipped_straddle =
+                eval_clip_manifold_core(&straddle_geo, &sb, params, origin, norm)?;
             if clipped_straddle.prim_count() > 0 {
                 pieces.push(clipped_straddle);
             }

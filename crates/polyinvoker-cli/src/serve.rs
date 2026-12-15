@@ -34,6 +34,10 @@ pub const BUILTIN_DEMOS: &[(&str, &str)] = &[
     ("rope_bridge", include_str!("../demos/rope_bridge.toml")),
     ("stone_archway", include_str!("../demos/stone_archway.toml")),
     ("stylized_tree", include_str!("../demos/stylized_tree.toml")),
+    (
+        "clay_chronometer",
+        include_str!("../demos/clay_chronometer.toml"),
+    ),
 ];
 
 pub fn resolve_builtin_demo(name: &str) -> Result<(&'static str, &'static str)> {

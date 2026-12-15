@@ -82,11 +82,7 @@ impl ToolCallOutput {
 }
 
 fn summarize_report_compact(rep: &GeoReport) -> Value {
-    let failed_assertions: Vec<_> = rep
-        .assertion_results
-        .iter()
-        .filter(|a| !a.passed)
-        .collect();
+    let failed_assertions: Vec<_> = rep.assertion_results.iter().filter(|a| !a.passed).collect();
     json!({
         "node": rep.node,
         "content_hash": rep.content_hash,
@@ -1816,10 +1812,7 @@ mod tests {
 
     #[test]
     fn mcp_batch_patch_rename_save_compact_views_and_fuzzy_diagnostics_work() {
-        let tmp = std::env::temp_dir().join(format!(
-            "polyi_mcp_batch_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("polyi_mcp_batch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let mut srv = McpServer::with_root(&tmp).unwrap();
@@ -1878,7 +1871,10 @@ mod tests {
             .unwrap();
         assert_eq!(init["isError"], false);
         let init_txt = init["content"][0]["text"].as_str().unwrap();
-        assert!(!init_txt.contains('\n'), "compact_report should emit single-line JSON");
+        assert!(
+            !init_txt.contains('\n'),
+            "compact_report should emit single-line JSON"
+        );
 
         // 3. Atomic batch patch: rename node -> add bevel + clay tag -> update params -> update output -> save_path + render turntable!
         let batch_res = srv
@@ -1930,12 +1926,21 @@ mod tests {
         let batch_json: Value =
             serde_json::from_str(batch_res["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(batch_json["report"]["assertions_passed"], true);
-        assert_eq!(batch_json["report"]["craft_hints"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            batch_json["report"]["craft_hints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
         assert!((batch_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.2).abs() < 1e-3);
 
         // Verify saved TOML reloads identically with `$w` template preserved!
         let saved_toml = fs::read_to_string(tmp.join("saved_clay.toml")).unwrap();
-        assert!(saved_toml.contains("$w"), "saved TOML must preserve parameter template: {saved_toml}");
+        assert!(
+            saved_toml.contains("$w"),
+            "saved TOML must preserve parameter template: {saved_toml}"
+        );
         let reloaded = GraphIr::from_toml_str(&saved_toml).unwrap();
         assert!(reloaded.nodes.contains_key("base_block"));
         assert!(!reloaded.nodes.contains_key("raw_box"));

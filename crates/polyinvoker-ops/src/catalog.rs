@@ -94,9 +94,9 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             { "op": "blast", "group": "top", "keep_selected": false }
         ),
         entry!(
-            "extrude", [], "modeling", "1", ["geometry"],
-            "Extrude selected polygon faces along normals or directions with optional per-face/point `distance_attrib` and `inset_attrib` fields.",
-            { "op": "extrude", "group": "top", "distance": 0.4, "inset": 0.05 }
+            "extrude", [], "modeling", "1", ["geometry_or_closed_curves"],
+            "Extrude polygon faces or cap+extrude closed polyline curves into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
+            { "op": "extrude", "group": "top", "steps": [[0.0, 0.25], [0.04, 0.03], [0.05, -0.04]] }
         ),
         entry!(
             "subdivide", [], "modeling", "1", ["geometry"],
@@ -178,8 +178,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         // ---- curves ----
         entry!(
             "curve", ["line", "path"], "curves", "0 or 1", ["optional_point_source"],
-            "Create straight polylines, Catmull-Rom/Bezier splines, XZ-plane arcs (`mode=\"arc\"`), helices, or hanging catenary curves.",
-            { "op": "curve", "mode": "catenary", "start": [-1.5, 1.2, 0.0], "end": [1.5, 1.2, 0.0], "sag": 0.25, "samples": 16 }
+            "Create polylines, Catmull-Rom/Bezier splines, XZ-plane arcs (`arc`), helices, catenaries, or closed profile loops (`rounded_rect`, `ngon`, `star`, `gear`).",
+            { "op": "curve", "mode": "gear", "sides": 16, "radius": 0.45, "inner_radius": 0.36, "tooth_taper": 0.25 }
         ),
         entry!(
             "resample", [], "curves", "1", ["polylines"],

@@ -108,14 +108,8 @@ fn material_palette_rgb(name: &str) -> Vec3 {
         "concrete" => Vec3::new(0.67, 0.68, 0.70),
         "concrete_floor" => Vec3::new(0.50, 0.53, 0.57),
         "brick" => Vec3::new(0.74, 0.35, 0.27),
-        "plaster"
-        | "white_model"
-        | "white_clay"
-        | "sculpt_clay"
-        | "alabaster"
-        | "gypsum"
-        | "porcelain"
-        | "chalk" => Vec3::new(0.84, 0.82, 0.77),
+        "plaster" | "white_model" | "white_clay" | "sculpt_clay" | "alabaster" | "gypsum"
+        | "porcelain" | "chalk" => Vec3::new(0.84, 0.82, 0.77),
         "tile" => Vec3::new(0.54, 0.71, 0.73),
         "asphalt" => Vec3::new(0.30, 0.32, 0.35),
         "rust" => Vec3::new(0.66, 0.35, 0.21),
@@ -634,7 +628,11 @@ fn build_views_for_preset(
                 2,
                 2,
                 vec![
-                    make_iso_basis("ISO", Vec3::new(1.0, 0.74, 1.0), Some(RenderColorMode::Clay)),
+                    make_iso_basis(
+                        "ISO",
+                        Vec3::new(1.0, 0.74, 1.0),
+                        Some(RenderColorMode::Clay),
+                    ),
                     make_iso_basis(
                         "REAR",
                         Vec3::new(-0.92, 0.66, -1.0),
@@ -1129,14 +1127,7 @@ fn render_tile(
     ];
 
     let Some(b) = bounds.filter(Aabb::is_finite) else {
-        draw_hud(
-            &mut buf,
-            tile_w,
-            tile_h,
-            view.label,
-            tile_mode,
-            is_focused,
-        );
+        draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
         return buf;
     };
 
@@ -1165,14 +1156,7 @@ fn render_tile(
     let span_y = (vmax.y - vmin.y).max(1e-3);
     let span = span_x.max(span_y) * 1.18;
     if !span.is_finite() || !center_2d.is_finite() {
-        draw_hud(
-            &mut buf,
-            tile_w,
-            tile_h,
-            view.label,
-            tile_mode,
-            is_focused,
-        );
+        draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
         return buf;
     }
     let half_span = span * 0.5;
@@ -1290,10 +1274,12 @@ fn render_tile(
 
         let fx_start = min_x as f32 + 0.5;
         let fy_start = min_y as f32 + 0.5;
-        let mut w0_row =
-            ((s1.x - fx_start) * (s2.y - fy_start) - (s1.y - fy_start) * (s2.x - fx_start)) * inv_area2;
-        let mut w1_row =
-            ((s2.x - fx_start) * (s0.y - fy_start) - (s2.y - fy_start) * (s0.x - fx_start)) * inv_area2;
+        let mut w0_row = ((s1.x - fx_start) * (s2.y - fy_start)
+            - (s1.y - fy_start) * (s2.x - fx_start))
+            * inv_area2;
+        let mut w1_row = ((s2.x - fx_start) * (s0.y - fy_start)
+            - (s2.y - fy_start) * (s0.x - fx_start))
+            * inv_area2;
 
         let dz02 = s0.z - s2.z;
         let dz12 = s1.z - s2.z;
@@ -1546,7 +1532,11 @@ fn render_tile(
                     // Blend slightly along the dominant tangent direction of the edge
                     let horiz = (ln + ls - 2.0 * lm).abs();
                     let vert = (lw + le - 2.0 * lm).abs();
-                    let (nb0, nb1) = if horiz >= vert { (c_w, c_e) } else { (c_n, c_s) };
+                    let (nb0, nb1) = if horiz >= vert {
+                        (c_w, c_e)
+                    } else {
+                        (c_n, c_s)
+                    };
                     let blend = 0.24f32;
                     buf[idx].rgb = [
                         (f32::from(c_m[0]) * (1.0 - blend)
@@ -1564,14 +1554,7 @@ fn render_tile(
         }
     }
 
-    draw_hud(
-        &mut buf,
-        tile_w,
-        tile_h,
-        view.label,
-        tile_mode,
-        is_focused,
-    );
+    draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
     buf
 }
 
@@ -1957,7 +1940,8 @@ pub fn render_quad_sheet_png(
     )?;
     let clip_box = resolve_focus_aabb(geo, options)?;
     let bounds = clip_box.or_else(|| geo.compute_bounds());
-    let (grid_cols, grid_rows, views) = build_views_for_preset(options.view_preset, options.color_mode);
+    let (grid_cols, grid_rows, views) =
+        build_views_for_preset(options.view_preset, options.color_mode);
     let any_tile_uses_shadows = views.iter().any(|v| {
         matches!(
             v.mode_override.unwrap_or(options.color_mode),

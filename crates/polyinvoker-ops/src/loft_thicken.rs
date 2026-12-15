@@ -245,7 +245,7 @@ fn point_in_tri_2d(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -
     !(has_neg && has_pos)
 }
 
-fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Vec<[u32; 3]> {
+pub(crate) fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Vec<[u32; 3]> {
     let n = ring.len();
     if n < 3 {
         return Vec::new();
@@ -271,7 +271,7 @@ fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Vec<[u32; 3]>
         })
         .collect();
 
-    // Preserve exact `ring` winding so perimeter edges always pair oppositely with the lofted skin!
+    // Preserve exact `ring` winding so perimeter edges always pair oppositely with extruded/lofted walls!
     let mut rem: Vec<usize> = (0..n).collect();
 
     let mut tris = Vec::with_capacity(n - 2);
@@ -279,7 +279,9 @@ fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Vec<[u32; 3]>
     while rem.len() > 3 && guard < n * n + 8 {
         guard += 1;
         let m = rem.len();
-        let mut clipped = false;
+        let mut best_ear: Option<(usize, f32)> = None;
+        let mut fallback_ear: Option<(usize, f32)> = None;
+
         for i in 0..m {
             let i_prev = rem[(i + m - 1) % m];
             let i_curr = rem[i];
@@ -288,23 +290,40 @@ fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Vec<[u32; 3]>
             let b = pts_2d[i_curr];
             let c = pts_2d[i_next];
             let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
-            if cross <= 1e-7 {
+            if fallback_ear.is_none_or(|(_, best_c)| cross > best_c) {
+                fallback_ear = Some((i, cross));
+            }
+            if cross <= 1e-8 {
                 continue;
             }
             let has_inside = rem.iter().any(|&other| {
-                other != i_prev
-                    && other != i_curr
-                    && other != i_next
-                    && point_in_tri_2d(pts_2d[other], a, b, c)
+                if other == i_prev || other == i_curr || other == i_next {
+                    return false;
+                }
+                let p = pts_2d[other];
+                let near_corner = ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2) < 1e-10)
+                    || ((p.0 - b.0).powi(2) + (p.1 - b.1).powi(2) < 1e-10)
+                    || ((p.0 - c.0).powi(2) + (p.1 - c.1).powi(2) < 1e-10);
+                !near_corner && point_in_tri_2d(p, a, b, c)
             });
             if !has_inside {
-                tris.push([ring[i_prev], ring[i_curr], ring[i_next]]);
-                rem.remove(i);
-                clipped = true;
-                break;
+                let ab2 = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
+                let bc2 = (c.0 - b.0).powi(2) + (c.1 - b.1).powi(2);
+                let ca2 = (a.0 - c.0).powi(2) + (a.1 - c.1).powi(2);
+                let quality = cross / (ab2 + bc2 + ca2).max(1e-12);
+                if best_ear.is_none_or(|(_, best_q)| quality > best_q) {
+                    best_ear = Some((i, quality));
+                }
             }
         }
-        if !clipped {
+
+        if let Some((pick, _)) = best_ear.or(fallback_ear) {
+            let i_prev = rem[(pick + m - 1) % m];
+            let i_curr = rem[pick];
+            let i_next = rem[(pick + 1) % m];
+            tris.push([ring[i_prev], ring[i_curr], ring[i_next]]);
+            rem.remove(pick);
+        } else {
             break;
         }
     }

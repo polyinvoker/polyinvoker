@@ -2005,10 +2005,9 @@ impl<'a> BoundAttrSource<'a> {
                     &geo.topology.vertex_to_point,
                     geo.get_attrib(AttributeDomain::Point, "P").unwrap(),
                 ),
-                AttributeDomain::Primitive => Self::FallbackVec3(
-                    ctx.prim_centroids.as_deref().unwrap_or(&[]),
-                    Vec3::ZERO,
-                ),
+                AttributeDomain::Primitive => {
+                    Self::FallbackVec3(ctx.prim_centroids.as_deref().unwrap_or(&[]), Vec3::ZERO)
+                }
                 AttributeDomain::Detail => Self::Const(Val::F3(
                     geo.compute_bounds()
                         .map_or(Vec3::ZERO, |b| b.centroid_vec()),
@@ -2147,9 +2146,10 @@ impl CompiledProgram {
                 Expr::Str(s) => CExpr::Str(s.clone()),
                 Expr::Attr(name) => CExpr::Attr(intern_attr(name)),
                 Expr::Local(name) => CExpr::Local(intern_local(name), name.clone()),
-                Expr::Component(inner, idx) => {
-                    CExpr::Component(Box::new(compile_expr(inner, intern_local, intern_attr)), *idx)
-                }
+                Expr::Component(inner, idx) => CExpr::Component(
+                    Box::new(compile_expr(inner, intern_local, intern_attr)),
+                    *idx,
+                ),
                 Expr::Neg(inner) => {
                     CExpr::Neg(Box::new(compile_expr(inner, intern_local, intern_attr)))
                 }
@@ -2298,12 +2298,7 @@ fn eval_cexpr(
         }
         CExpr::Call(func, args) => {
             if args.len() <= 4 {
-                let mut stack_args = [
-                    Val::F1(0.0),
-                    Val::F1(0.0),
-                    Val::F1(0.0),
-                    Val::F1(0.0),
-                ];
+                let mut stack_args = [Val::F1(0.0), Val::F1(0.0), Val::F1(0.0), Val::F1(0.0)];
                 for (i, a) in args.iter().enumerate() {
                     stack_args[i] = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
                 }
@@ -2457,9 +2452,10 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
     #[cfg(not(target_arch = "wasm32"))]
     let attr_writes: Vec<Vec<(usize, Val)>> = if len >= 2048 {
         use rayon::prelude::*;
+        type AttrSlotWrites = Vec<Vec<(usize, Val)>>;
         let chunk_size = 2048usize;
         let num_chunks = len.div_ceil(chunk_size);
-        let chunk_results: Result<Vec<Vec<Vec<(usize, Val)>>>, OpError> = (0..num_chunks)
+        let chunk_results: Result<Vec<AttrSlotWrites>, OpError> = (0..num_chunks)
             .into_par_iter()
             .map(|c| {
                 let s = c * chunk_size;
