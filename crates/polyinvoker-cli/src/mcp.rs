@@ -288,26 +288,6 @@ impl McpServer {
         Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
-    /// Compare a lexically-normalized path against `self.workspace_root`, handling Windows
-    /// `\\?\` verbatim prefixes added by `fs::canonicalize` on `self.workspace_root` when callers
-    /// pass ordinary absolute paths such as `D:\repo\file.toml`.
-    fn lexical_within_root(&self, normalized: &Path) -> bool {
-        fn strip_verbatim(p: &Path) -> PathBuf {
-            #[cfg(windows)]
-            {
-                let s = p.to_string_lossy();
-                if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-                    return PathBuf::from(format!(r"\\{rest}"));
-                }
-                if let Some(rest) = s.strip_prefix(r"\\?\") {
-                    return PathBuf::from(rest);
-                }
-            }
-            p.to_path_buf()
-        }
-        strip_verbatim(normalized).starts_with(strip_verbatim(&self.workspace_root))
-    }
-
     fn resolve_sandbox_read_path(&self, raw: &str, allowed_exts: &[&str]) -> Result<PathBuf> {
         if raw.trim().is_empty() || raw.contains('\0') {
             bail!("invalid empty or NUL-containing path");
@@ -333,12 +313,9 @@ impl McpServer {
                 c => normalized.push(c),
             }
         }
-        if !self.lexical_within_root(&normalized) {
-            bail!(
-                "refusing to read '{}': path escapes MCP workspace root",
-                raw
-            );
-        }
+        // Canonicalize first so Windows 8.3 short paths (`RUNNER~1`), `\\?\` verbatim prefixes,
+        // and macOS `/var` -> `/private/var` symlinks match `self.workspace_root` accurately,
+        // while strictly rejecting any real path or symlink target outside `self.workspace_root`.
         let canon = fs::canonicalize(&normalized)
             .map_err(|_| anyhow!("graph file '{}' does not exist inside MCP workspace", raw))?;
         if !canon.starts_with(&self.workspace_root) {
@@ -399,14 +376,54 @@ impl McpServer {
                 c => normalized.push(c),
             }
         }
-        if !self.lexical_within_root(&normalized) {
+        // Resolve the deepest existing ancestor via `fs::canonicalize` and re-attach any
+        // not-yet-created tail components. This handles Windows 8.3 short paths (`RUNNER~1`),
+        // `\\?\` verbatim prefixes, and macOS `/var` -> `/private/var` symlinks while strictly
+        // confining writes inside `self.workspace_root`.
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let mut cursor = normalized.as_path();
+        let canon_ancestor = loop {
+            if cursor.exists() {
+                break fs::canonicalize(cursor).with_context(|| {
+                    format!("failed to verify output directory '{}'", cursor.display())
+                })?;
+            }
+            let Some(file_name) = cursor.file_name() else {
+                bail!(
+                    "refusing to write '{}': path escapes MCP workspace root '{}'",
+                    raw,
+                    self.workspace_root.display()
+                );
+            };
+            tail.push(file_name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                bail!(
+                    "refusing to write '{}': path escapes MCP workspace root '{}'",
+                    raw,
+                    self.workspace_root.display()
+                );
+            };
+            cursor = parent;
+        };
+        if !canon_ancestor.starts_with(&self.workspace_root) {
             bail!(
                 "refusing to write '{}': path escapes MCP workspace root '{}'",
                 raw,
                 self.workspace_root.display()
             );
         }
-        let ok_ext = normalized
+        let mut resolved = canon_ancestor;
+        for seg in tail.into_iter().rev() {
+            resolved.push(seg);
+        }
+        if !resolved.starts_with(&self.workspace_root) {
+            bail!(
+                "refusing to write '{}': path escapes MCP workspace root '{}'",
+                raw,
+                self.workspace_root.display()
+            );
+        }
+        let ok_ext = resolved
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| allowed_exts.iter().any(|a| ext.eq_ignore_ascii_case(a)));
@@ -417,24 +434,7 @@ impl McpServer {
                 allowed_exts
             );
         }
-        let mut ancestor = normalized.parent();
-        while let Some(dir) = ancestor {
-            if dir.as_os_str().is_empty() || dir.exists() {
-                let canon_dir = fs::canonicalize(dir).with_context(|| {
-                    format!("failed to verify output directory '{}'", dir.display())
-                })?;
-                if !canon_dir.starts_with(&self.workspace_root) {
-                    bail!(
-                        "refusing to write '{}': ancestor directory escapes MCP workspace root '{}'",
-                        raw,
-                        self.workspace_root.display()
-                    );
-                }
-                break;
-            }
-            ancestor = dir.parent();
-        }
-        if let Ok(meta) = fs::symlink_metadata(&normalized) {
+        if let Ok(meta) = fs::symlink_metadata(&resolved) {
             if meta.file_type().is_symlink() {
                 bail!("refusing to write through existing symlink '{}'", raw);
             }
@@ -445,7 +445,7 @@ impl McpServer {
                 );
             }
         }
-        Ok(normalized)
+        Ok(resolved)
     }
 
     fn load_graph_candidate(&mut self, args: &Value) -> Result<(String, GraphIr, bool)> {
