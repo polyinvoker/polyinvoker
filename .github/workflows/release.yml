@@ -85,12 +85,12 @@ jobs:
             archive: tar.gz
             ext: ""
           - platform: darwin-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             ext: ""
           - platform: darwin-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
             ext: ""

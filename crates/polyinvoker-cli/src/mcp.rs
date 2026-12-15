@@ -288,6 +288,26 @@ impl McpServer {
         Ok(obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
     }
 
+    /// Compare a lexically-normalized path against `self.workspace_root`, handling Windows
+    /// `\\?\` verbatim prefixes added by `fs::canonicalize` on `self.workspace_root` when callers
+    /// pass ordinary absolute paths such as `D:\repo\file.toml`.
+    fn lexical_within_root(&self, normalized: &Path) -> bool {
+        fn strip_verbatim(p: &Path) -> PathBuf {
+            #[cfg(windows)]
+            {
+                let s = p.to_string_lossy();
+                if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                    return PathBuf::from(format!(r"\\{rest}"));
+                }
+                if let Some(rest) = s.strip_prefix(r"\\?\") {
+                    return PathBuf::from(rest);
+                }
+            }
+            p.to_path_buf()
+        }
+        strip_verbatim(normalized).starts_with(strip_verbatim(&self.workspace_root))
+    }
+
     fn resolve_sandbox_read_path(&self, raw: &str, allowed_exts: &[&str]) -> Result<PathBuf> {
         if raw.trim().is_empty() || raw.contains('\0') {
             bail!("invalid empty or NUL-containing path");
@@ -313,7 +333,7 @@ impl McpServer {
                 c => normalized.push(c),
             }
         }
-        if !normalized.starts_with(&self.workspace_root) {
+        if !self.lexical_within_root(&normalized) {
             bail!(
                 "refusing to read '{}': path escapes MCP workspace root",
                 raw
@@ -379,7 +399,7 @@ impl McpServer {
                 c => normalized.push(c),
             }
         }
-        if !normalized.starts_with(&self.workspace_root) {
+        if !self.lexical_within_root(&normalized) {
             bail!(
                 "refusing to write '{}': path escapes MCP workspace root '{}'",
                 raw,
