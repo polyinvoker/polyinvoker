@@ -5,13 +5,16 @@ pub mod boolean_sdf;
 pub mod catalog;
 pub mod colonize_markers;
 pub mod curves_modeling;
+pub mod deform_mirror;
 pub mod error;
 pub mod expr;
 pub mod generators;
 pub mod hard_surface;
 pub mod limits;
+pub mod loft_thicken;
 pub mod modeling;
 pub mod noise_measure;
+pub mod normals;
 pub mod spatial;
 pub mod subdiv_blur;
 pub mod uv_unwrap;
@@ -43,6 +46,9 @@ pub use crate::curves_modeling::{
     eval_curve_with_input, eval_extrude, eval_resample, eval_revolve, eval_shortest_path,
     eval_sweep,
 };
+pub use crate::deform_mirror::{
+    DeformMode, DeformParams, MirrorAxis, MirrorParams, TaperProfile, eval_deform, eval_mirror,
+};
 pub use crate::error::{OpError, suggest_closest};
 pub use crate::expr::{
     AttribExprParams, GroupByExprParams, eval_attrib_expr, eval_group_by_expr, eval_param_expr,
@@ -55,6 +61,9 @@ pub use crate::hard_surface::{
     BevelParams, ConvexDecompositionParams, UvProjectMode, UvProjectParams, eval_bevel,
     eval_convex_decomposition, eval_uv_project,
 };
+pub use crate::loft_thicken::{
+    LoftInterpolation, LoftParams, ThickenParams, eval_loft, eval_thicken,
+};
 pub use crate::modeling::{
     BlastParams, DuplicateParams, FuseParams, GroupByBoundsParams, GroupCombineMode,
     GroupCombineParams, MergeParams, TransformParams, TriangulateParams, eval_blast,
@@ -64,6 +73,7 @@ pub use crate::modeling::{
 pub use crate::noise_measure::{
     AttribNoiseParams, FloatOrVec3, MeasureParams, NoiseType, eval_attrib_noise, eval_measure,
 };
+pub use crate::normals::{NormalsMode, NormalsParams, eval_normals};
 pub use crate::spatial::{
     AttribFalloffParams, AttribOcclusionParams, CopyToPointsParams, FalloffBlendMode,
     RayProjectParams, ScatterParams, eval_attrib_falloff, eval_attrib_occlusion,
@@ -153,6 +163,9 @@ pub enum OperatorParams {
     /// Revolve (lathe) a 2D/3D profile curve around an axis to produce watertight columns, vessels, domes, or hollow shells (`alias: lathe`).
     #[serde(alias = "lathe")]
     Revolve(RevolveParams),
+    /// Loft (skin) across 2+ heterogeneous profile curves or bridge open polygon boundary loops / face patches into a smooth watertight mesh (`aliases: skin, bridge`).
+    #[serde(alias = "skin", alias = "bridge")]
+    Loft(LoftParams),
     /// Find shortest geodesic/weighted path(s) along an input surface mesh between waypoints or groups.
     ShortestPath(ShortestPathParams),
     /// Distribute quasi-uniform points across surface triangles with optional jitter and `@pscale` range.
@@ -177,8 +190,24 @@ pub enum OperatorParams {
     AttribBlur(AttribBlurParams),
     /// Apply Catmull-Clark or linear subdivision surfaces.
     Subdivide(SubdivideParams),
+    /// Recompute Face-Weighted (FWN), angle-weighted, smooth, or flat normals with dihedral creases & optional winding reversal (`aliases: autosmooth, facet, cusp_normals`).
+    #[serde(alias = "autosmooth", alias = "facet", alias = "cusp_normals")]
+    Normals(NormalsParams),
+    /// Apply spatial nonlinear deformation (`bend`, `twist`, `taper`, `bulge`, `shear`) or 2-input `curve` spline-wrap with Jacobian normal & instance transport (`aliases: spatial_deform, curve_deform, spline_deform`).
+    #[serde(
+        alias = "spatial_deform",
+        alias = "curve_deform",
+        alias = "spline_deform"
+    )]
+    Deform(DeformParams),
+    /// Slice across a symmetry plane, reflect with outward-CCW winding flip, and weld the centerline seam into a watertight manifold (`alias: symmetry`).
+    #[serde(alias = "symmetry")]
+    Mirror(MirrorParams),
     /// Chamfer or round sharp polygon edges/faces with configurable profile segments.
     Bevel(BevelParams),
+    /// Thicken open polygon sheets into watertight 2-manifold thin-walled shells with miter-angle compensation (`aliases: solidify, shell`).
+    #[serde(alias = "solidify", alias = "shell")]
+    Thicken(ThickenParams),
     /// Generate planar, box, triplanar, cylindrical, or spherical `@uv` texture coordinates.
     UvProject(UvProjectParams),
     /// Automatically unwrap non-overlapping `[0, 1]^2` UV or lightmap (`uv2`) atlases with MaxRects packing (`aliases: unwrap_uv, auto_uv, uv_atlas, lightmap_uv`).
@@ -239,6 +268,7 @@ impl OperatorParams {
             Self::Extrude(_) => "extrude",
             Self::Sweep(_) => "sweep",
             Self::Revolve(_) => "revolve",
+            Self::Loft(_) => "loft",
             Self::ShortestPath(_) => "shortest_path",
             Self::Scatter(_) => "scatter",
             Self::RayProject(_) => "ray_project",
@@ -247,7 +277,11 @@ impl OperatorParams {
             Self::CopyToPoints(_) => "copy_to_points",
             Self::AttribBlur(_) => "attrib_blur",
             Self::Subdivide(_) => "subdivide",
+            Self::Normals(_) => "normals",
+            Self::Deform(_) => "deform",
+            Self::Mirror(_) => "mirror",
             Self::Bevel(_) => "bevel",
+            Self::Thicken(_) => "thicken",
             Self::UvProject(_) => "uv_project",
             Self::UvUnwrap(_) => "uv_unwrap",
             Self::ConvexDecomposition(_) => "convex_decomposition",
@@ -396,6 +430,7 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             let input = require_one("revolve")?;
             eval_revolve(input, p)
         }
+        OperatorParams::Loft(p) => eval_loft(inputs, p),
         OperatorParams::ShortestPath(p) => {
             let input = require_one("shortest_path")?;
             eval_shortest_path(input, p)
@@ -425,9 +460,22 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             let input = require_one("subdivide")?;
             eval_subdivide(input, p)
         }
+        OperatorParams::Normals(p) => {
+            let input = require_one("normals")?;
+            eval_normals(input, p)
+        }
+        OperatorParams::Deform(p) => eval_deform(inputs, p),
+        OperatorParams::Mirror(p) => {
+            let input = require_one("mirror")?;
+            eval_mirror(input, p)
+        }
         OperatorParams::Bevel(p) => {
             let input = require_one("bevel")?;
             eval_bevel(input, p)
+        }
+        OperatorParams::Thicken(p) => {
+            let input = require_one("thicken")?;
+            eval_thicken(input, p)
         }
         OperatorParams::UvProject(p) => {
             let input = require_one("uv_project")?;

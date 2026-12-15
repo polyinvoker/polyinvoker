@@ -379,7 +379,11 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+fn default_subdiv_crease_weight() -> f32 {
+    1.5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubdivideParams {
     #[serde(default)]
@@ -389,6 +393,18 @@ pub struct SubdivideParams {
     /// Preserve crisp boundary edge creases on open sheets in Catmull-Clark mode.
     #[serde(default = "default_true")]
     pub crease_boundaries: bool,
+    /// Optional dihedral angle threshold in degrees (`0.0..=180.0`): edges sharper than this angle start with semi-sharp `crease_weight` in Catmull-Clark mode.
+    #[serde(default)]
+    pub crease_angle_deg: Option<f32>,
+    /// Semi-sharp OpenSubdiv crease weight (`0.0..=10.0`, default `1.5`, decrementing by `1.0` each subdivision iteration so `1.5` over `2` iterations produces a tight rounded hard-surface fillet while `>= iterations` stays razor-sharp).
+    #[serde(default = "default_subdiv_crease_weight")]
+    pub crease_weight: f32,
+    /// Optional `Primitive` (group border edges) or `Point` (edges with both endpoints selected) group receiving `crease_weight`.
+    #[serde(default)]
+    pub crease_group: Option<String>,
+    /// Optional `Point` scalar (`F32`/`I32`) attribute multiplying `crease_weight` per edge average.
+    #[serde(default)]
+    pub crease_attrib: Option<String>,
 }
 
 impl Default for SubdivideParams {
@@ -397,8 +413,150 @@ impl Default for SubdivideParams {
             mode: SubdivideMode::CatmullClark,
             iterations: 1,
             crease_boundaries: true,
+            crease_angle_deg: None,
+            crease_weight: default_subdiv_crease_weight(),
+            crease_group: None,
+            crease_attrib: None,
         }
     }
+}
+
+fn seed_initial_edge_creases(
+    geo: &Geometry,
+    params: &SubdivideParams,
+) -> Result<HashMap<(u32, u32), f32>, OpError> {
+    let mut sharpness: HashMap<(u32, u32), f32> = HashMap::new();
+    let weight = crate::limits::EvalLimits::require_range_f32(
+        "subdivide",
+        "crease_weight",
+        params.crease_weight,
+        0.0,
+        10.0,
+    )?;
+    if params.mode != SubdivideMode::CatmullClark
+        || weight <= 1e-6
+        || (params.crease_angle_deg.is_none()
+            && params.crease_group.is_none()
+            && params.crease_attrib.is_none())
+    {
+        return Ok(sharpness);
+    }
+
+    let positions = geo.positions();
+    let mut face_normals: Vec<Vec3> = vec![Vec3::ZERO; geo.prim_count()];
+    let mut edge_prims: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (p_idx, fn_slot) in face_normals.iter_mut().enumerate().take(geo.prim_count()) {
+        if geo.topology.prim_kind(p_idx) != PrimKind::Polygon {
+            continue;
+        }
+        let pts = geo.topology.prim_points(p_idx);
+        if pts.len() < 3 {
+            continue;
+        }
+        *fn_slot =
+            crate::normals::polygon_newell_twice_area_vec(positions, pts).normalize_or_zero();
+        for i in 0..pts.len() {
+            let u = pts[i];
+            let v = pts[(i + 1) % pts.len()];
+            if u != v {
+                let key = if u < v { (u, v) } else { (v, u) };
+                edge_prims.entry(key).or_default().push(p_idx);
+            }
+        }
+    }
+
+    if let Some(angle) = params.crease_angle_deg {
+        let deg = crate::limits::EvalLimits::require_range_f32(
+            "subdivide",
+            "crease_angle_deg",
+            angle,
+            0.0,
+            180.0,
+        )?;
+        let cos_thresh = libm::cosf(deg.to_radians());
+        for (&ekey, faces) in &edge_prims {
+            if faces.len() == 2 {
+                let na = face_normals[faces[0]];
+                let nb = face_normals[faces[1]];
+                if na != Vec3::ZERO && nb != Vec3::ZERO && na.dot(nb) <= cos_thresh {
+                    sharpness.insert(ekey, weight);
+                }
+            }
+        }
+    }
+
+    if let Some(gname) = &params.crease_group {
+        let grp = geo
+            .get_group(gname)
+            .ok_or_else(|| OpError::group_not_found(geo, gname))?;
+        match grp.domain {
+            AttributeDomain::Primitive => {
+                for (&ekey, faces) in &edge_prims {
+                    let any_in = faces.iter().any(|&f| grp.mask[f]);
+                    let any_out = faces.iter().any(|&f| !grp.mask[f]);
+                    if any_in && any_out {
+                        let e = sharpness.entry(ekey).or_insert(0.0);
+                        *e = e.max(weight);
+                    }
+                }
+            }
+            _ => {
+                let pt_mask = geo
+                    .resolve_point_mask(gname)
+                    .ok_or_else(|| OpError::group_not_found(geo, gname))?;
+                for &ekey in edge_prims.keys() {
+                    if pt_mask[ekey.0 as usize] && pt_mask[ekey.1 as usize] {
+                        let e = sharpness.entry(ekey).or_insert(0.0);
+                        *e = e.max(weight);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(aname) = &params.crease_attrib {
+        let col = geo
+            .get_attrib(AttributeDomain::Point, aname)
+            .ok_or_else(|| {
+                OpError::attrib_not_found(
+                    geo,
+                    "subdivide",
+                    "crease_attrib",
+                    Some(AttributeDomain::Point),
+                    aname,
+                )
+            })?;
+        let pt_vals: Vec<f32> = if let Some(fs) = col.as_f32() {
+            for &v in fs {
+                crate::limits::EvalLimits::require_finite_f32("subdivide", "crease_attrib", v)?;
+            }
+            fs.iter().map(|&v| v.max(0.0)).collect()
+        } else if let Some(is) = col.as_i32() {
+            is.iter().map(|&v| (v as f32).max(0.0)).collect()
+        } else {
+            return Err(OpError::InvalidParam {
+                op: "subdivide",
+                param: "crease_attrib",
+                reason: format!("point attribute '{aname}' must be F32 or I32"),
+            });
+        };
+
+        if sharpness.is_empty() {
+            for &ekey in edge_prims.keys() {
+                let avg = 0.5 * (pt_vals[ekey.0 as usize] + pt_vals[ekey.1 as usize]) * weight;
+                if avg > 1e-5 {
+                    sharpness.insert(ekey, avg.min(10.0));
+                }
+            }
+        } else {
+            for (&(u, v), s) in &mut sharpness {
+                *s = (*s * 0.5 * (pt_vals[u as usize] + pt_vals[v as usize])).min(10.0);
+            }
+            sharpness.retain(|_, &mut s| s > 1e-5);
+        }
+    }
+
+    Ok(sharpness)
 }
 
 pub fn eval_subdivide(input: &Geometry, params: &SubdivideParams) -> Result<Geometry, OpError> {
@@ -412,14 +570,40 @@ pub fn eval_subdivide(input: &Geometry, params: &SubdivideParams) -> Result<Geom
             ),
         });
     }
+    let mut edge_creases = seed_initial_edge_creases(input, params)?;
     if params.iterations == 0 {
         return Ok(input.clone());
     }
 
     let mut cur = input.clone();
     for _ in 0..params.iterations {
-        cur = subdivide_once(&cur, params.mode, params.crease_boundaries)?;
+        let (next_geo, next_creases) =
+            subdivide_once(&cur, params.mode, params.crease_boundaries, &edge_creases)?;
+        cur = next_geo;
+        edge_creases = next_creases;
     }
+
+    // If any sharp creases remain active (`sharpness > 0.25`) after the final subdivision pass,
+    // emit crisp split Vertex `@N` along those surviving creases while keeping filleted zones smooth!
+    let surviving_hard: HashSet<(u32, u32)> = edge_creases
+        .into_iter()
+        .filter_map(|(e, s)| (s > 0.25).then_some(e))
+        .collect();
+    if !surviving_hard.is_empty() && params.mode == SubdivideMode::CatmullClark {
+        let vtx_n = crate::normals::compute_polygon_vertex_normals(
+            &cur,
+            crate::normals::NormalsMode::FaceWeighted,
+            65.0,
+            1.5,
+            &surviving_hard,
+        );
+        cur.insert_attrib(
+            AttributeDomain::Vertex,
+            "N",
+            AttributeColumn::from_vec3(vtx_n),
+        )?;
+    }
+
     Ok(cur)
 }
 
@@ -526,11 +710,14 @@ fn average_point_attrib_column(
     }
 }
 
+type EdgeCreaseMap = HashMap<(u32, u32), f32>;
+
 fn subdivide_once(
     geo: &Geometry,
     mode: SubdivideMode,
     crease_boundaries: bool,
-) -> Result<Geometry, OpError> {
+    edge_creases: &EdgeCreaseMap,
+) -> Result<(Geometry, EdgeCreaseMap), OpError> {
     let orig_pt_count = geo.point_count();
     let positions = geo.positions();
 
@@ -545,7 +732,7 @@ fn subdivide_once(
         }
     }
     if poly_prims.is_empty() {
-        return Ok(geo.clone());
+        return Ok((geo.clone(), HashMap::new()));
     }
 
     // 1. Face centroids (indices: orig_pt_count + f_idx)
@@ -597,11 +784,14 @@ fn subdivide_once(
     let mut edge_points: Vec<Vec3> = Vec::with_capacity(edge_faces.len());
     let mut pt_incident_edges: Vec<Vec<usize>> = vec![Vec::new(); orig_pt_count];
     let mut pt_boundary_neighbors: Vec<Vec<u32>> = vec![Vec::new(); orig_pt_count];
+    let mut pt_crease_neighbors: Vec<Vec<(u32, f32)>> = vec![Vec::new(); orig_pt_count];
+    let mut next_edge_creases: HashMap<(u32, u32), f32> = HashMap::new();
 
     for (&(u, v), inc_faces) in &edge_faces {
         let e_local = edge_keys.len();
+        let e_mid_pt = (edge_base + e_local) as u32;
         edge_keys.push((u, v));
-        edge_idx_map.insert((u, v), (edge_base + e_local) as u32);
+        edge_idx_map.insert((u, v), e_mid_pt);
         pt_incident_edges[u as usize].push(e_local);
         pt_incident_edges[v as usize].push(e_local);
 
@@ -612,14 +802,41 @@ fn subdivide_once(
             pt_boundary_neighbors[v as usize].push(u);
         }
 
+        let sharp = edge_creases.get(&(u, v)).copied().unwrap_or(0.0);
+        if sharp > 1e-5 {
+            pt_crease_neighbors[u as usize].push((v, sharp));
+            pt_crease_neighbors[v as usize].push((u, sharp));
+            if sharp > 1.0 + 1e-5 {
+                let child_sharp = sharp - 1.0;
+                let c0 = if u < e_mid_pt {
+                    (u, e_mid_pt)
+                } else {
+                    (e_mid_pt, u)
+                };
+                let c1 = if v < e_mid_pt {
+                    (v, e_mid_pt)
+                } else {
+                    (e_mid_pt, v)
+                };
+                next_edge_creases.insert(c0, child_sharp);
+                next_edge_creases.insert(c1, child_sharp);
+            }
+        }
+
         let ep = match mode {
             SubdivideMode::Linear => mid,
             SubdivideMode::CatmullClark => {
                 if is_interior {
-                    0.25 * (positions[u as usize]
-                        + positions[v as usize]
-                        + face_centroids[inc_faces[0]]
-                        + face_centroids[inc_faces[1]])
+                    let smooth_ep = 0.25
+                        * (positions[u as usize]
+                            + positions[v as usize]
+                            + face_centroids[inc_faces[0]]
+                            + face_centroids[inc_faces[1]]);
+                    if sharp > 1e-5 {
+                        smooth_ep.lerp(mid, sharp.clamp(0.0, 1.0))
+                    } else {
+                        smooth_ep
+                    }
                 } else {
                     mid
                 }
@@ -640,11 +857,12 @@ fn subdivide_once(
                 let inc_f = &pt_incident_faces[pt];
                 let inc_e = &pt_incident_edges[pt];
                 let b_nbs = &pt_boundary_neighbors[pt];
+                let c_nbs = &pt_crease_neighbors[pt];
 
                 if inc_f.is_empty() || inc_e.is_empty() {
                     new_positions.push(p_old);
                 } else if !b_nbs.is_empty() {
-                    if crease_boundaries && b_nbs.len() == 2 {
+                    if crease_boundaries && b_nbs.len() == 2 && c_nbs.is_empty() {
                         let p0 = positions[b_nbs[0] as usize];
                         let p1 = positions[b_nbs[1] as usize];
                         new_positions.push(0.75 * p_old + 0.125 * (p0 + p1));
@@ -662,7 +880,21 @@ fn subdivide_once(
                         })
                         .sum::<Vec3>()
                         / (inc_e.len() as f32);
-                    new_positions.push((f_avg + 2.0 * r_avg + (n - 3.0) * p_old) / n);
+                    let smooth_v = (f_avg + 2.0 * r_avg + (n - 3.0) * p_old) / n;
+
+                    if c_nbs.len() == 2 {
+                        let avg_sharp = 0.5 * (c_nbs[0].1 + c_nbs[1].1);
+                        let p0 = positions[c_nbs[0].0 as usize];
+                        let p1 = positions[c_nbs[1].0 as usize];
+                        let crease_v = 0.75 * p_old + 0.125 * (p0 + p1);
+                        new_positions.push(smooth_v.lerp(crease_v, avg_sharp.clamp(0.0, 1.0)));
+                    } else if c_nbs.len() >= 3 {
+                        let avg_sharp =
+                            c_nbs.iter().map(|&(_, s)| s).sum::<f32>() / (c_nbs.len() as f32);
+                        new_positions.push(smooth_v.lerp(p_old, avg_sharp.clamp(0.0, 1.0)));
+                    } else {
+                        new_positions.push(smooth_v);
+                    }
                 }
             }
         }
@@ -821,5 +1053,5 @@ fn subdivide_once(
     }
 
     out.validate()?;
-    Ok(out)
+    Ok((out, next_edge_creases))
 }

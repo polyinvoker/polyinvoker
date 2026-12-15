@@ -1883,6 +1883,8 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
     }
 
     let mut out = input.clone();
+    let wrote_p = attr_writes.contains_key("P");
+    let wrote_n = attr_writes.contains_key("N");
     for (attr_name, written) in attr_writes {
         if params.domain != AttributeDomain::Point && attr_name == "P" {
             return Err(OpError::InvalidParam {
@@ -1898,6 +1900,10 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
             &written,
         )?;
         out.insert_attrib(params.domain, attr_name, col)?;
+    }
+
+    if wrote_p && !wrote_n {
+        crate::normals::refresh_deformed_normals(&mut out, 42.0, 1.5)?;
     }
 
     Ok(out)

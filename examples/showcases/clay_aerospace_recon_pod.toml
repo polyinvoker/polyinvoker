@@ -1,0 +1,501 @@
+# ==============================================================================
+# Flagship Pure White-Model Showcase B (Precision Industrial Hard-Surface):
+#   Aerospace Gimbal Recon & Vectored-Thrust Pod
+#
+# Zero textures, zero @Cd vertex-color camouflage (`@material = "white_model"`).
+# 100% of visual expressiveness comes from pure hard-surface craft & Clay lighting:
+#   - `loft` 5-station streamlined aerodynamic fuselage chine hull
+#   - `subdivide` (`crease_angle_deg = 40.0, crease_weight = 1.6, iterations = 2`)
+#     OpenSubdiv semi-sharp automotive class-A hard-surface fillets
+#   - `thicken` (`even_thickness = true`) + `deform(mode = "bend")` armored upper
+#     cowling shell & swept aerodynamic sensor winglets
+#   - `bevel` (`only_group_border = true, groove_depth = ...`) watertight coplanar
+#     machined armor inspection panel seams + `profile = 0.82` superellipse arrises
+#   - `mirror` bilateral watertight mechanical symmetry (`X`)
+#   - `revolve` stepped multi-ring optical gimbal lens barrel & vectored thrust bell
+#   - `normals` (`mode = "face_weighted", weight_power = 2.0`) locking planar panels
+#
+# Usage:
+#   polyi eval examples/showcases/clay_aerospace_recon_pod.toml --target web \
+#     --out out/clay_aerospace_pod.glb --render out/clay_aerospace_pod.png \
+#     --color-mode clay --render-size 1200
+# ==============================================================================
+
+[params]
+pod_length = 2.45
+yoke_bend_deg = 38.0
+wing_sweep_deg = 24.0
+cowling_thickness = 0.044
+seam_depth = 0.008
+
+# ==============================================================================
+# 1. Machined Grounded Base Turntable & Swept Dual-Arm Gimbal Yoke (`Y = 0.0`)
+# ==============================================================================
+[nodes.base_hex_cyl]
+op = "cylinder"
+radius = 0.72
+radius_top = 0.64
+height = 0.14
+center = [0.0, 0.07, 0.0]
+segments = 8
+caps = true
+
+[nodes.base_hex_bev]
+op = "bevel"
+inputs = ["base_hex_cyl"]
+width = 0.022
+segments = 2
+profile = 0.80
+
+[nodes.turntable_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.00, 0.12, 0.0],
+  [0.52, 0.12, 0.0],
+  [0.52, 0.20, 0.0],
+  [0.44, 0.23, 0.0],
+  [0.44, 0.29, 0.0],
+  [0.32, 0.34, 0.0],
+  [0.00, 0.34, 0.0],
+]
+
+[nodes.turntable_ring]
+op = "revolve"
+inputs = ["turntable_profile"]
+segments = 32
+caps = true
+
+# Gimbal Yoke Crossbar + Bent Bilateral Yoke Arms (`deform(bend)` + `mirror`)
+[nodes.yoke_saddle_raw]
+op = "box"
+size = [1.08, 0.16, 0.36]
+center = [0.0, 0.38, 0.0]
+divisions = [3, 1, 2]
+
+[nodes.yoke_saddle]
+op = "bevel"
+inputs = ["yoke_saddle_raw"]
+width = 0.022
+segments = 2
+profile = 0.78
+
+[nodes.yoke_arm_raw]
+op = "box"
+size = [0.13, 0.92, 0.28]
+center = [0.56, 0.80, 0.0]
+divisions = [2, 12, 2]
+
+[nodes.yoke_arm_taper]
+op = "deform"
+inputs = ["yoke_arm_raw"]
+mode = "taper"
+axis = [0.0, 1.0, 0.0]
+scale_start = 1.08
+scale_end = 0.82
+taper_profile = "smooth"
+
+[nodes.yoke_arm_bent]
+op = "deform"
+inputs = ["yoke_arm_taper"]
+mode = "bend"
+axis = [0.0, 1.0, 0.0]
+up_axis = [-1.0, 0.0, 0.0]
+angle_deg = "$yoke_bend_deg"
+
+[nodes.yoke_arm_subd]
+op = "subdivide"
+inputs = ["yoke_arm_bent"]
+mode = "catmull_clark"
+iterations = 2
+crease_angle_deg = 42.0
+crease_weight = 1.55
+
+[nodes.yoke_arms_sym]
+op = "mirror"
+inputs = ["yoke_arm_subd"]
+axis = "x"
+
+# Rotary Gimbal Trunnion Hubs connecting Yoke Arms into Fuselage Sides
+[nodes.trunnion_raw]
+op = "cylinder"
+radius = 0.18
+height = 1.18
+center = [0.0, 1.16, 0.0]
+segments = 24
+caps = true
+
+[nodes.trunnion_x]
+op = "transform"
+inputs = ["trunnion_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+pivot = [0.0, 1.16, 0.0]
+
+[nodes.trunnion_bev]
+op = "bevel"
+inputs = ["trunnion_x"]
+width = 0.022
+segments = 2
+profile = 0.75
+
+# ==============================================================================
+# 2. 5-Station Streamlined Chine Fuselage (`loft` + Semi-Sharp `subdivide` + Grooves)
+# ==============================================================================
+[nodes.st0_nose]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.17, 1.03, "$eval(pod_length * 0.44)"],
+  [ 0.17, 1.03, "$eval(pod_length * 0.44)"],
+  [ 0.22, 1.15, "$eval(pod_length * 0.44)"],
+  [ 0.14, 1.27, "$eval(pod_length * 0.44)"],
+  [-0.14, 1.27, "$eval(pod_length * 0.44)"],
+  [-0.22, 1.15, "$eval(pod_length * 0.44)"],
+]
+
+[nodes.st1_cheek]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.32, 0.90, "$eval(pod_length * 0.24)"],
+  [ 0.32, 0.90, "$eval(pod_length * 0.24)"],
+  [ 0.44, 1.14, "$eval(pod_length * 0.24)"],
+  [ 0.30, 1.42, "$eval(pod_length * 0.24)"],
+  [-0.30, 1.42, "$eval(pod_length * 0.24)"],
+  [-0.44, 1.14, "$eval(pod_length * 0.24)"],
+]
+
+[nodes.st2_mid]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.36, 0.86, 0.00],
+  [ 0.36, 0.86, 0.00],
+  [ 0.48, 1.16, 0.00],
+  [ 0.34, 1.48, 0.00],
+  [-0.34, 1.48, 0.00],
+  [-0.48, 1.16, 0.00],
+]
+
+[nodes.st3_waist]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.28, 0.94, "$eval(-pod_length * 0.28)"],
+  [ 0.28, 0.94, "$eval(-pod_length * 0.28)"],
+  [ 0.38, 1.16, "$eval(-pod_length * 0.28)"],
+  [ 0.26, 1.40, "$eval(-pod_length * 0.28)"],
+  [-0.26, 1.40, "$eval(-pod_length * 0.28)"],
+  [-0.38, 1.16, "$eval(-pod_length * 0.28)"],
+]
+
+[nodes.st4_tail]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.20, 1.00, "$eval(-pod_length * 0.46)"],
+  [ 0.20, 1.00, "$eval(-pod_length * 0.46)"],
+  [ 0.26, 1.16, "$eval(-pod_length * 0.46)"],
+  [ 0.18, 1.32, "$eval(-pod_length * 0.46)"],
+  [-0.18, 1.32, "$eval(-pod_length * 0.46)"],
+  [-0.26, 1.16, "$eval(-pod_length * 0.46)"],
+]
+
+[nodes.fuselage_loft]
+op = "loft"
+inputs = ["st0_nose", "st1_cheek", "st2_mid", "st3_waist", "st4_tail"]
+interpolation = "catmull_rom"
+subdivisions = 3
+caps = true
+
+# Semi-sharp OpenSubdiv refinement: keeps crisp chine crease lines with smooth aerodynamic panels!
+[nodes.fuselage_subd]
+op = "subdivide"
+inputs = ["fuselage_loft"]
+mode = "catmull_clark"
+iterations = 1
+crease_angle_deg = 38.0
+crease_weight = 1.65
+
+# Select dorsal & side avionics hatch zones and carve crisp coplanar armor panel grooves!
+[nodes.fuselage_hatch_grp]
+op = "group_by_bounds"
+inputs = ["fuselage_subd"]
+group_name = "avionics_bay"
+domain = "primitive"
+min = [-0.60, 1.14, "$eval(-pod_length * 0.22)"]
+max = [ 0.60, 1.60, "$eval(pod_length * 0.22)"]
+
+[nodes.fuselage_grooved]
+op = "bevel"
+inputs = ["fuselage_hatch_grp"]
+width = 0.014
+segments = 2
+groove_depth = "$seam_depth"
+group = "avionics_bay"
+only_group_border = true
+
+# ==============================================================================
+# 3. Thickened Upper Armor Cowling Canopy + Swept Sensor Winglets (`thicken` + `mirror`)
+# ==============================================================================
+[nodes.cowl_grid]
+op = "grid"
+size = [0.74, "$eval(pod_length * 0.50)"]
+rows = 11
+cols = 15
+center = [0.0, 1.46, -0.02]
+
+[nodes.cowl_arched]
+op = "attrib_expr"
+inputs = ["cowl_grid"]
+domain = "point"
+expr = """
+  float nx = @P.x / 0.37;
+  float nz = (@P.z + 0.02) / (${pod_length} * 0.25);
+  float taper = 1.0 - 0.26 * nz * nz - 0.10 * nz;
+  @P.x = @P.x * taper;
+  @P.y = 1.465 - 0.16 * nx * nx - 0.105 * nz * nz - 0.02 * nz;
+"""
+
+[nodes.cowl_shell]
+op = "thicken"
+inputs = ["cowl_arched"]
+thickness = "$cowling_thickness"
+offset_ratio = 1.0
+even_thickness = true
+rim_divisions = 2
+
+[nodes.cowl_bev]
+op = "bevel"
+inputs = ["cowl_shell"]
+group = "shell_rim"
+width = 0.011
+segments = 2
+profile = 0.75
+
+# Dorsal Spine Cooling Fin / Antenna Fairing (`deform` taper + bend conforming to cowling arc)
+[nodes.dorsal_spine_raw]
+op = "box"
+size = [0.095, 0.17, "$eval(pod_length * 0.44)"]
+center = [0.0, 1.515, -0.04]
+divisions = [1, 2, 10]
+
+[nodes.dorsal_spine_tap]
+op = "deform"
+inputs = ["dorsal_spine_raw"]
+mode = "taper"
+axis = [0.0, 0.0, -1.0]
+scale_start = 0.68
+scale_end = 1.08
+
+[nodes.dorsal_spine_arc]
+op = "deform"
+inputs = ["dorsal_spine_tap"]
+mode = "bend"
+axis = [0.0, 0.0, 1.0]
+up_axis = [0.0, -1.0, 0.0]
+angle_deg = 22.0
+
+[nodes.dorsal_spine_bev]
+op = "bevel"
+inputs = ["dorsal_spine_arc"]
+width = 0.015
+segments = 2
+
+# Bilateral Swept Aerodynamic Sensor Winglets (`deform` shear + taper + `thicken` + `mirror`)
+[nodes.wing_raw]
+op = "box"
+size = [0.58, 0.048, 0.46]
+center = [0.64, 1.16, -0.06]
+divisions = [6, 1, 4]
+
+[nodes.wing_taper]
+op = "deform"
+inputs = ["wing_raw"]
+mode = "taper"
+axis = [1.0, 0.0, 0.0]
+scale_start = 1.05
+scale_end = 0.48
+taper_profile = "smooth"
+
+[nodes.wing_swept]
+op = "deform"
+inputs = ["wing_taper"]
+mode = "shear"
+axis = [1.0, 0.0, 0.0]
+up_axis = [0.0, 0.0, -1.0]
+factor = "$eval(wing_sweep_deg * 0.016)"
+
+[nodes.wing_bent]
+op = "deform"
+inputs = ["wing_swept"]
+mode = "bend"
+axis = [1.0, 0.0, 0.0]
+up_axis = [0.0, -1.0, 0.0]
+angle_deg = 16.0
+
+[nodes.wing_subd]
+op = "subdivide"
+inputs = ["wing_bent"]
+mode = "catmull_clark"
+iterations = 2
+crease_angle_deg = 40.0
+crease_weight = 1.6
+
+[nodes.wings_sym]
+op = "mirror"
+inputs = ["wing_subd"]
+axis = "x"
+
+# ==============================================================================
+# 4. Nose Recessed Multi-Ring Optical Sensor Turret & Rear Vectored Thruster Bell
+# ==============================================================================
+[nodes.lens_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.00, 0.00, 0.0],
+  [0.14, 0.02, 0.0],
+  [0.14, 0.09, 0.0],
+  [0.18, 0.09, 0.0],
+  [0.18, 0.03, 0.0],
+  [0.23, 0.03, 0.0],
+  [0.25, 0.14, 0.0],
+  [0.21, 0.24, 0.0],
+  [0.00, 0.24, 0.0],
+]
+
+[nodes.lens_lathe]
+op = "revolve"
+inputs = ["lens_profile"]
+segments = 32
+caps = true
+
+[nodes.lens_turret]
+op = "transform"
+inputs = ["lens_lathe"]
+rotate_deg = [-90.0, 0.0, 0.0]
+translate = [0.0, 1.15, "$eval(pod_length * 0.49)"]
+
+# Rear Vectored-Thrust Bell Nozzle + 8 Radial Actuator Petals
+[nodes.nozzle_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 20
+points = [
+  [0.00, 0.00, 0.0],
+  [0.13, 0.04, 0.0],
+  [0.15, 0.18, 0.0],
+  [0.24, 0.26, 0.0],
+  [0.20, 0.28, 0.0],
+  [0.23, 0.06, 0.0],
+  [0.19, -0.06, 0.0],
+  [0.00, -0.06, 0.0],
+]
+
+[nodes.nozzle_lathe]
+op = "revolve"
+inputs = ["nozzle_profile"]
+segments = 32
+caps = true
+
+[nodes.nozzle_bell]
+op = "transform"
+inputs = ["nozzle_lathe"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 1.16, "$eval(-pod_length * 0.44)"]
+
+[nodes.petal_fin_raw]
+op = "box"
+size = [0.042, 0.075, 0.26]
+center = [0.0, 1.38, "$eval(-pod_length * 0.49)"]
+
+[nodes.petal_fin_bev]
+op = "bevel"
+inputs = ["petal_fin_raw"]
+width = 0.008
+segments = 2
+
+[nodes.nozzle_petals]
+op = "duplicate"
+inputs = ["petal_fin_bev"]
+count = 8
+radial_total_deg = 360.0
+radial_axis = [0.0, 0.0, 1.0]
+pivot = [0.0, 1.16, "$eval(-pod_length * 0.49)"]
+
+# Side Slatted Cooling Louvers (`duplicate` + `mirror`)
+[nodes.louver_slat]
+op = "box"
+size = [0.08, 0.15, 0.028]
+center = [0.435, 1.16, 0.22]
+
+[nodes.louver_slat_rot]
+op = "transform"
+inputs = ["louver_slat"]
+rotate_deg = [0.0, 30.0, 0.0]
+pivot = [0.435, 1.16, 0.22]
+
+[nodes.louver_bank]
+op = "duplicate"
+inputs = ["louver_slat_rot"]
+count = 5
+total_translate = [0.0, 0.0, -0.32]
+
+[nodes.louvers_sym]
+op = "mirror"
+inputs = ["louver_bank"]
+axis = "x"
+
+# ==============================================================================
+# 5. Final Assembly + Face-Weighted Normals (`weight_power = 2.0`) + Clay Tag
+# ==============================================================================
+[nodes.pod_merged]
+op = "merge"
+inputs = [
+  "base_hex_bev",
+  "turntable_ring",
+  "yoke_saddle",
+  "yoke_arms_sym",
+  "trunnion_bev",
+  "fuselage_grooved",
+  "cowl_bev",
+  "dorsal_spine_bev",
+  "wings_sym",
+  "lens_turret",
+  "nozzle_bell",
+  "nozzle_petals",
+  "louvers_sym",
+]
+
+[nodes.pod_fwn]
+op = "normals"
+inputs = ["pod_merged"]
+mode = "face_weighted"
+crease_angle_deg = 40.0
+weight_power = 2.0
+
+[nodes.pod_clay]
+op = "attrib_create"
+inputs = ["pod_fwn"]
+domain = "primitive"
+name = "material"
+value = "white_model"
+
+[output]
+target = "pod_clay"
+assertions = [
+  "is_watertight == true",
+  "is_manifold == true",
+  "has_nan == false",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.002",
+  "bbox.min.y <= 0.005",
+  "bbox.size.z > 2.2",
+]

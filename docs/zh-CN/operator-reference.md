@@ -2,12 +2,12 @@
 
 [English](../operator-reference.md) | **简体中文**
 
-全部 43 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
+全部 48 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`autosmooth`、`curve_deform`、`symmetry`、`skin`、`bridge`、`solidify`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
 
 可通过命令行渐进式查看实时 Schema，无需一次性转储整棵并集结构：
 
 ```bash
-polyi schema list                       # 查看全部 43 个算子及示例的紧凑目录
+polyi schema list                       # 查看全部 48 个算子及示例的紧凑目录
 polyi schema list --category modeling   # 按分类筛选算子目录
 polyi schema operators --op bevel       # 查看单个算子的精简 JSON Schema（同样支持别名）
 polyi schema operators                  # 导出完整 OperatorParams JSON Schema
@@ -34,7 +34,10 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `fuse` | — | 基于空间哈希的顶点焊接与退化面清理 | `distance` |
 | `blast` | `delete`, `filter` | 删除或仅保留（`keep_selected`）所选元素，并紧凑重排所有属性、分组与拓扑 | `group`, `expr`, `domain`, `keep_selected`, `remove_unused_points` |
 | `extrude` | — | 水密多边形壳体挤出，输出 `extrude_front` 与 `extrude_side` 分组，支持逐面/逐点属性场调制挤出与内缩 | `group`, `mode`, `distance`, `distance_attrib`, `inset`, `inset_attrib`, `divisions`, `direction`, `individual_faces` |
-| `subdivide` | — | 线性或 Catmull-Clark 四边形曲面细分，完整保留材质与分组 | `mode`, `iterations`, `crease_boundaries` |
+| `subdivide` | — | 线性或 Catmull-Clark 四边形曲面细分，支持 OpenSubdiv 半锐边折痕退火（`crease_angle_deg`、`crease_weight`、`crease_group`、`crease_attrib`） | `mode`, `iterations`, `crease_boundaries`, `crease_angle_deg`, `crease_weight`, `crease_group`, `crease_attrib` |
+| `normals` | `autosmooth`, `facet`, `cusp_normals` | 面面积加权（FWN `area^weight_power`）、顶角加权、全平滑或硬朗面法线重算，支持二面角折痕、`hard_group` 强制硬缝与绕序翻转 | `mode`, `crease_angle_deg`, `weight_power`, `hard_group`, `group`, `reverse` |
+| `deform` | `spatial_deform`, `curve_deform`, `spline_deform` | 空间非线性变形（`bend` 圆弧弯曲、`twist` 扭转、`taper` 收分/柱肚 `entasis`、`bulge` 鼓胀、`shear` 斜切）及双输入 Bishop 标架 `curve` 样条包裹，精确传输 `@N` 与实例姿态 | `mode`, `axis`, `up_axis`, `origin`, `span`, `angle_deg`, `curve_twist_deg`, `scale_start`, `scale_end`, `taper_profile`, `entasis`, `factor`, `stretch_to_fit`, `curve_offset`, `group` |
+| `mirror` | `symmetry` | 对称平面精确剖切、法线/绕序翻转与中缝流形焊接，输出水密对称网格及 `mirrored_prims` / `mirror_seam` 分组 | `axis`, `origin`, `normal`, `keep_positive`, `clip_plane`, `merge_original`, `weld_seam`, `tolerance` |
 | `group_by_bounds` | `select_by_bounds`, `select_box` | 空间 AABB 包围盒选区分组（`point`、`vertex`、`primitive`） | `group_name`, `domain`, `min`, `max`, `invert` |
 | `group_by_expr` | `select_by_expr`, `select` | 基于布尔表达式 AST 的条件选区 | `group_name`, `domain`, `expr` |
 | `group_combine` | `select_combine` | 分组集合布尔运算（`union`、`intersect`、`subtract`、`invert`）与跨域提升 | `group`, `mode`, `source_a`, `source_b`, `domain`, `promote_domain`, `promote_require_all` |
@@ -60,6 +63,7 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `resample` | — | 按等弧长重采样曲线，插值自定义点属性并更新 `@curveu` / `@tangent` | `segment_length`, `segments`, `group` |
 | `sweep` | — | 平行传输 Bishop 标架扫掠，支持 `@pscale`/`radius_attrib` 半径场与 `twist_attrib` 扭转场，继承自定义点属性与点分组；双输入截面扫掠时，截面 `+X` 在逆时针（CCW）闭合路径上朝内、在顺时针（CW）路径上朝外（尖锐闭角建议先倒角并 `resample` 以获得干净斜接） | `radius`, `radius_attrib`, `sides`, `scale_start`, `scale_end`, `twist_deg`, `twist_attrib`, `caps`, `material` |
 | `revolve` | `lathe` | 将 2D/3D 轮廓曲线绕轴回转生成水密圆柱、花瓶、穹顶或空心器皿（`thickness > 0`）；非完整 `angle_deg` 扫角方向为从 `+X` 绕 `+Y` 向 `-Z` 旋转 | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
+| `loft` | `skin`, `bridge` | 异构多截面放样蒙皮（支持不同顶点数如方转八角转圆自动弧长对齐防拧转）或开放面环/选区水密桥接，输出 `loft_skin` 与 `loft_caps` | `interpolation`, `subdivisions`, `profile_samples`, `closed`, `caps`, `align_profiles`, `bridge_group`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | 网格表面 Dijkstra 测地线最短路径，支持 `prerefine_max_edge` 粗网格预细分与跨缝桥接 | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
 
 ## 空间分布与实例化（Spatial Placement & Instancing）
@@ -74,7 +78,8 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | 流形二面角边斜切/圆角倒角，输出 `bevel_faces` 分组与 `@material`，支持 `width_attrib` 逐点/逐面磨损宽窄调制 | `width`, `width_attrib`, `segments`, `angle_threshold_deg`, `group`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | 流形二面角斜切、内凹古典线脚（`profile < 0.25`）、超椭圆硬棱圆角及共面内凹装甲分缝（`groove_depth > 0`、`only_group_border`、`only_material_seams`），输出 `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `thicken` | `solidify`, `shell` | 将开放多边形曲面加厚为带斜接角等厚补偿（`even_thickness`）的水密双侧流形薄壳，输出 `shell_outer`、`shell_inner`、`shell_rim` 分组 | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | 生成无缝连续的 `box`、`triplanar`、`planar`、`cylindrical` 或 `spherical` 顶点 `@uv` | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | 纯 Rust 无重叠 `[0,1]` UV 分岛展平（`smart_project` / `conformal` 钳制余切松弛）与 MaxRects 图集排布，支持贴图烘焙（`@uv`）与光照贴图（`target_attrib="uv2"` → `TEXCOORD_1`），输出面元 `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |
 | `boolean` | — | 精确闭流形 2-manifold CSG（`union`、`subtract`、`intersect`），输出 `boolean_cut` / `boolean_keep` | `mode`, `cut_material`, `crease_angle_deg` |

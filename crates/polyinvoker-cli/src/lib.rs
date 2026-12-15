@@ -90,6 +90,7 @@ impl From<PreviewRendererArg> for serve::PreviewRenderer {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ColorModeArg {
     Material,
+    Clay,
     #[value(alias = "cd_rgb")]
     CdRgb,
     #[value(alias = "cd_a")]
@@ -103,6 +104,7 @@ impl From<ColorModeArg> for RenderColorMode {
     fn from(value: ColorModeArg) -> Self {
         match value {
             ColorModeArg::Material => RenderColorMode::Material,
+            ColorModeArg::Clay => RenderColorMode::Clay,
             ColorModeArg::CdRgb => RenderColorMode::CdRgb,
             ColorModeArg::CdA => RenderColorMode::CdA,
             ColorModeArg::Normal => RenderColorMode::Normal,

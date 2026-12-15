@@ -1425,7 +1425,7 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
         ElementGroup::new(AttributeDomain::Primitive, is_side_mask),
     );
 
-    let out = Geometry {
+    let mut out = Geometry {
         point_count: new_positions.len(),
         topology: Topology::from_raw(new_v2p, new_offsets, new_kinds)?,
         point_attribs,
@@ -1436,6 +1436,11 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
         groups,
         prototypes: input.prototypes.clone(),
     };
+    if out.get_attrib(AttributeDomain::Point, "N").is_some()
+        || out.get_attrib(AttributeDomain::Primitive, "N").is_some()
+    {
+        crate::normals::refresh_deformed_normals(&mut out, 42.0, 1.5)?;
+    }
     out.validate()?;
     Ok(out)
 }

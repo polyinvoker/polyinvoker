@@ -529,6 +529,7 @@
 
       <div class="toolbar-controls">
         <div class="seg-group" id="shading-group" title="Viewport shading mode">
+          <button class="seg-btn" data-shade="clay" title="Sculptor Clay + Soft Shadows + SSAO + Cavity (C)">Clay</button>
           <button class="seg-btn active" data-shade="material">Material</button>
           <button class="seg-btn" data-shade="cd" title="Vertex Color (@Cd)">Vertex</button>
           <button class="seg-btn" data-shade="normal">Normals</button>
@@ -577,7 +578,7 @@
 
         <div class="vp-overlay-bottom">
           <div class="vp-status-chip" id="vp-stats">Initializing...</div>
-          <div class="vp-status-chip">Drag orbit · Right-drag pan · Scroll zoom · W wire · F fit</div>
+          <div class="vp-status-chip">Drag orbit · Right-drag pan · Scroll zoom · C clay · W wire · F fit</div>
         </div>
       </section>
 
@@ -646,6 +647,7 @@
       serverData: null,
       renderer: "offline",
       shading: "material",
+      userPickedShading: false,
       wireframe: false,
       showGrid: true,
       showBounds: false,
@@ -735,6 +737,21 @@
       out[10] = (far + near) * nf;
       out[11] = -1;
       out[14] = (2 * far * near) * nf;
+      return out;
+    }
+
+    function mat4Ortho(left, right, bottom, top, near, far) {
+      const lr = 1.0 / ((left - right) || -1);
+      const bt = 1.0 / ((bottom - top) || -1);
+      const nf = 1.0 / ((near - far) || -1);
+      const out = new Float32Array(16);
+      out[0] = -2 * lr;
+      out[5] = -2 * bt;
+      out[10] = 2 * nf;
+      out[12] = (left + right) * lr;
+      out[13] = (top + bottom) * bt;
+      out[14] = (far + near) * nf;
+      out[15] = 1;
       return out;
     }
 
@@ -1330,8 +1347,152 @@
 
     function initWebGL() {
       if (!gl || glRes) return;
+
+      const shadowVs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 3) in vec2 aUv;
+        layout(location = 4) in vec4 aInstCol0;
+        layout(location = 5) in vec4 aInstCol1;
+        layout(location = 6) in vec4 aInstCol2;
+        layout(location = 7) in vec4 aInstCol3;
+        uniform mat4 uLightViewProj;
+        out vec2 vUv;
+        void main() {
+          mat4 modelMat = mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3);
+          vUv = aUv;
+          gl_Position = uLightViewProj * (modelMat * vec4(aPos, 1.0));
+        }`;
+
+      const shadowFs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec2 vUv;
+        uniform float uBaseAlpha;
+        uniform float uAlphaCutoff;
+        uniform int uAlphaMode;
+        uniform int uUseProcLeafAlpha;
+        uniform sampler2D uLeafTex;
+        void main() {
+          if (uAlphaMode == 1) {
+            float maskA = (uUseProcLeafAlpha == 1) ? texture(uLeafTex, vUv).a : 1.0;
+            if (uBaseAlpha * maskA < uAlphaCutoff) discard;
+          }
+        }`;
+
+      const preVs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec3 aPos;
+        layout(location = 1) in vec3 aNorm;
+        layout(location = 3) in vec2 aUv;
+        layout(location = 4) in vec4 aInstCol0;
+        layout(location = 5) in vec4 aInstCol1;
+        layout(location = 6) in vec4 aInstCol2;
+        layout(location = 7) in vec4 aInstCol3;
+        uniform mat4 uView;
+        uniform mat4 uViewProj;
+        out vec3 vViewNorm;
+        out vec2 vUv;
+        void main() {
+          mat4 modelMat = mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3);
+          vec4 wp = modelMat * vec4(aPos, 1.0);
+          vec3 c0 = modelMat[0].xyz;
+          vec3 c1 = modelMat[1].xyz;
+          vec3 c2 = modelMat[2].xyz;
+          vec3 k0 = cross(c1, c2);
+          vec3 k1 = cross(c2, c0);
+          vec3 k2 = cross(c0, c1);
+          float detSign = dot(c0, k0) < 0.0 ? -1.0 : 1.0;
+          vec3 wn = (k0 * aNorm.x + k1 * aNorm.y + k2 * aNorm.z) * detSign;
+          vViewNorm = mat3(uView) * wn;
+          vUv = aUv;
+          gl_Position = uViewProj * wp;
+        }`;
+
+      const preFs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec3 vViewNorm;
+        in vec2 vUv;
+        uniform float uBaseAlpha;
+        uniform float uAlphaCutoff;
+        uniform int uAlphaMode;
+        uniform int uUseProcLeafAlpha;
+        uniform sampler2D uLeafTex;
+        out vec4 fragNorm;
+        void main() {
+          if (uAlphaMode == 1) {
+            float maskA = (uUseProcLeafAlpha == 1) ? texture(uLeafTex, vUv).a : 1.0;
+            if (uBaseAlpha * maskA < uAlphaCutoff) discard;
+          }
+          vec3 n = length(vViewNorm) > 1e-6 ? normalize(vViewNorm) : vec3(0.0, 0.0, 1.0);
+          if (!gl_FrontFacing && uUseProcLeafAlpha == 0) n = -n;
+          fragNorm = vec4(n * 0.5 + 0.5, 1.0);
+        }`;
+
+      const groundVs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        layout(location = 0) in vec2 aQuad;
+        uniform mat4 uViewProj;
+        uniform vec3 uGroundCenter;
+        uniform float uGroundRadius;
+        out vec3 vWorldPos;
+        out vec2 vLocalXZ;
+        void main() {
+          vLocalXZ = aQuad * uGroundRadius;
+          vWorldPos = vec3(uGroundCenter.x + vLocalXZ.x, uGroundCenter.y, uGroundCenter.z + vLocalXZ.y);
+          gl_Position = uViewProj * vec4(vWorldPos, 1.0);
+        }`;
+
+      const groundFs = `#version 300 es
+        precision highp float;
+        precision highp int;
+        in vec3 vWorldPos;
+        in vec2 vLocalXZ;
+        uniform mat4 uLightViewProj;
+        uniform sampler2D uShadowTex;
+        uniform float uGroundRadius;
+        uniform float uShadowOpacity;
+        out vec4 fragColor;
+
+        float sampleGroundShadow(vec3 wp) {
+          vec4 lp = uLightViewProj * vec4(wp, 1.0);
+          vec3 ndc = lp.xyz / max(lp.w, 1e-6);
+          vec3 sc = ndc * 0.5 + 0.5;
+          if (sc.x < 0.002 || sc.x > 0.998 || sc.y < 0.002 || sc.y > 0.998 || sc.z > 0.999) {
+            return 1.0;
+          }
+          float texel = 1.0 / 2048.0;
+          float bias = 0.0022;
+          float lit = 0.0;
+          float hash = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+          for (int i = 0; i < 9; i++) {
+            float fi = float(i);
+            float r = sqrt((fi + 0.5) / 9.0) * 2.4;
+            float a = fi * 2.3999632 + hash;
+            vec2 off = vec2(cos(a), sin(a)) * r * texel;
+            float occ = texture(uShadowTex, sc.xy + off).r;
+            lit += (sc.z - bias <= occ) ? 1.0 : 0.0;
+          }
+          return lit / 9.0;
+        }
+
+        void main() {
+          float dist = length(vLocalXZ);
+          if (dist >= uGroundRadius) discard;
+          float radialFade = 1.0 - smoothstep(uGroundRadius * 0.35, uGroundRadius, dist);
+          float sh = sampleGroundShadow(vWorldPos);
+          float darkness = (1.0 - sh) * uShadowOpacity * radialFade;
+          if (darkness < 0.004) discard;
+          fragColor = vec4(0.012, 0.015, 0.022, darkness);
+        }`;
+
       const meshVs = `#version 300 es
         precision highp float;
+        precision highp int;
         layout(location = 0) in vec3 aPos;
         layout(location = 1) in vec3 aNorm;
         layout(location = 2) in vec4 aCol;
@@ -1341,8 +1502,10 @@
         layout(location = 6) in vec4 aInstCol2;
         layout(location = 7) in vec4 aInstCol3;
         layout(location = 8) in vec3 aInstTint;
+        uniform mat4 uView;
         uniform mat4 uViewProj;
         out vec3 vWorldPos;
+        out vec3 vViewPos;
         out vec3 vWorldNorm;
         out vec4 vCol;
         out vec2 vUv;
@@ -1350,6 +1513,7 @@
           mat4 modelMat = mat4(aInstCol0, aInstCol1, aInstCol2, aInstCol3);
           vec4 wp = modelMat * vec4(aPos, 1.0);
           vWorldPos = wp.xyz;
+          vViewPos = (uView * wp).xyz;
           vec3 c0 = modelMat[0].xyz;
           vec3 c1 = modelMat[1].xyz;
           vec3 c2 = modelMat[2].xyz;
@@ -1365,11 +1529,19 @@
 
       const meshFs = `#version 300 es
         precision highp float;
+        precision highp int;
         in vec3 vWorldPos;
+        in vec3 vViewPos;
         in vec3 vWorldNorm;
         in vec4 vCol;
         in vec2 vUv;
+        uniform mat4 uView;
+        uniform mat4 uLightViewProj;
         uniform vec3 uCamPos;
+        uniform vec2 uResolution;
+        uniform vec2 uProjScale;
+        uniform vec2 uNearFar;
+        uniform float uSceneRadius;
         uniform vec4 uBaseColor;
         uniform vec3 uEmissive;
         uniform float uRoughness;
@@ -1382,6 +1554,9 @@
         uniform int uHasColor;
         uniform int uHasUv;
         uniform sampler2D uLeafTex;
+        uniform sampler2D uShadowTex;
+        uniform sampler2D uPreDepthTex;
+        uniform sampler2D uPreNormTex;
         out vec4 fragColor;
 
         vec3 acesFilm(vec3 x) {
@@ -1391,6 +1566,101 @@
           const float d = 0.59;
           const float e = 0.14;
           return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+        }
+
+        float linearizeDepth(float depthSample) {
+          float zNdc = depthSample * 2.0 - 1.0;
+          float n = uNearFar.x;
+          float f = uNearFar.y;
+          return (2.0 * n * f) / max(f + n - zNdc * (f - n), 1e-5);
+        }
+
+        vec3 viewPosAtScreenUv(vec2 uv, float linDepth) {
+          vec2 ndc = uv * 2.0 - 1.0;
+          return vec3(ndc.x * linDepth / uProjScale.x, ndc.y * linDepth / uProjScale.y, -linDepth);
+        }
+
+        float sampleKeyShadow(vec3 wp, vec3 n, vec3 lKey) {
+          float ndotl = abs(dot(n, lKey));
+          vec3 biasedPos = wp + n * (uSceneRadius * (0.0022 + 0.0032 * (1.0 - ndotl)));
+          vec4 lp = uLightViewProj * vec4(biasedPos, 1.0);
+          vec3 ndc = lp.xyz / max(lp.w, 1e-6);
+          vec3 sc = ndc * 0.5 + 0.5;
+          if (sc.x < 0.002 || sc.x > 0.998 || sc.y < 0.002 || sc.y > 0.998 || sc.z > 0.999) {
+            return 1.0;
+          }
+          float texel = 1.0 / 2048.0;
+          float bias = 0.0014 + 0.0024 * (1.0 - ndotl);
+          float hash = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
+          float lit = 0.0;
+          for (int i = 0; i < 9; i++) {
+            float fi = float(i);
+            float r = sqrt((fi + 0.5) / 9.0) * 1.85;
+            float a = fi * 2.3999632 + hash;
+            vec2 off = vec2(cos(a), sin(a)) * r * texel;
+            float occ = texture(uShadowTex, sc.xy + off).r;
+            lit += (sc.z - bias <= occ) ? 1.0 : 0.0;
+          }
+          return lit / 9.0;
+        }
+
+        // Returns vec2(ssao in [0, 1], signedCurvature in [-1, 1])
+        vec2 computeSsaoAndCavity(vec3 nView) {
+          vec2 uv = gl_FragCoord.xy / max(uResolution, vec2(1.0));
+          vec2 px = 1.0 / max(uResolution, vec2(1.0));
+          float centerDepth = max(-vViewPos.z, 1e-4);
+          float aoWorldRadius = clamp(uSceneRadius * 0.14, 0.025, 0.85);
+          float screenRadPx = clamp((aoWorldRadius * uProjScale.y / centerDepth) * (uResolution.y * 0.5), 4.0, 26.0);
+
+          float rot = fract(sin(dot(gl_FragCoord.xy, vec2(19.19, 91.73))) * 43758.5453) * 6.2831853;
+          float occ = 0.0;
+          for (int i = 0; i < 12; i++) {
+            float fi = float(i);
+            float fracR = (fi + 0.5) / 12.0;
+            float rPx = mix(2.0, screenRadPx, fracR);
+            float ang = fi * 2.3999632 + rot;
+            vec2 sUv = uv + vec2(cos(ang), sin(ang)) * rPx * px;
+            if (sUv.x < 0.0 || sUv.x > 1.0 || sUv.y < 0.0 || sUv.y > 1.0) continue;
+            vec4 nbNormSample = texture(uPreNormTex, sUv);
+            if (nbNormSample.a < 0.5) continue;
+            float sDepth = linearizeDepth(texture(uPreDepthTex, sUv).r);
+            vec3 sViewPos = viewPosAtScreenUv(sUv, sDepth);
+            vec3 diff = sViewPos - vViewPos;
+            float dist = length(diff);
+            if (dist > 1e-5 && dist < aoWorldRadius * 1.45) {
+              float rangeW = 1.0 - smoothstep(aoWorldRadius * 0.35, aoWorldRadius * 1.45, dist);
+              float horizon = max(dot(nView, diff / dist) - 0.075, 0.0);
+              occ += horizon * rangeW;
+            }
+          }
+          float ssao = clamp(1.0 - (occ / 12.0) * 2.85, 0.20, 1.0);
+
+          // Multi-pixel depth-gated screen-space curvature + sub-pixel derivative curvature
+          float gateTol = max(aoWorldRadius * 0.28, centerDepth * 0.018);
+          vec2 offX = vec2(px.x * 1.5, 0.0);
+          vec2 offY = vec2(0.0, px.y * 1.5);
+          vec4 sR = texture(uPreNormTex, uv + offX);
+          vec4 sL = texture(uPreNormTex, uv - offX);
+          vec4 sU = texture(uPreNormTex, uv + offY);
+          vec4 sD = texture(uPreNormTex, uv - offY);
+          float dR = linearizeDepth(texture(uPreDepthTex, uv + offX).r);
+          float dL = linearizeDepth(texture(uPreDepthTex, uv - offX).r);
+          float dU = linearizeDepth(texture(uPreDepthTex, uv + offY).r);
+          float dD = linearizeDepth(texture(uPreDepthTex, uv - offY).r);
+          vec3 nR = (sR.a > 0.5 && abs(dR - centerDepth) < gateTol) ? (sR.xyz * 2.0 - 1.0) : nView;
+          vec3 nL = (sL.a > 0.5 && abs(dL - centerDepth) < gateTol) ? (sL.xyz * 2.0 - 1.0) : nView;
+          vec3 nU = (sU.a > 0.5 && abs(dU - centerDepth) < gateTol) ? (sU.xyz * 2.0 - 1.0) : nView;
+          vec3 nD = (sD.a > 0.5 && abs(dD - centerDepth) < gateTol) ? (sD.xyz * 2.0 - 1.0) : nView;
+          float curvWide = ((nR.x - nL.x) + (nU.y - nD.y)) * 0.55;
+
+          vec3 dnx = dFdx(nView), dny = dFdy(nView);
+          vec3 dpx = dFdx(vViewPos), dpy = dFdy(vViewPos);
+          float jump = max(abs(dpx.z), abs(dpy.z)) / max(gateTol * 0.6, 1e-4);
+          float derivGate = 1.0 - smoothstep(0.65, 1.25, jump);
+          float curvFine = (dnx.x + dny.y) * 0.9 * derivGate;
+          float curv = clamp(curvWide * 0.72 + curvFine * 0.45, -1.0, 1.0);
+
+          return vec2(ssao, curv);
         }
 
         void main() {
@@ -1410,14 +1680,45 @@
             return;
           }
 
+          vec3 nView = normalize(mat3(uView) * n);
           vec3 v = normalize(uCamPos - vWorldPos);
           vec3 lKey = normalize(vec3(0.58, 0.78, 0.45));
           vec3 lFill = normalize(vec3(-0.62, 0.35, -0.50));
-          float diffKey = max(dot(n, lKey), 0.0);
+          vec3 lRim = normalize(vec3(-0.28, 0.36, -0.89));
+          float rawKey = max(dot(n, lKey), 0.0);
+          float keyShadow = (uShadeMode == 4 || uShadeMode == 0) ? sampleKeyShadow(vWorldPos, n, lKey) : 1.0;
+          float diffKey = rawKey * (0.14 + 0.86 * keyShadow);
           float diffFill = max(dot(n, lFill), 0.0);
+          float diffRim = max(dot(n, lRim), 0.0);
           float hemi = 0.5 + 0.5 * n.y;
           vec3 h = normalize(lKey + v);
-          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.10;
+          float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2) * 0.10;
+
+          if (uShadeMode == 4) {
+            // Sculptor Warm Plaster Clay Mode: zero color camouflage, full SSAO + Signed Curvature Cavity + PCF Shadow
+            vec2 aoCav = computeSsaoAndCavity(nView);
+            float ssao = aoCav.x;
+            float aoShaped = pow(ssao, 1.35);
+            float curv = aoCav.y;
+            float cavityMul = (curv < 0.0) ? clamp(1.0 + 0.62 * curv, 0.38, 1.0) : 1.0;
+            float ridgeLift = (curv > 0.0) ? (0.085 * curv) : 0.0;
+            float clayDiffKey = rawKey * (0.04 + 0.96 * keyShadow);
+
+            vec3 plaster = vec3(0.425, 0.406, 0.380);
+            vec3 skyAmb = mix(vec3(0.10, 0.12, 0.16), vec3(0.24, 0.25, 0.27), hemi) * aoShaped;
+            vec3 groundBounce = vec3(0.09, 0.075, 0.06) * max(0.5 - 0.5 * n.y, 0.0) * mix(0.35, 1.0, aoShaped);
+            vec3 keyLight = vec3(1.06, 1.00, 0.93) * (1.28 * clayDiffKey);
+            vec3 fillLight = vec3(0.76, 0.86, 1.00) * (0.20 * diffFill * mix(0.45, 1.0, aoShaped));
+            vec3 rimLight = vec3(0.86, 0.92, 1.00) * (0.15 * diffRim * mix(0.50, 1.0, aoShaped));
+            float sheen = pow(max(dot(n, h), 0.0), 24.0) * 0.085 * keyShadow;
+
+            vec3 clayLit = plaster * (skyAmb + groundBounce + keyLight + fillLight + rimLight) * cavityMul
+                         + vec3(1.0, 0.985, 0.96) * (sheen + ridgeLift * mix(0.55, 1.0, aoShaped) + fresnel * 0.55 * aoShaped);
+            if (!gl_FrontFacing && uDoubleSided == 0) clayLit *= 0.72;
+            vec3 mappedClay = acesFilm(max(clayLit, vec3(0.0)) * 0.96);
+            fragColor = vec4(pow(mappedClay, vec3(1.0 / 2.2)), 1.0);
+            return;
+          }
 
           vec3 albedo = uBaseColor.rgb;
           float effRoughness = uRoughness;
@@ -1453,11 +1754,12 @@
             albedo *= vCol.rgb;
           }
 
+          float matAo = (uShadeMode == 0 && uAlphaMode != 2) ? mix(1.0, computeSsaoAndCavity(nView).x, 0.52) : 1.0;
           float specPow = mix(56.0, 8.0, clamp(effRoughness, 0.05, 1.0));
-          float spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.14, 0.65, effMetallic);
-          vec3 ambient = 0.38 * mix(vec3(0.45, 0.52, 0.62), vec3(1.0, 0.98, 0.94), hemi);
-          vec3 lit = albedo * (ambient + 1.15 * diffKey + 0.34 * diffFill)
-                   + vec3(0.96, 0.97, 1.0) * spec + vec3(0.72, 0.82, 0.95) * fresnel
+          float spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.14, 0.65, effMetallic) * keyShadow;
+          vec3 ambient = 0.38 * mix(vec3(0.45, 0.52, 0.62), vec3(1.0, 0.98, 0.94), hemi) * matAo;
+          vec3 lit = albedo * (ambient + 1.15 * diffKey + 0.34 * diffFill * matAo)
+                   + vec3(0.96, 0.97, 1.0) * spec + vec3(0.72, 0.82, 0.95) * fresnel * matAo
                    + uEmissive * 1.5;
           if (!gl_FrontFacing && uDoubleSided == 0) lit *= 0.68;
 
@@ -1468,6 +1770,7 @@
 
       const lineVs = `#version 300 es
         precision highp float;
+        precision highp int;
         layout(location = 0) in vec3 aPos;
         layout(location = 1) in vec4 aCol;
         layout(location = 2) in vec4 aInstCol0;
@@ -1487,6 +1790,7 @@
 
       const lineFs = `#version 300 es
         precision highp float;
+        precision highp int;
         in vec4 vCol;
         uniform vec4 uFixedColor;
         uniform int uUseAttrColor;
@@ -1495,6 +1799,9 @@
           fragColor = (uUseAttrColor == 1) ? vCol : uFixedColor;
         }`;
 
+      const shadowProg = createProgram(shadowVs, shadowFs);
+      const preProg = createProgram(preVs, preFs);
+      const groundProg = createProgram(groundVs, groundFs);
       const meshProg = createProgram(meshVs, meshFs);
       const lineProg = createProgram(lineVs, lineFs);
 
@@ -1508,13 +1815,82 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
+      // 2048x2048 Directional Key-Light Shadow Map FBO
+      const SHADOW_RES = 2048;
+      const shadowDepthTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, shadowDepthTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, SHADOW_RES, SHADOW_RES, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const shadowFbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, shadowFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadowDepthTex, 0);
+      gl.drawBuffers([gl.NONE]);
+      gl.readBuffer(gl.NONE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      // Ground shadow-catcher quad VAO
+      const groundVao = gl.createVertexArray();
+      gl.bindVertexArray(groundVao);
+      const groundBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, groundBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.bindVertexArray(null);
+
       glRes = {
+        shadowProg,
+        preProg,
+        groundProg,
         meshProg,
         lineProg,
         leafTex,
+        shadowFbo,
+        shadowDepthTex,
+        shadowRes: SHADOW_RES,
+        preFbo: null,
+        preNormTex: null,
+        preDepthTex: null,
+        preW: 0,
+        preH: 0,
+        groundVao,
+        shadowUniforms: {
+          uLightViewProj: gl.getUniformLocation(shadowProg, "uLightViewProj"),
+          uBaseAlpha: gl.getUniformLocation(shadowProg, "uBaseAlpha"),
+          uAlphaCutoff: gl.getUniformLocation(shadowProg, "uAlphaCutoff"),
+          uAlphaMode: gl.getUniformLocation(shadowProg, "uAlphaMode"),
+          uUseProcLeafAlpha: gl.getUniformLocation(shadowProg, "uUseProcLeafAlpha"),
+          uLeafTex: gl.getUniformLocation(shadowProg, "uLeafTex"),
+        },
+        preUniforms: {
+          uView: gl.getUniformLocation(preProg, "uView"),
+          uViewProj: gl.getUniformLocation(preProg, "uViewProj"),
+          uBaseAlpha: gl.getUniformLocation(preProg, "uBaseAlpha"),
+          uAlphaCutoff: gl.getUniformLocation(preProg, "uAlphaCutoff"),
+          uAlphaMode: gl.getUniformLocation(preProg, "uAlphaMode"),
+          uUseProcLeafAlpha: gl.getUniformLocation(preProg, "uUseProcLeafAlpha"),
+          uLeafTex: gl.getUniformLocation(preProg, "uLeafTex"),
+        },
+        groundUniforms: {
+          uViewProj: gl.getUniformLocation(groundProg, "uViewProj"),
+          uLightViewProj: gl.getUniformLocation(groundProg, "uLightViewProj"),
+          uGroundCenter: gl.getUniformLocation(groundProg, "uGroundCenter"),
+          uGroundRadius: gl.getUniformLocation(groundProg, "uGroundRadius"),
+          uShadowOpacity: gl.getUniformLocation(groundProg, "uShadowOpacity"),
+          uShadowTex: gl.getUniformLocation(groundProg, "uShadowTex"),
+        },
         meshUniforms: {
+          uView: gl.getUniformLocation(meshProg, "uView"),
           uViewProj: gl.getUniformLocation(meshProg, "uViewProj"),
+          uLightViewProj: gl.getUniformLocation(meshProg, "uLightViewProj"),
           uCamPos: gl.getUniformLocation(meshProg, "uCamPos"),
+          uResolution: gl.getUniformLocation(meshProg, "uResolution"),
+          uProjScale: gl.getUniformLocation(meshProg, "uProjScale"),
+          uNearFar: gl.getUniformLocation(meshProg, "uNearFar"),
+          uSceneRadius: gl.getUniformLocation(meshProg, "uSceneRadius"),
           uBaseColor: gl.getUniformLocation(meshProg, "uBaseColor"),
           uEmissive: gl.getUniformLocation(meshProg, "uEmissive"),
           uRoughness: gl.getUniformLocation(meshProg, "uRoughness"),
@@ -1527,6 +1903,9 @@
           uHasColor: gl.getUniformLocation(meshProg, "uHasColor"),
           uHasUv: gl.getUniformLocation(meshProg, "uHasUv"),
           uLeafTex: gl.getUniformLocation(meshProg, "uLeafTex"),
+          uShadowTex: gl.getUniformLocation(meshProg, "uShadowTex"),
+          uPreDepthTex: gl.getUniformLocation(meshProg, "uPreDepthTex"),
+          uPreNormTex: gl.getUniformLocation(meshProg, "uPreNormTex"),
         },
         lineUniforms: {
           uViewProj: gl.getUniformLocation(lineProg, "uViewProj"),
@@ -1540,6 +1919,66 @@
         pointItems: [],
         boundsVao: null,
         markerVao: buildMarkerVao(),
+      };
+    }
+
+    function ensurePrepassFbo(w, h) {
+      if (!gl || !glRes) return;
+      if (glRes.preFbo && glRes.preW === w && glRes.preH === h) return;
+      if (glRes.preFbo) gl.deleteFramebuffer(glRes.preFbo);
+      if (glRes.preNormTex) gl.deleteTexture(glRes.preNormTex);
+      if (glRes.preDepthTex) gl.deleteTexture(glRes.preDepthTex);
+
+      const normTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, normTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      const depthTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, depthTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, w, h, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, normTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depthTex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      glRes.preFbo = fbo;
+      glRes.preNormTex = normTex;
+      glRes.preDepthTex = depthTex;
+      glRes.preW = w;
+      glRes.preH = h;
+    }
+
+    function computeLightViewProj() {
+      const b = (appState.serverData?.report?.bounds) || appState.parsedScene?.bounds || { min: [-1, 0, -1], max: [1, 2, 1] };
+      const cx = 0.5 * (b.min[0] + b.max[0]);
+      const cy = 0.5 * (Math.min(0, b.min[1]) + b.max[1]);
+      const cz = 0.5 * (b.min[2] + b.max[2]);
+      const sx = Math.max(0.25, b.max[0] - b.min[0]);
+      const sy = Math.max(0.25, b.max[1] - Math.min(0, b.min[1]));
+      const sz = Math.max(0.25, b.max[2] - b.min[2]);
+      const r = Math.max(0.5, Math.hypot(sx, sy, sz) * 0.85);
+      const lLen = Math.hypot(0.58, 0.78, 0.45);
+      const lx = 0.58 / lLen, ly = 0.78 / lLen, lz = 0.45 / lLen;
+      const dist = r * 2.6;
+      const lightEye = [cx + lx * dist, cy + ly * dist, cz + lz * dist];
+      const lightView = mat4LookAt(lightEye, [cx, cy, cz], [0, 1, 0]);
+      const lightProj = mat4Ortho(-r, r, -r, r, r * 0.15, r * 5.6);
+      return {
+        lightViewProj: mat4Multiply(lightProj, lightView),
+        groundY: b.min[1],
+        groundCenter: [cx, b.min[1] - 0.0015, cz],
+        groundRadius: Math.max(1.0, Math.hypot(sx, sz) * 1.45 + sy * 0.85),
+        sceneRadius: Math.max(0.35, Math.hypot(sx, sy, sz) * 0.5),
       };
     }
 
@@ -1723,12 +2162,6 @@
         canvas.width = w;
         canvas.height = h;
       }
-      gl.viewport(0, 0, w, h);
-      gl.clearColor(0.102, 0.114, 0.129, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
       const { eye, target } = computeCameraVectors();
       const near = Math.max(0.01, appState.cam.radius * 0.01);
@@ -1737,6 +2170,70 @@
       const view = mat4LookAt(eye, target, [0, 1, 0]);
       const viewProj = mat4Multiply(proj, view);
       const id = mat4Identity();
+      const { lightViewProj, groundCenter, groundRadius, sceneRadius } = computeLightViewProj();
+      const needsShadowAndAo = (appState.shading === "clay" || appState.shading === "material") && glRes.meshItems.length > 0;
+
+      // Pass 1: 2048x2048 Directional Key-Light Depth Shadow Map
+      if (needsShadowAndAo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, glRes.shadowFbo);
+        gl.viewport(0, 0, glRes.shadowRes, glRes.shadowRes);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        gl.useProgram(glRes.shadowProg);
+        gl.uniformMatrix4fv(glRes.shadowUniforms.uLightViewProj, false, lightViewProj);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, glRes.leafTex);
+        gl.uniform1i(glRes.shadowUniforms.uLeafTex, 0);
+        for (const item of glRes.meshItems) {
+          const p = item.prim;
+          if (p.extras?.collider === 1 || p.alphaMode === "BLEND") continue;
+          const alphaModeIdx = (appState.shading === "material" && p.alphaMode === "MASK") ? 1 : 0;
+          gl.uniform1f(glRes.shadowUniforms.uBaseAlpha, p.baseColor[3] ?? 1.0);
+          gl.uniform1f(glRes.shadowUniforms.uAlphaCutoff, p.alphaCutoff);
+          gl.uniform1i(glRes.shadowUniforms.uAlphaMode, alphaModeIdx);
+          gl.uniform1i(glRes.shadowUniforms.uUseProcLeafAlpha, (alphaModeIdx === 1 && p.useProcLeafAlpha) ? 1 : 0);
+          gl.bindVertexArray(item.vao);
+          gl.drawElementsInstanced(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, 0, item.instanceCount);
+        }
+
+        // Pass 2: Screen-Space View-Normal + Depth Prepass for SSAO & Signed Curvature Cavity
+        ensurePrepassFbo(w, h);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, glRes.preFbo);
+        gl.viewport(0, 0, w, h);
+        gl.clearColor(0.5, 0.5, 1.0, 0.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(glRes.preProg);
+        gl.uniformMatrix4fv(glRes.preUniforms.uView, false, view);
+        gl.uniformMatrix4fv(glRes.preUniforms.uViewProj, false, viewProj);
+        gl.uniform1i(glRes.preUniforms.uLeafTex, 0);
+        for (const item of glRes.meshItems) {
+          const p = item.prim;
+          if (p.extras?.collider === 1 || p.alphaMode === "BLEND") continue;
+          const alphaModeIdx = (appState.shading === "material" && p.alphaMode === "MASK") ? 1 : 0;
+          gl.uniform1f(glRes.preUniforms.uBaseAlpha, p.baseColor[3] ?? 1.0);
+          gl.uniform1f(glRes.preUniforms.uAlphaCutoff, p.alphaCutoff);
+          gl.uniform1i(glRes.preUniforms.uAlphaMode, alphaModeIdx);
+          gl.uniform1i(glRes.preUniforms.uUseProcLeafAlpha, (alphaModeIdx === 1 && p.useProcLeafAlpha) ? 1 : 0);
+          gl.bindVertexArray(item.vao);
+          gl.drawElementsInstanced(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, 0, item.instanceCount);
+        }
+      } else {
+        ensurePrepassFbo(Math.max(4, w), Math.max(4, h));
+      }
+
+      // Pass 3: Main MSAA Viewport Composite
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, w, h);
+      if (appState.shading === "clay") {
+        gl.clearColor(0.118, 0.129, 0.149, 1.0);
+      } else {
+        gl.clearColor(0.102, 0.114, 0.129, 1.0);
+      }
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
       const setLineDefaultInstIdentity = () => {
         gl.vertexAttrib4f(2, 1, 0, 0, 0);
@@ -1745,7 +2242,24 @@
         gl.vertexAttrib4f(5, 0, 0, 0, 1);
       };
 
-      // 1. Floor grid
+      // 1a. Matte Ground Shadow-Catcher Plane (non-depth-writing so grid & base faces never Z-fight)
+      if (needsShadowAndAo) {
+        gl.depthMask(false);
+        gl.useProgram(glRes.groundProg);
+        gl.uniformMatrix4fv(glRes.groundUniforms.uViewProj, false, viewProj);
+        gl.uniformMatrix4fv(glRes.groundUniforms.uLightViewProj, false, lightViewProj);
+        gl.uniform3fv(glRes.groundUniforms.uGroundCenter, groundCenter);
+        gl.uniform1f(glRes.groundUniforms.uGroundRadius, groundRadius);
+        gl.uniform1f(glRes.groundUniforms.uShadowOpacity, appState.shading === "clay" ? 0.58 : 0.34);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, glRes.shadowDepthTex);
+        gl.uniform1i(glRes.groundUniforms.uShadowTex, 1);
+        gl.bindVertexArray(glRes.groundVao);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+        gl.depthMask(true);
+      }
+
+      // 1b. Floor grid
       if (appState.showGrid) {
         gl.useProgram(glRes.lineProg);
         setLineDefaultInstIdentity();
@@ -1758,18 +2272,39 @@
       }
 
       // 2. Solid primitives (hardware instanced)
-      const shadeIdx = { material: 0, cd: 1, normal: 2, uv_checker: 3, collider: 0 }[appState.shading] ?? 0;
+      const shadeIdx = { material: 0, cd: 1, normal: 2, uv_checker: 3, clay: 4, collider: 0 }[appState.shading] ?? 0;
       gl.useProgram(glRes.meshProg);
+      gl.uniformMatrix4fv(glRes.meshUniforms.uView, false, view);
       gl.uniformMatrix4fv(glRes.meshUniforms.uViewProj, false, viewProj);
+      gl.uniformMatrix4fv(glRes.meshUniforms.uLightViewProj, false, lightViewProj);
       gl.uniform3fv(glRes.meshUniforms.uCamPos, eye);
+      gl.uniform2f(glRes.meshUniforms.uResolution, w, h);
+      gl.uniform2f(glRes.meshUniforms.uProjScale, proj[0], proj[5]);
+      gl.uniform2f(glRes.meshUniforms.uNearFar, near, far);
+      gl.uniform1f(glRes.meshUniforms.uSceneRadius, sceneRadius);
+
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, glRes.leafTex);
       gl.uniform1i(glRes.meshUniforms.uLeafTex, 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, glRes.shadowDepthTex);
+      gl.uniform1i(glRes.meshUniforms.uShadowTex, 1);
+
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, glRes.preDepthTex);
+      gl.uniform1i(glRes.meshUniforms.uPreDepthTex, 2);
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, glRes.preNormTex);
+      gl.uniform1i(glRes.meshUniforms.uPreNormTex, 3);
+
       gl.enable(gl.POLYGON_OFFSET_FILL);
       gl.polygonOffset(1.0, 1.0);
 
       for (const item of glRes.meshItems) {
         const p = item.prim;
+        if (appState.shading !== "collider" && p.extras?.collider === 1) continue;
         let baseCol = p.baseColor;
         let mode = shadeIdx;
         if (appState.shading === "collider") {
@@ -1957,6 +2492,8 @@
         renderer.setSize(threeContainer.clientWidth || 800, threeContainer.clientHeight || 600);
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.05;
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         threeContainer.innerHTML = "";
         threeContainer.appendChild(renderer.domElement);
 
@@ -1970,7 +2507,12 @@
         scene.add(new THREE.HemisphereLight(0xa8c8ea, 0x2c3028, 0.85));
         const keyLight = new THREE.DirectionalLight(0xfff0d8, 2.1);
         keyLight.position.set(12, 18, 10);
+        keyLight.castShadow = true;
+        keyLight.shadow.mapSize.width = 2048;
+        keyLight.shadow.mapSize.height = 2048;
+        keyLight.shadow.bias = -0.0005;
         scene.add(keyLight);
+        scene.add(keyLight.target);
         const rimLight = new THREE.DirectionalLight(0x76a8e8, 0.65);
         rimLight.position.set(-10, 8, -12);
         scene.add(rimLight);
@@ -2047,7 +2589,7 @@
           },
         }));
 
-        appState.threeApi = { THREE, renderer, scene, camera, controls, grid, modelRoot, boundsBox, loader, leafAlphaTex, uvCheckerTex };
+        appState.threeApi = { THREE, renderer, scene, camera, controls, grid, modelRoot, boundsBox, loader, leafAlphaTex, uvCheckerTex, keyLight };
         appState.threeReady = true;
 
         function animate() {
@@ -2100,6 +2642,8 @@
           const { leafAlphaTex } = appState.threeApi;
           gltf.scene.traverse((obj) => {
             if (!obj.isMesh || !obj.material) return;
+            obj.castShadow = true;
+            obj.receiveShadow = true;
             const m = obj.material;
             if (m.alphaTest > 0 && !m.alphaMap && !m.map && obj.geometry.getAttribute("uv")) {
               m.alphaMap = leafAlphaTex;
@@ -2125,6 +2669,21 @@
           const box = new THREE.Box3().setFromObject(modelRoot);
           boundsBox.box.copy(box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 1, 1)) : box);
           boundsBox.visible = appState.showBounds;
+          const { keyLight } = appState.threeApi;
+          if (keyLight && !box.isEmpty()) {
+            const center = box.getCenter(new THREE.Vector3());
+            const size = box.getSize(new THREE.Vector3());
+            const r = Math.max(1.0, size.length() * 0.85);
+            keyLight.position.set(center.x + r * 1.45, center.y + r * 1.95, center.z + r * 1.12);
+            keyLight.target.position.copy(center);
+            keyLight.shadow.camera.left = -r;
+            keyLight.shadow.camera.right = r;
+            keyLight.shadow.camera.top = r;
+            keyLight.shadow.camera.bottom = -r;
+            keyLight.shadow.camera.near = r * 0.1;
+            keyLight.shadow.camera.far = r * 5.5;
+            keyLight.shadow.camera.updateProjectionMatrix();
+          }
           applyThreeShading();
           resolve();
         }, () => resolve());
@@ -2147,7 +2706,16 @@
           obj._overrideMat.dispose();
           obj._overrideMat = null;
         }
-        if (appState.shading === "normal") {
+        if (appState.shading === "clay") {
+          obj._overrideMat = new THREE.MeshStandardMaterial({
+            color: 0xc9c3b9,
+            roughness: 0.78,
+            metalness: 0.0,
+            wireframe: appState.wireframe,
+            side: THREE.DoubleSide,
+          });
+          obj.material = obj._overrideMat;
+        } else if (appState.shading === "normal") {
           obj._overrideMat = new THREE.MeshNormalMaterial({ wireframe: appState.wireframe, side: THREE.DoubleSide });
           obj.material = obj._overrideMat;
         } else if (appState.shading === "cd") {
@@ -2639,11 +3207,45 @@
       }
     }
 
+    function setShadingMode(mode, fromUser = false) {
+      appState.shading = mode;
+      if (fromUser) appState.userPickedShading = true;
+      document.querySelectorAll("#shading-group .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.shade === mode);
+      });
+      applyThreeShading();
+      renderOfflineFrame();
+    }
+
+    function isPureWhiteModelScene(scene) {
+      if (!scene || !scene.drawPrims || scene.drawPrims.length === 0) return false;
+      const clayNames = new Set(["clay", "white_clay", "sculpt_clay", "white_model", "plaster", "alabaster", "gypsum", "porcelain", "chalk"]);
+      let anyExplicitClay = false;
+      let anyVertexColor = false;
+      const matNames = new Set();
+      for (const p of scene.drawPrims) {
+        if (p.extras?.collider === 1) continue;
+        if (p.hasColor) anyVertexColor = true;
+        const mn = (p.materialName || "default").trim().toLowerCase();
+        matNames.add(mn);
+        if (clayNames.has(mn)) anyExplicitClay = true;
+      }
+      if (anyVertexColor) return false;
+      if (anyExplicitClay && matNames.size <= 2) return true;
+      return matNames.size === 1 && matNames.has("default");
+    }
+
     async function fetchAndUploadModel(fitCam) {
       const res = await fetch(`/api/model.glb?rev=${appState.revision}`);
       const buf = await res.arrayBuffer();
       appState.lastGlbBuffer = buf;
       appState.parsedScene = parseGlb(buf);
+      if (fitCam && !appState.userPickedShading && isPureWhiteModelScene(appState.parsedScene)) {
+        appState.shading = "clay";
+        document.querySelectorAll("#shading-group .seg-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.shade === "clay");
+        });
+      }
       uploadSceneToWebGL(appState.parsedScene);
       if (fitCam) fitCameraToScene(false);
       if (appState.renderer === "threejs") {
@@ -2686,12 +3288,7 @@
     // Toolbar Event Wiring & Keyboard Shortcuts
     // =========================================================================
     document.querySelectorAll("#shading-group .seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        appState.shading = btn.dataset.shade;
-        document.querySelectorAll("#shading-group .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        applyThreeShading();
-        renderOfflineFrame();
-      });
+      btn.addEventListener("click", () => setShadingMode(btn.dataset.shade, true));
     });
 
     document.querySelectorAll("#renderer-group .seg-btn").forEach((btn) => {
@@ -2748,6 +3345,7 @@
       const k = e.key.toLowerCase();
       if (k === "f") fitCameraToScene(true);
       else if (k === "r") fitCameraToScene(false);
+      else if (k === "c") setShadingMode(appState.shading === "clay" ? "material" : "clay", true);
       else if (k === "w") toggleWire();
       else if (k === "g") toggleGrid();
       else if (k === "b") toggleBounds();

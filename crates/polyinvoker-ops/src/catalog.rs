@@ -103,6 +103,21 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "Smooth and subdivide polygons using Catmull-Clark or simple linear refinement.",
             { "op": "subdivide", "mode": "catmull_clark", "iterations": 1 }
         ),
+        entry!(
+            "normals", ["autosmooth", "facet", "cusp_normals"], "modeling", "1", ["geometry"],
+            "Recompute Face-Weighted (FWN), angle-weighted, smooth, or flat `@N` with dihedral `crease_angle_deg`, `hard_group` seams, and optional `reverse`.",
+            { "op": "normals", "mode": "face_weighted", "crease_angle_deg": 42.0, "weight_power": 2.0 }
+        ),
+        entry!(
+            "deform", ["spatial_deform", "curve_deform", "spline_deform"], "modeling", "1 or 2", ["geometry", "optional_backbone_curve"],
+            "Bend, twist, taper (with classical `entasis`), bulge, shear, or spline-wrap (`mode=\"curve\"` with 2nd input curve) geometry while transporting `@N` and instances.",
+            { "op": "deform", "mode": "bend", "axis": [0.0, 1.0, 0.0], "up_axis": [1.0, 0.0, 0.0], "angle_deg": 45.0 }
+        ),
+        entry!(
+            "mirror", ["symmetry"], "modeling", "1", ["geometry"],
+            "Clip across a symmetry plane (`axis` or `origin`+`normal`), flip mirrored winding, and weld the centerline seam into a watertight manifold.",
+            { "op": "mirror", "axis": "x", "clip_plane": true, "weld_seam": true }
+        ),
         // ---- selection ----
         entry!(
             "group_by_bounds", ["select_by_bounds", "select_box"], "selection", "1", ["geometry"],
@@ -182,6 +197,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             { "op": "revolve", "segments": 24, "angle_deg": 360.0, "caps": true, "thickness": 0.0 }
         ),
         entry!(
+            "loft", ["skin", "bridge"], "curves", "1+", ["profile_curve_0..N (or polygon mesh with bridge_group / open holes)"],
+            "Skin across 2+ heterogeneous profile curves (e.g. square -> octagon -> circle) or bridge polygon face loops into a smooth watertight mesh.",
+            { "op": "loft", "interpolation": "catmull_rom", "subdivisions": 4, "caps": true }
+        ),
+        entry!(
             "shortest_path", [], "curves", "1", ["surface_mesh"],
             "Compute geodesic/weighted shortest paths across a mesh surface between waypoints or groups.",
             { "op": "shortest_path", "start_pos": [-1.0, 0.0, 0.0], "end_pos": [1.0, 0.0, 0.0] }
@@ -207,6 +227,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "bevel", [], "hard_surface", "1", ["solid_mesh"],
             "Chamfer or fillet sharp polyhedral edges with optional per-vertex/face `width_attrib` field modulation.",
             { "op": "bevel", "width": 0.03, "segments": 2, "angle_threshold_deg": 35.0 }
+        ),
+        entry!(
+            "thicken", ["solidify", "shell"], "hard_surface", "1", ["open_or_closed_surface"],
+            "Thicken open polygon sheets into watertight 2-manifold shells with miter-compensated `even_thickness` and `shell_outer`/`shell_inner`/`shell_rim` groups.",
+            { "op": "thicken", "thickness": 0.04, "offset_ratio": -1.0, "even_thickness": true }
         ),
         entry!(
             "uv_project", [], "hard_surface", "1", ["mesh"],

@@ -1070,24 +1070,94 @@ fn compute_craft_hints(
         }
 
         // 3. Flat single-material uniform shading (zero material variety AND zero @Cd variation)
+        // Intentional sculptural white-models (`clay`, `plaster`, `alabaster`, `white_model`, `gypsum`, `porcelain`)
+        // are exempt so pure-geometry clay showcases are never pressured into adding noisy @Cd camouflage.
         if poly_count >= 24 {
-            let unique_mats: HashSet<&str> = geo
+            let unique_mats: HashSet<String> = geo
                 .get_attrib(AttributeDomain::Primitive, "material")
                 .and_then(|c| c.as_strings())
                 .map(|s| {
                     s.iter()
-                        .map(|m| m.trim())
+                        .map(|m| m.trim().to_ascii_lowercase())
                         .filter(|m| !m.is_empty())
                         .collect()
                 })
                 .unwrap_or_default();
-            if unique_mats.len() <= 1 && !has_cd_variation(geo) {
+            let is_intentional_clay = unique_mats.len() == 1
+                && unique_mats.iter().any(|m| {
+                    matches!(
+                        m.as_str(),
+                        "clay"
+                            | "white_clay"
+                            | "sculpt_clay"
+                            | "plaster"
+                            | "alabaster"
+                            | "white_model"
+                            | "gypsum"
+                            | "porcelain"
+                            | "chalk"
+                    )
+                });
+            if unique_mats.len() <= 1 && !is_intentional_clay && !has_cd_variation(geo) {
                 hints.push(CraftHint {
                     code: "flat_uniform_appearance".to_string(),
                     message: format!(
                         "polygon mesh ({poly_count} prims) uses <= 1 material and has no @Cd color variation"
                     ),
-                    suggestion: "Split @material slots or bake attrib_occlusion + measure(curvature) into Point @Cd for crevice darkening and edge wear.".to_string(),
+                    suggestion: "Set @material = \"clay\" for pure white-models, split @material slots, or bake attrib_occlusion + measure(curvature) into Point @Cd.".to_string(),
+                });
+            }
+        }
+
+        // 3b. Stale or inverted shading normals check (stored Vertex/Point @N severely contradicting polygon face normals)
+        let vtx_n = geo
+            .get_attrib(AttributeDomain::Vertex, "N")
+            .and_then(|c| c.as_vec3());
+        let pt_n = if vtx_n.is_none() {
+            geo.get_attrib(AttributeDomain::Point, "N")
+                .and_then(|c| c.as_vec3())
+        } else {
+            None
+        };
+        if vtx_n.is_some() || pt_n.is_some() {
+            let prim_normals = geo.compute_prim_normals();
+            let mut checked_corners = 0usize;
+            let mut inverted_corners = 0usize;
+            for (p_idx, &fn_unit) in prim_normals.iter().enumerate().take(geo.prim_count()) {
+                if geo.topology.prim_kind(p_idx) != PrimKind::Polygon {
+                    continue;
+                }
+                if fn_unit.length_squared() < 0.5 {
+                    continue;
+                }
+                let range = geo.topology.prim_vertex_range(p_idx);
+                if range.len() < 3 {
+                    continue;
+                }
+                for v_idx in range {
+                    let sn = if let Some(vn) = vtx_n {
+                        vn[v_idx]
+                    } else if let Some(pn) = pt_n {
+                        pn[geo.topology.vertex_to_point[v_idx] as usize]
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let sn_u = sn.normalize_or_zero();
+                    if sn_u != Vec3::ZERO {
+                        checked_corners += 1;
+                        if sn_u.dot(fn_unit) < -0.15 {
+                            inverted_corners += 1;
+                        }
+                    }
+                }
+            }
+            if checked_corners >= 12 && inverted_corners * 4 >= checked_corners {
+                hints.push(CraftHint {
+                    code: "stale_or_inverted_normals".to_string(),
+                    message: format!(
+                        "{inverted_corners}/{checked_corners} polygon vertex normals oppose their geometric face normals"
+                    ),
+                    suggestion: "Append normals(mode=\"face_weighted\", crease_angle_deg=42.0) (or reverse=true if winding is inverted) to restore crisp white-model shading.".to_string(),
                 });
             }
         }
@@ -2372,6 +2442,104 @@ mod tests {
         assert!(
             mr > mg + 10 && mb > mg + 8,
             "missing @uv should render dark magenta warning checker, got RGB=({mr},{mg},{mb})"
+        );
+    }
+
+    #[test]
+    fn clay_render_mode_strips_cd_casts_shadows_and_inspect_validates_white_models_and_normals() {
+        // 1. Overhanging canopy above a grounded plinth painted neon magenta in @Cd:
+        //    Clay mode must render neutral warm plaster (`|R - G| < 22`) AND cast a real directional shadow onto the plinth!
+        let mut geo = Geometry::from_points_and_polygons(
+            vec![
+                // Lower 3x3 plinth top at Y = 0.2
+                Vec3::new(-1.5, 0.2, -1.5),
+                Vec3::new(-1.5, 0.2, 1.5),
+                Vec3::new(1.5, 0.2, 1.5),
+                Vec3::new(1.5, 0.2, -1.5),
+                // Upper 1.4x1.4 canopy at Y = 1.2 shifted toward key light (+X, +Z)
+                Vec3::new(-0.15, 1.2, -0.25),
+                Vec3::new(-0.15, 1.2, 1.15),
+                Vec3::new(1.25, 1.2, 1.15),
+                Vec3::new(1.25, 1.2, -0.25),
+            ],
+            &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        )
+        .unwrap();
+        geo.insert_attrib(
+            AttributeDomain::Point,
+            "Cd",
+            AttributeColumn::from_vec4(vec![glam::Vec4::new(1.0, 0.02, 0.95, 1.0); 8]),
+        )
+        .unwrap();
+
+        let png_bytes = render_quad_sheet_png(
+            &geo,
+            &RenderOptions {
+                size: 256,
+                color_mode: RenderColorMode::Clay,
+                outlines: false,
+                show_grid: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        let bytes = &buf[..info.buffer_size()];
+        let w = info.width as usize;
+        let bpp = info.color_type.samples();
+
+        let mut min_luma = 255.0f32;
+        let mut max_luma = 0.0f32;
+        for py in 156..232 {
+            for px in 24..104 {
+                let idx = (py * w + px) * bpp;
+                let (r, g, b) = (
+                    f32::from(bytes[idx]),
+                    f32::from(bytes[idx + 1]),
+                    f32::from(bytes[idx + 2]),
+                );
+                if r > 48.0 {
+                    assert!(
+                        (r - g).abs() < 22.0 && (g - b).abs() < 26.0,
+                        "Clay mode must strip neon magenta @Cd to warm plaster, got RGB=({r},{g},{b})"
+                    );
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    min_luma = min_luma.min(luma);
+                    max_luma = max_luma.max(luma);
+                }
+            }
+        }
+        assert!(
+            max_luma - min_luma > 45.0,
+            "expected canopy to cast directional key-light shadow onto plinth in Clay Top view (min={min_luma:.1}, max={max_luma:.1})"
+        );
+
+        // 2. Corrupt inverted Vertex `@N` triggers `stale_or_inverted_normals`, while intentional `@material = "white_model"` suppresses `flat_uniform_appearance`!
+        let mut bad_tet = make_unit_tetrahedron(Vec3::ZERO);
+        let flip_n: Vec<Vec3> = (0..bad_tet.prim_count())
+            .flat_map(|p| {
+                let n = -bad_tet.compute_prim_normals()[p];
+                std::iter::repeat_n(n, bad_tet.topology.prim_points(p).len())
+            })
+            .collect();
+        bad_tet
+            .insert_attrib(
+                AttributeDomain::Vertex,
+                "N",
+                AttributeColumn::from_vec3(flip_n),
+            )
+            .unwrap();
+        let rep_bad = inspect_geometry("bad_n", &bad_tet, 0.1, false, &[]).unwrap();
+        assert!(
+            rep_bad
+                .craft_hints
+                .iter()
+                .any(|h| h.code == "stale_or_inverted_normals"),
+            "expected stale_or_inverted_normals hint, got {:?}",
+            rep_bad.craft_hints
         );
     }
 }

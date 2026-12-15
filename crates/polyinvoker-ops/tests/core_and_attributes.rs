@@ -281,6 +281,7 @@ fn subdivide_and_attrib_blur_preserve_manifold_and_diffuse_curvature() {
             mode: SubdivideMode::CatmullClark,
             iterations: 2,
             crease_boundaries: true,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -302,6 +303,7 @@ fn subdivide_and_attrib_blur_preserve_manifold_and_diffuse_curvature() {
             mode: SubdivideMode::Linear,
             iterations: 1,
             crease_boundaries: true,
+            ..Default::default()
         },
     )
     .unwrap();

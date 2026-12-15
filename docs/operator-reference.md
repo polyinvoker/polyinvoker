@@ -2,12 +2,12 @@
 
 **English** | [简体中文](zh-CN/operator-reference.md)
 
-All 43 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
+All 48 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `autosmooth`, `curve_deform`, `symmetry`, `skin`, `bridge`, `solidify`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
 
 Inspect live schemas incrementally without dumping the full union:
 
 ```bash
-polyi schema list                       # Compact directory of all 43 operators + examples
+polyi schema list                       # Compact directory of all 48 operators + examples
 polyi schema list --category modeling   # Filter catalog by category
 polyi schema operators --op bevel       # Focused JSON Schema for a single operator (accepts aliases too)
 polyi schema operators                  # Full OperatorParams JSON Schema
@@ -34,7 +34,10 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `fuse` | — | Spatial hash vertex welding & collapsed-face cleanup | `distance` |
 | `blast` | `delete`, `filter` | Deletes or isolates (`keep_selected`) elements with full attribute/group/topology compaction | `group`, `expr`, `domain`, `keep_selected`, `remove_unused_points` |
 | `extrude` | — | Watertight polygon shell extrusion with `extrude_front` & `extrude_side` groups and per-face/point field modulation | `group`, `mode`, `distance`, `distance_attrib`, `inset`, `inset_attrib`, `divisions`, `direction`, `individual_faces` |
-| `subdivide` | — | Linear or Catmull-Clark quad surface subdivision preserving materials & groups | `mode`, `iterations`, `crease_boundaries` |
+| `subdivide` | — | Linear or Catmull-Clark quad surface subdivision with OpenSubdiv semi-sharp creases (`crease_angle_deg`, `crease_weight`, `crease_group`, `crease_attrib`) | `mode`, `iterations`, `crease_boundaries`, `crease_angle_deg`, `crease_weight`, `crease_group`, `crease_attrib` |
+| `normals` | `autosmooth`, `facet`, `cusp_normals` | Face-Weighted (FWN `area^weight_power`), angle-weighted, smooth, or flat `@N` recomputation with dihedral creases, `hard_group` seams, and winding `reverse` | `mode`, `crease_angle_deg`, `weight_power`, `hard_group`, `group`, `reverse` |
+| `deform` | `spatial_deform`, `curve_deform`, `spline_deform` | Spatial nonlinear `bend`, `twist`, `taper` (with classical `entasis`), `bulge`, `shear`, or 2-input Bishop-frame `curve` spline-wrap transporting `@N` & instances | `mode`, `axis`, `up_axis`, `origin`, `span`, `angle_deg`, `curve_twist_deg`, `scale_start`, `scale_end`, `taper_profile`, `entasis`, `factor`, `stretch_to_fit`, `curve_offset`, `group` |
+| `mirror` | `symmetry` | Symmetry-plane half-space slicing, outward-CCW winding reflection, and centerline seam welding into a watertight manifold (`mirrored_prims`, `mirror_seam`) | `axis`, `origin`, `normal`, `keep_positive`, `clip_plane`, `merge_original`, `weld_seam`, `tolerance` |
 | `group_by_bounds` | `select_by_bounds`, `select_box` | Spatial AABB selection group (`point`, `vertex`, `primitive`) | `group_name`, `domain`, `min`, `max`, `invert` |
 | `group_by_expr` | `select_by_expr`, `select` | Boolean predicate selection group via expression AST | `group_name`, `domain`, `expr` |
 | `group_combine` | `select_combine` | Boolean set algebra (`union`, `intersect`, `subtract`, `invert`) & element domain promotion | `group`, `mode`, `source_a`, `source_b`, `domain`, `promote_domain`, `promote_require_all` |
@@ -60,6 +63,7 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `resample` | — | Uniform arc-length resampling interpolating custom Point attributes & updating `@curveu`/`@tangent` | `segment_length`, `segments`, `group` |
 | `sweep` | — | Parallel-transport Bishop frame sweep driven by `@pscale`/`radius_attrib` and `twist_attrib`, inheriting custom Point attribs & groups; 2-input profiles map `+X` inward on CCW closed paths and outward on CW paths (chamfer + `resample` sharp closed corners for clean mitering) | `radius`, `radius_attrib`, `sides`, `scale_start`, `scale_end`, `twist_deg`, `twist_attrib`, `caps`, `material` |
 | `revolve` | `lathe` | Revolve a 2D/3D profile curve around an axis into watertight columns, vessels, domes, or hollow shells (`thickness > 0`); partial `angle_deg` sweeps `+X` around `+Y` into `-Z` | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
+| `loft` | `skin`, `bridge` | Multi-profile cross-section skinning (including heterogeneous vertex counts such as square → octagon → circle) or welded polygon loop/face-group bridging (`loft_skin`, `loft_caps`) | `interpolation`, `subdivisions`, `profile_samples`, `closed`, `caps`, `align_profiles`, `bridge_group`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | Surface-mesh Dijkstra geodesic path with `prerefine_max_edge` coarse tessellation & seam bridging | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
 
 ## Spatial Placement & Instancing
@@ -74,7 +78,8 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | Manifold dihedral edge chamfer/fillet outputting `bevel_faces` & `@material` with optional per-vertex/face `width_attrib` modulation | `width`, `width_attrib`, `segments`, `angle_threshold_deg`, `group`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | Manifold dihedral edge chamfer, cove molding (`profile < 0.25`), superellipse fillet, or recessed coplanar panel groove (`groove_depth > 0`, `only_group_border`, `only_material_seams`) outputting `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `thicken` | `solidify`, `shell` | Extrudes open polygon sheets into watertight 2-manifold shells with miter-compensated `even_thickness` and `shell_outer`/`shell_inner`/`shell_rim` groups | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | Seamless continuous `box`, `triplanar`, `planar`, `cylindrical`, or `spherical` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | Pure-Rust non-overlapping `[0,1]` UV chart unwrapping (`smart_project` / `conformal` clamped-cotangent relaxation) & MaxRects atlas packing for texture baking (`@uv`) or lightmaps (`target_attrib="uv2"` → `TEXCOORD_1`), writing Primitive `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |
 | `boolean` | — | Exact closed 2-manifold CSG (`union`, `subtract`, `intersect`) with `boolean_cut`/`boolean_keep` | `mode`, `cut_material`, `crease_angle_deg` |
