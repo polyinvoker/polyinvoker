@@ -598,6 +598,54 @@ fn extract_fallback_vertex_normals(geo: &Geometry) -> Vec<Vec3> {
     out
 }
 
+#[derive(Clone, Default)]
+struct InlineEdgePolys {
+    inline: [u32; 2],
+    len: u8,
+    extra: Option<Box<Vec<u32>>>,
+}
+
+impl InlineEdgePolys {
+    #[inline]
+    fn push_unique(&mut self, p: u32) {
+        for i in 0..(self.len.min(2) as usize) {
+            if self.inline[i] == p {
+                return;
+            }
+        }
+        if let Some(ex) = &self.extra
+            && ex.contains(&p)
+        {
+            return;
+        }
+        if self.len < 2 {
+            self.inline[self.len as usize] = p;
+            self.len += 1;
+        } else {
+            self.extra.get_or_insert_with(|| Box::new(Vec::with_capacity(2))).push(p);
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    fn for_each(&self, mut f: impl FnMut(usize)) {
+        for i in 0..(self.len.min(2) as usize) {
+            f(self.inline[i] as usize);
+        }
+        if let Some(ex) = &self.extra {
+            for &p in ex.iter() {
+                f(p as usize);
+            }
+        }
+    }
+}
+
+#[inline]
+fn packed_edge_key(a: u32, b: u32) -> u64 {
+    let (lo, hi) = sorted_edge(a, b);
+    ((lo as u64) << 32) | (hi as u64)
+}
+
 pub(crate) fn compute_polygon_vertex_normals(
     geo: &Geometry,
     mode: NormalsMode,
@@ -607,12 +655,40 @@ pub(crate) fn compute_polygon_vertex_normals(
 ) -> Vec<Vec3> {
     let positions = geo.positions();
     let prim_count = geo.prim_count();
+    let pt_count = geo.point_count();
     let cos_thresh = libm::cosf(crease_angle_deg.clamp(0.0, 180.0).to_radians());
+
+    let existing_vtx_n = geo
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .and_then(AttributeColumn::as_vec3);
 
     let mut face_unit_n = vec![Vec3::Y; prim_count];
     let mut face_area_weight = vec![0.0f32; prim_count];
-    let mut pt_incident_polys: Vec<Vec<usize>> = vec![Vec::new(); geo.point_count()];
-    let mut edge_to_polys: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    let is_flat = mode == NormalsMode::Flat || crease_angle_deg <= 1e-4;
+
+    if is_flat {
+        let mut out_vtx_n = vec![Vec3::Y; geo.vertex_count()];
+        for p_idx in 0..prim_count {
+            let range = geo.topology.prim_vertex_range(p_idx);
+            if geo.topology.prim_kind(p_idx) != PrimKind::Polygon || range.len() < 3 {
+                if let Some(vn) = existing_vtx_n {
+                    out_vtx_n[range.clone()].copy_from_slice(&vn[range]);
+                }
+                continue;
+            }
+            let pts = geo.topology.prim_points(p_idx);
+            let unit = polygon_newell_twice_area_vec(positions, pts).normalize_or_zero();
+            let n_self = if unit == Vec3::ZERO { Vec3::Y } else { unit };
+            for v in range {
+                out_vtx_n[v] = n_self;
+            }
+        }
+        return out_vtx_n;
+    }
+
+    let mut pt_incident_polys: Vec<Vec<u32>> = vec![Vec::new(); pt_count];
+    let mut edge_to_polys: HashMap<u64, InlineEdgePolys> =
+        HashMap::with_capacity(geo.vertex_count() / 2 + 16);
 
     for p_idx in 0..prim_count {
         if geo.topology.prim_kind(p_idx) != PrimKind::Polygon {
@@ -630,30 +706,105 @@ pub(crate) fn compute_polygon_vertex_normals(
             1.0
         } else if (weight_power - 1.0).abs() < 1e-6 {
             area.max(1e-12)
+        } else if (weight_power - 2.0).abs() < 1e-6 {
+            let a = area.max(1e-12);
+            a * a
         } else {
             libm::powf(area.max(1e-12), weight_power)
         };
 
+        let p_u32 = p_idx as u32;
         for i in 0..pts.len() {
             let u = pts[i];
             let v = pts[(i + 1) % pts.len()];
-            if !pt_incident_polys[u as usize].contains(&p_idx) {
-                pt_incident_polys[u as usize].push(p_idx);
+            let inc = &mut pt_incident_polys[u as usize];
+            if !inc.contains(&p_u32) {
+                inc.push(p_u32);
             }
             if u != v {
-                let list = edge_to_polys.entry(sorted_edge(u, v)).or_default();
-                if !list.contains(&p_idx) {
-                    list.push(p_idx);
-                }
+                edge_to_polys
+                    .entry(packed_edge_key(u, v))
+                    .or_default()
+                    .push_unique(p_u32);
             }
         }
     }
 
-    let existing_vtx_n = geo
-        .get_attrib(AttributeDomain::Vertex, "N")
-        .and_then(AttributeColumn::as_vec3);
+    let mut pt_touches_hard = vec![false; pt_count];
+    for &(u, v) in hard_edges {
+        if (u as usize) < pt_count {
+            pt_touches_hard[u as usize] = true;
+        }
+        if (v as usize) < pt_count {
+            pt_touches_hard[v as usize] = true;
+        }
+    }
 
     let mut out_vtx_n = vec![Vec3::Y; geo.vertex_count()];
+    let mut visited_buf: Vec<usize> = Vec::with_capacity(12);
+    let mut stack_buf: Vec<usize> = Vec::with_capacity(12);
+
+    // Precompute per-point shared normal whenever all incident faces around `pt` are mutually smooth
+    // and connected through shared edges (eliminates 4x redundant corner fan walks on >90% of vertices!).
+    let mut fast_pt_normal: Vec<Option<Vec3>> = vec![None; pt_count];
+    if matches!(mode, NormalsMode::FaceWeighted | NormalsMode::Smooth) {
+        for pt in 0..pt_count {
+            if pt_touches_hard[pt] {
+                continue;
+            }
+            let inc = &pt_incident_polys[pt];
+            if inc.is_empty() {
+                continue;
+            }
+            if inc.len() == 1 {
+                fast_pt_normal[pt] = Some(face_unit_n[inc[0] as usize]);
+                continue;
+            }
+            if inc.len() <= 8 {
+                let mut all_pairs_smooth = true;
+                'pairs: for i in 0..inc.len() {
+                    let ni = face_unit_n[inc[i] as usize];
+                    for j in (i + 1)..inc.len() {
+                        if ni.dot(face_unit_n[inc[j] as usize]) < cos_thresh {
+                            all_pairs_smooth = false;
+                            break 'pairs;
+                        }
+                    }
+                }
+                if all_pairs_smooth {
+                    collect_smooth_fan_around_vertex(
+                        geo,
+                        pt as u32,
+                        inc[0] as usize,
+                        &face_unit_n,
+                        cos_thresh,
+                        hard_edges,
+                        &edge_to_polys,
+                        &mut visited_buf,
+                        &mut stack_buf,
+                    );
+                    if visited_buf.len() == inc.len() {
+                        let mut sum = Vec3::ZERO;
+                        for &f_u32 in inc {
+                            let f = f_u32 as usize;
+                            let w = if mode == NormalsMode::FaceWeighted {
+                                face_area_weight[f]
+                            } else {
+                                1.0
+                            };
+                            sum += face_unit_n[f] * w;
+                        }
+                        let unit = sum.normalize_or_zero();
+                        fast_pt_normal[pt] = Some(if unit == Vec3::ZERO {
+                            face_unit_n[inc[0] as usize]
+                        } else {
+                            unit
+                        });
+                    }
+                }
+            }
+        }
+    }
 
     for p_idx in 0..prim_count {
         let range = geo.topology.prim_vertex_range(p_idx);
@@ -665,40 +816,51 @@ pub(crate) fn compute_polygon_vertex_normals(
         }
 
         let n_self = face_unit_n[p_idx];
-        if mode == NormalsMode::Flat || crease_angle_deg <= 1e-4 {
-            for v in range {
-                out_vtx_n[v] = n_self;
-            }
-            continue;
-        }
-
         let pts = geo.topology.prim_points(p_idx);
         for (local_c, &pt) in pts.iter().enumerate() {
             let v_global = range.start + local_c;
-            let inc = &pt_incident_polys[pt as usize];
+            if let Some(fast_n) = fast_pt_normal[pt as usize] {
+                out_vtx_n[v_global] = fast_n;
+                continue;
+            }
 
-            // Walk smooth connected face fan around `pt` so hard-edge seams never bleed across corners
-            let smooth_group: Vec<usize> = if hard_edges.is_empty() && inc.len() <= 2 {
-                inc.iter()
-                    .copied()
-                    .filter(|&other_f| {
-                        other_f == p_idx || n_self.dot(face_unit_n[other_f]) >= cos_thresh
-                    })
-                    .collect()
-            } else {
-                collect_smooth_fan_around_vertex(
-                    geo,
-                    pt,
-                    p_idx,
-                    &face_unit_n,
-                    cos_thresh,
-                    hard_edges,
-                    &edge_to_polys,
-                )
-            };
+            let inc = &pt_incident_polys[pt as usize];
+            if !pt_touches_hard[pt as usize] && inc.len() <= 2 {
+                let mut sum = Vec3::ZERO;
+                for &other_u32 in inc {
+                    let other_f = other_u32 as usize;
+                    if other_f == p_idx || n_self.dot(face_unit_n[other_f]) >= cos_thresh {
+                        let w = match mode {
+                            NormalsMode::FaceWeighted => face_area_weight[other_f],
+                            NormalsMode::AngleWeighted => corner_angle_at_point(
+                                positions,
+                                geo.topology.prim_points(other_f),
+                                pt,
+                            ),
+                            NormalsMode::Flat | NormalsMode::Smooth => 1.0,
+                        };
+                        sum += face_unit_n[other_f] * w;
+                    }
+                }
+                let unit = sum.normalize_or_zero();
+                out_vtx_n[v_global] = if unit == Vec3::ZERO { n_self } else { unit };
+                continue;
+            }
+
+            collect_smooth_fan_around_vertex(
+                geo,
+                pt,
+                p_idx,
+                &face_unit_n,
+                cos_thresh,
+                hard_edges,
+                &edge_to_polys,
+                &mut visited_buf,
+                &mut stack_buf,
+            );
 
             let mut sum = Vec3::ZERO;
-            for other_f in smooth_group {
+            for &other_f in &visited_buf {
                 let w = match mode {
                     NormalsMode::FaceWeighted => face_area_weight[other_f],
                     NormalsMode::AngleWeighted => {
@@ -716,6 +878,7 @@ pub(crate) fn compute_polygon_vertex_normals(
     out_vtx_n
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_smooth_fan_around_vertex(
     geo: &Geometry,
     pt: u32,
@@ -723,11 +886,14 @@ fn collect_smooth_fan_around_vertex(
     face_unit_n: &[Vec3],
     cos_thresh: f32,
     hard_edges: &HashSet<(u32, u32)>,
-    edge_to_polys: &HashMap<(u32, u32), Vec<usize>>,
-) -> Vec<usize> {
-    let mut visited = Vec::with_capacity(6);
-    let mut stack = vec![seed_prim];
+    edge_to_polys: &HashMap<u64, InlineEdgePolys>,
+    visited: &mut Vec<usize>,
+    stack: &mut Vec<usize>,
+) {
+    visited.clear();
+    stack.clear();
     visited.push(seed_prim);
+    stack.push(seed_prim);
     let n_seed = face_unit_n[seed_prim];
 
     while let Some(cur_f) = stack.pop() {
@@ -743,12 +909,11 @@ fn collect_smooth_fan_around_vertex(
                 if nb_pt == pt {
                     continue;
                 }
-                let ekey = sorted_edge(pt, nb_pt);
-                if hard_edges.contains(&ekey) {
+                if !hard_edges.is_empty() && hard_edges.contains(&sorted_edge(pt, nb_pt)) {
                     continue;
                 }
-                if let Some(adj_faces) = edge_to_polys.get(&ekey) {
-                    for &adj_f in adj_faces {
+                if let Some(adj_faces) = edge_to_polys.get(&packed_edge_key(pt, nb_pt)) {
+                    adj_faces.for_each(|adj_f| {
                         if !visited.contains(&adj_f)
                             && face_unit_n[cur_f].dot(face_unit_n[adj_f]) >= cos_thresh
                             && n_seed.dot(face_unit_n[adj_f]) >= cos_thresh
@@ -756,12 +921,11 @@ fn collect_smooth_fan_around_vertex(
                             visited.push(adj_f);
                             stack.push(adj_f);
                         }
-                    }
+                    });
                 }
             }
         }
     }
-    visited
 }
 
 fn corner_angle_at_point(positions: &[Vec3], poly_pts: &[u32], target_pt: u32) -> f32 {

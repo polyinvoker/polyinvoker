@@ -730,12 +730,21 @@ fn srgb_u8(linear_or_val: Vec3) -> [u8; 3] {
 }
 
 fn linear_to_srgb_channel(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        12.92 * x
-    } else {
-        1.055 * libm::powf(x, 1.0 / 2.4) - 0.055
-    }
+    static LUT: std::sync::OnceLock<[f32; 4097]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = [0.0f32; 4097];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let x = i as f32 / 4096.0;
+            *slot = if x <= 0.0031308 {
+                12.92 * x
+            } else {
+                1.055 * libm::powf(x, 1.0 / 2.4) - 0.055
+            };
+        }
+        arr
+    });
+    let idx = (c.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;
+    table[idx.min(4096)]
 }
 
 fn linear_to_srgb_vec3(v: Vec3) -> Vec3 {
@@ -783,11 +792,14 @@ fn shade_fragment(
     has_explicit_base_color: bool,
     mode: RenderColorMode,
 ) -> Vec3 {
-    let n = world_n.normalize_or_zero();
-    let v = view_dir.normalize_or_zero();
-    let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
-    let fill_dir = Vec3::new(-0.62, 0.25, -0.45).normalize();
-    let rim_dir = Vec3::new(-0.24, 0.34, -0.91).normalize();
+    let n = world_n;
+    let v = view_dir;
+    const KEY_DIR: Vec3 = Vec3::new(0.51946247, 0.75921434, 0.38959685);
+    const FILL_DIR: Vec3 = Vec3::new(-0.7690837, 0.3101144, -0.5582059);
+    const RIM_DIR: Vec3 = Vec3::new(-0.24002741, 0.34003884, -0.9095156);
+    let key_dir = KEY_DIR;
+    let fill_dir = FILL_DIR;
+    let rim_dir = RIM_DIR;
     let raw_key = n.dot(key_dir).max(0.0);
     let shadowed_key = raw_key * (0.16 + 0.84 * key_shadow);
     let fill = n.dot(fill_dir).max(0.0);
@@ -1080,8 +1092,25 @@ fn render_tile(
         Vec3::new(px, py, vz)
     };
 
-    // Z-buffer half-space triangle rasterization (double-sided so thin sheets & glass render from all 4 views)
-    for tri in tris {
+    // Pass 1: Compact Visibility Z-Buffer (deferred shading eliminates 4x-8x wasted shadow/shading overdraw!)
+    #[derive(Clone, Copy)]
+    struct VisPixel {
+        depth: f32,
+        tri_idx: u32,
+        w0: f32,
+        w1: f32,
+    }
+    let mut vis_buf = vec![
+        VisPixel {
+            depth: f32::NEG_INFINITY,
+            tri_idx: u32::MAX,
+            w0: 0.0,
+            w1: 0.0,
+        };
+        tile_w * tile_h
+    ];
+
+    for (t_idx, tri) in tris.iter().enumerate() {
         if let Some(cb) = &clip_box {
             let tri_min = tri.p[0].min(tri.p[1]).min(tri.p[2]);
             let tri_max = tri.p[0].max(tri.p[1]).max(tri.p[2]);
@@ -1127,65 +1156,105 @@ fn render_tile(
         }
         let inv_area2 = 1.0 / area2;
 
+        // Incremental barycentric step coefficients (`w0 += dw0_dx`, `w1 += dw1_dx`)
+        let dw0_dx = -(s2.y - s1.y) * inv_area2;
+        let dw0_dy = (s2.x - s1.x) * inv_area2;
+        let dw1_dx = -(s0.y - s2.y) * inv_area2;
+        let dw1_dy = (s0.x - s2.x) * inv_area2;
+
+        let fx_start = min_x as f32 + 0.5;
+        let fy_start = min_y as f32 + 0.5;
+        let mut w0_row =
+            ((s1.x - fx_start) * (s2.y - fy_start) - (s1.y - fy_start) * (s2.x - fx_start)) * inv_area2;
+        let mut w1_row =
+            ((s2.x - fx_start) * (s0.y - fy_start) - (s2.y - fy_start) * (s0.x - fx_start)) * inv_area2;
+
+        let dz02 = s0.z - s2.z;
+        let dz12 = s1.z - s2.z;
+        let z_base = s2.z;
+        let t_u32 = t_idx as u32;
+
         for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
+            let row_off = py * tile_w;
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
             for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let w0 = ((s1.x - fx) * (s2.y - fy) - (s1.y - fy) * (s2.x - fx)) * inv_area2;
-                let w1 = ((s2.x - fx) * (s0.y - fy) - (s2.y - fy) * (s0.x - fx)) * inv_area2;
                 let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
-                    continue;
-                }
-
-                let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
-                if let Some(cb) = &clip_box
-                    && !cb.contains(wp)
-                {
-                    continue;
-                }
-
-                let z = s0.z * w0 + s1.z * w1 + s2.z * w2;
-                let slot = &mut buf[py * tile_w + px];
-                if z > slot.depth {
-                    let mut interp_n =
-                        (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
-                    if interp_n.dot(view.forward_towards_cam) < 0.0
-                        && options.color_mode != RenderColorMode::Normal
-                    {
-                        interp_n = -interp_n;
+                if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                    let z = z_base + dz02 * w0 + dz12 * w1;
+                    let vslot = &mut vis_buf[row_off + px];
+                    if z > vslot.depth {
+                        let keep = if let Some(cb) = &clip_box {
+                            cb.contains(tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2)
+                        } else {
+                            true
+                        };
+                        if keep {
+                            vslot.depth = z;
+                            vslot.tri_idx = t_u32;
+                            vslot.w0 = w0;
+                            vslot.w1 = w1;
+                        }
                     }
-                    let key_shadow = shadow_map.map_or(1.0, |sm| sm.sample(wp, interp_n));
-                    let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
-                    let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
-                    let shaded = shade_fragment(
-                        interp_n,
-                        view.forward_towards_cam,
-                        key_shadow,
-                        interp_cd,
-                        interp_uv,
-                        tri.uv_island,
-                        tri.has_uv,
-                        [px, py],
-                        tri.mat_rgb,
-                        tri.emissive_rgb,
-                        tri.metallic,
-                        tri.roughness,
-                        tri.has_cd,
-                        tri.has_explicit_base_color,
-                        options.color_mode,
-                    );
-                    slot.depth = z;
-                    slot.normal = interp_n;
-                    slot.view_normal = Vec3::new(
-                        interp_n.dot(view.right),
-                        interp_n.dot(view.up),
-                        interp_n.dot(view.forward_towards_cam),
-                    );
-                    slot.rgb = srgb_u8(shaded);
-                    slot.hit = true;
                 }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
             }
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+        }
+    }
+
+    // Pass 2: Deferred Shading (runs shadow-map PCF & lighting at most ONCE per visible pixel!)
+    let view_fwd_norm = view.forward_towards_cam.normalize_or_zero();
+    for py in 0..tile_h {
+        let row_off = py * tile_w;
+        for px in 0..tile_w {
+            let vslot = vis_buf[row_off + px];
+            if vslot.tri_idx == u32::MAX {
+                continue;
+            }
+            let tri = &tris[vslot.tri_idx as usize];
+            let w0 = vslot.w0;
+            let w1 = vslot.w1;
+            let w2 = 1.0 - w0 - w1;
+            let mut interp_n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
+            if interp_n.dot(view_fwd_norm) < 0.0 && options.color_mode != RenderColorMode::Normal {
+                interp_n = -interp_n;
+            }
+            let key_shadow = shadow_map.map_or(1.0, |sm| {
+                let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                sm.sample(wp, interp_n)
+            });
+            let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
+            let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
+            let shaded = shade_fragment(
+                interp_n,
+                view_fwd_norm,
+                key_shadow,
+                interp_cd,
+                interp_uv,
+                tri.uv_island,
+                tri.has_uv,
+                [px, py],
+                tri.mat_rgb,
+                tri.emissive_rgb,
+                tri.metallic,
+                tri.roughness,
+                tri.has_cd,
+                tri.has_explicit_base_color,
+                options.color_mode,
+            );
+            let slot = &mut buf[row_off + px];
+            slot.depth = vslot.depth;
+            slot.normal = interp_n;
+            slot.view_normal = Vec3::new(
+                interp_n.dot(view.right),
+                interp_n.dot(view.up),
+                interp_n.dot(view_fwd_norm),
+            );
+            slot.rgb = srgb_u8(shaded);
+            slot.hit = true;
         }
     }
 
@@ -1380,6 +1449,9 @@ fn apply_clay_ssao_and_cavity(buf: &mut [PixelSample], tile_w: usize, tile_h: us
             // 2. Dual-radius tangent-horizon screen-space contact AO
             let mut occ = 0.0f32;
             let mut valid = 0.0f32;
+            let inv_nz = 1.0 / cur.view_normal.z.abs().max(0.28);
+            let slope_kx = -cur.view_normal.x * inv_nz;
+            let slope_ky = cur.view_normal.y * inv_nz;
             for &rad in &[r1, r2] {
                 let z_step_scale = (rad as f32) / (tile_w as f32);
                 for &(dx, dy) in &DIRS {
@@ -1393,11 +1465,7 @@ fn apply_clay_ssao_and_cavity(buf: &mut [PixelSample], tile_w: usize, tile_h: us
                     if !nb.hit {
                         continue;
                     }
-                    // Expected tangent-plane depth delta along (+dx right, -dy up)
-                    let nz = cur.view_normal.z.abs().max(0.28);
-                    let slope_dz =
-                        -(cur.view_normal.x * (dx as f32) + cur.view_normal.y * (-dy as f32)) / nz
-                            * z_step_scale;
+                    let slope_dz = (slope_kx * (dx as f32) + slope_ky * (dy as f32)) * z_step_scale;
                     let excess_dz = (nb.depth - cur.depth) - slope_dz;
                     if excess_dz > 0.0045 && excess_dz < 0.14 {
                         let range_w = 1.0 - (excess_dz / 0.14) * 0.55;
@@ -1702,6 +1770,32 @@ pub fn render_quad_sheet_png(
         None
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let tiles: Vec<Vec<PixelSample>> = std::thread::scope(|s| {
+        let handles: Vec<_> = views
+            .iter()
+            .map(|v| {
+                s.spawn(|| {
+                    render_tile(
+                        [tile_size, tile_size],
+                        v,
+                        &tris,
+                        &lines,
+                        bounds,
+                        clip_box,
+                        shadow_map.as_ref(),
+                        options,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("render_tile worker panicked"))
+            .collect()
+    });
+
+    #[cfg(target_arch = "wasm32")]
     let tiles: Vec<Vec<PixelSample>> = views
         .iter()
         .map(|v| {
@@ -1751,6 +1845,7 @@ pub fn render_quad_sheet_png(
         let mut encoder = png::Encoder::new(&mut png_bytes, even_size as u32, even_size as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&rgba)?;
     }

@@ -3,7 +3,7 @@
 pub mod error;
 pub mod ir;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -12,7 +12,7 @@ fn elapsed_ms_since(start: std::time::Instant) -> f64 {
 }
 
 use polyinvoker_geo::{ContentHash, ContentHasher, Geometry};
-use polyinvoker_inspect::{GeoReport, inspect_geometry};
+use polyinvoker_inspect::{GeoReport, HotNodeReport, inspect_geometry_with_hash};
 use polyinvoker_ops::{OperatorParams, execute_op};
 
 pub use crate::error::DagError;
@@ -25,6 +25,8 @@ pub struct DagEvalOutput {
     pub geometry: Arc<Geometry>,
     pub report: GeoReport,
     pub node_reports: BTreeMap<String, GeoReport>,
+    pub cached_nodes: Vec<String>,
+    pub recomputed_nodes: Vec<String>,
 }
 
 const MAX_CACHE_ENTRIES: usize = 1024;
@@ -39,8 +41,9 @@ struct DagCacheEntry {
 #[derive(Debug, Default)]
 struct DagCacheState {
     entries: HashMap<ContentHash, DagCacheEntry>,
-    /// Tracks distinct `Arc<Geometry>` pointer addresses so shared Tier-1 / Tier-2 keys count memory once.
-    arc_bytes_refs: HashMap<usize, (usize, usize)>,
+    /// Tracks distinct `Arc<Geometry>` pointer addresses (`(ref_count, estimated_bytes, memoized_hash)`)
+    /// so shared Tier-1 / Tier-2 keys count memory once and hash immutable geometries at most once.
+    arc_bytes_refs: HashMap<usize, (usize, usize, Option<ContentHash>)>,
     total_bytes: usize,
     next_seq: u64,
 }
@@ -48,17 +51,17 @@ struct DagCacheState {
 impl DagCacheState {
     fn add_arc_accounting(&mut self, geo: &Arc<Geometry>, bytes: usize) {
         let ptr = Arc::as_ptr(geo) as usize;
-        if let Some((cnt, _)) = self.arc_bytes_refs.get_mut(&ptr) {
+        if let Some((cnt, _, _)) = self.arc_bytes_refs.get_mut(&ptr) {
             *cnt += 1;
         } else {
-            self.arc_bytes_refs.insert(ptr, (1, bytes));
+            self.arc_bytes_refs.insert(ptr, (1, bytes, None));
             self.total_bytes = self.total_bytes.saturating_add(bytes);
         }
     }
 
     fn remove_arc_accounting(&mut self, geo: &Arc<Geometry>) {
         let ptr = Arc::as_ptr(geo) as usize;
-        if let Some((cnt, bytes)) = self.arc_bytes_refs.get_mut(&ptr) {
+        if let Some((cnt, bytes, _)) = self.arc_bytes_refs.get_mut(&ptr) {
             if *cnt > 1 {
                 *cnt -= 1;
             } else {
@@ -116,6 +119,24 @@ impl DagEngine {
         guard.entries.clear();
         guard.arc_bytes_refs.clear();
         guard.total_bytes = 0;
+    }
+
+    fn content_hash_of(&self, geo: &Arc<Geometry>) -> ContentHash {
+        let ptr = Arc::as_ptr(geo) as usize;
+        {
+            let guard = self.lock_cache();
+            if let Some((_, _, Some(h))) = guard.arc_bytes_refs.get(&ptr) {
+                return *h;
+            }
+        }
+        let h = geo.content_hash();
+        {
+            let mut guard = self.lock_cache();
+            if let Some(slot) = guard.arc_bytes_refs.get_mut(&ptr) {
+                slot.2 = Some(h);
+            }
+        }
+        h
     }
 
     fn cache_get(&self, key: &ContentHash) -> Option<Arc<Geometry>> {
@@ -217,55 +238,94 @@ impl DagEngine {
         self.eval_all_nodes(resolved.as_ref())
     }
 
-    /// Evaluates a specific `target` node (and only its needed ancestors unless already cached).
+    /// Evaluates a specific `target` node (and only its needed uncached ancestor frontier).
     pub fn eval_node(
         &self,
         graph: &GraphIr,
         target: &str,
         assertions: &[String],
     ) -> Result<DagEvalOutput, DagError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_start = std::time::Instant::now();
+
         let expanded = graph.expand_subgraphs()?;
         let graph = expanded.as_ref();
         let topo_ancestors = graph.ancestor_topological_order(target)?;
         let recipe_keys = compute_recipe_keys(graph, &topo_ancestors);
 
-        // Fast-path: check Tier-1 recipe cache for target directly before evaluating ancestors!
-        let target_recipe_key = recipe_keys[target];
-        if let Some(mut cached_geo) = self.cache_get(&target_recipe_key) {
-            if let Some(out_spec) = &graph.output
-                && out_spec.target == target
-                && let Some(extras) = &out_spec.extras
-                && !extras.is_empty()
-            {
-                let extras_json = serde_json::to_string(extras)?;
-                Arc::make_mut(&mut cached_geo).set_gltf_extras_json(extras_json);
+        // Top-down Tier-1 recipe-cache pruning: any ancestor (including `target` itself) that hits
+        // `recipe_key` short-circuits traversal beneath it so upstream branches are neither re-evaluated
+        // nor re-inspected!
+        let mut preloaded_hits: HashMap<String, Arc<Geometry>> = HashMap::new();
+        let mut needed_set: HashSet<String> = HashSet::new();
+        let mut visited_walk: HashSet<String> = HashSet::new();
+        let mut hit_roots: Vec<String> = Vec::new();
+        let mut stack = vec![target.to_string()];
+
+        while let Some(u) = stack.pop() {
+            if !visited_walk.insert(u.clone()) {
+                continue;
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            let start = std::time::Instant::now();
-            #[cfg(not(target_arch = "wasm32"))]
-            let elapsed_ms = elapsed_ms_since(start);
-            #[cfg(target_arch = "wasm32")]
-            let elapsed_ms = 0.0;
-            let report = inspect_geometry(target, &cached_geo, elapsed_ms, true, assertions)
-                .map_err(|source| DagError::Inspect {
-                    node: target.to_string(),
-                    source,
-                })?;
-            let mut node_reports = BTreeMap::new();
-            node_reports.insert(target.to_string(), report.clone());
-            return Ok(DagEvalOutput {
-                target: target.to_string(),
-                geometry: cached_geo,
-                report,
-                node_reports,
-            });
+            let rkey = recipe_keys[&u];
+            if let Some(hit_geo) = self.cache_get(&rkey) {
+                preloaded_hits.insert(u.clone(), hit_geo);
+                hit_roots.push(u);
+            } else {
+                needed_set.insert(u.clone());
+                for inp in &graph.nodes[&u].inputs {
+                    stack.push(inp.clone());
+                }
+            }
         }
 
-        self.eval_ordered_nodes(graph, &topo_ancestors, &recipe_keys, target, assertions)
+        // Mark all nodes covered by Tier-1 recipe hits (and their transitive ancestors) as cached.
+        let mut cached_set: BTreeSet<String> = BTreeSet::new();
+        let mut mark_stack = hit_roots;
+        while let Some(c) = mark_stack.pop() {
+            if cached_set.insert(c.clone())
+                && let Some(def) = graph.nodes.get(&c)
+            {
+                for inp in &def.inputs {
+                    mark_stack.push(inp.clone());
+                }
+            }
+        }
+
+        let active_order: Vec<String> = topo_ancestors
+            .iter()
+            .filter(|n| needed_set.contains(*n))
+            .cloned()
+            .collect();
+
+        #[allow(unused_mut)]
+        let mut out = self.eval_ordered_nodes(
+            graph,
+            &active_order,
+            &recipe_keys,
+            &preloaded_hits,
+            cached_set,
+            target,
+            assertions,
+            false,
+        )?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if topo_ancestors.len() > 1 {
+            let total_ms = (elapsed_ms_since(pipeline_start) * 1000.0).round() / 1000.0;
+            out.report.total_eval_time_ms = Some(total_ms);
+            if let Some(rep) = out.node_reports.get_mut(target) {
+                rep.total_eval_time_ms = Some(total_ms);
+            }
+        }
+
+        Ok(out)
     }
 
     /// Evaluates every node in the graph in topological order and collects [`GeoReport`] for each node.
     pub fn eval_all_nodes(&self, graph: &GraphIr) -> Result<DagEvalOutput, DagError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let pipeline_start = std::time::Instant::now();
+
         let expanded = graph.expand_subgraphs()?;
         let graph = expanded.as_ref();
         let full_order = graph.topological_order()?;
@@ -274,21 +334,53 @@ impl DagEngine {
             None => (full_order.last().cloned().ok_or(DagError::EmptyGraph)?, &[]),
         };
         let recipe_keys = compute_recipe_keys(graph, &full_order);
-        self.eval_ordered_nodes(graph, &full_order, &recipe_keys, &target, assertions)
+        #[allow(unused_mut)]
+        let mut out = self.eval_ordered_nodes(
+            graph,
+            &full_order,
+            &recipe_keys,
+            &HashMap::new(),
+            BTreeSet::new(),
+            &target,
+            assertions,
+            true,
+        )?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if full_order.len() > 1 {
+            let total_ms = (elapsed_ms_since(pipeline_start) * 1000.0).round() / 1000.0;
+            out.report.total_eval_time_ms = Some(total_ms);
+            if let Some(rep) = out.node_reports.get_mut(&target) {
+                rep.total_eval_time_ms = Some(total_ms);
+            }
+        }
+
+        Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_ordered_nodes(
         &self,
         graph: &GraphIr,
         ordered_nodes: &[String],
         recipe_keys: &HashMap<String, ContentHash>,
+        preloaded_hits: &HashMap<String, Arc<Geometry>>,
+        mut cached_set: BTreeSet<String>,
         target: &str,
         target_assertions: &[String],
+        inspect_all_nodes: bool,
     ) -> Result<DagEvalOutput, DagError> {
         let mut evaluated: HashMap<String, Arc<Geometry>> =
-            HashMap::with_capacity(ordered_nodes.len());
+            HashMap::with_capacity(ordered_nodes.len() + preloaded_hits.len());
+        for (k, v) in preloaded_hits {
+            evaluated.insert(k.clone(), Arc::clone(v));
+        }
+
+        let mut recomputed_set: BTreeSet<String> = BTreeSet::new();
+        let mut hot_candidates: Vec<HotNodeReport> = Vec::new();
         let mut node_reports: BTreeMap<String, GeoReport> = BTreeMap::new();
-        let mut final_target_geo: Option<Arc<Geometry>> = None;
+        let mut target_elapsed_ms: f64 = 0.0;
+        let mut target_cache_hit: bool = preloaded_hits.contains_key(target);
 
         for node_name in ordered_nodes {
             let def = &graph.nodes[node_name];
@@ -305,7 +397,7 @@ impl DagEngine {
                         .get(inp)
                         .ok_or_else(|| DagError::UnknownTargetNode(inp.clone()))?;
                     input_geos.push(g.as_ref());
-                    input_hashes.push(g.content_hash());
+                    input_hashes.push(self.content_hash_of(g));
                 }
 
                 let exec_key = compute_exec_key(&def.params, &input_hashes);
@@ -328,52 +420,89 @@ impl DagEngine {
             #[cfg(not(target_arch = "wasm32"))]
             let elapsed_ms = elapsed_ms_since(start);
             #[cfg(target_arch = "wasm32")]
-            let elapsed_ms = 0.0;
+            let elapsed_ms: f64 = 0.0;
 
-            let mut inspect_geo = Arc::clone(&geo);
-            if node_name == target
-                && let Some(out_spec) = &graph.output
-                && out_spec.target == target
-                && let Some(extras) = &out_spec.extras
-                && !extras.is_empty()
-            {
-                let extras_json = serde_json::to_string(extras)?;
-                Arc::make_mut(&mut inspect_geo).set_gltf_extras_json(extras_json);
-            }
-
-            let assertions: &[String] = if node_name == target {
-                target_assertions
+            if cache_hit {
+                cached_set.insert(node_name.clone());
             } else {
-                &[]
-            };
-            let report = inspect_geometry(
-                node_name.clone(),
-                &inspect_geo,
-                elapsed_ms,
-                cache_hit,
-                assertions,
-            )
-            .map_err(|source| DagError::Inspect {
-                node: node_name.clone(),
-                source,
-            })?;
+                cached_set.remove(node_name);
+                recomputed_set.insert(node_name.clone());
+                if elapsed_ms >= 0.35 {
+                    hot_candidates.push(HotNodeReport {
+                        node: node_name.clone(),
+                        op: def.params.op_name().to_string(),
+                        eval_time_ms: (elapsed_ms * 1000.0).round() / 1000.0,
+                        primitives: geo.prim_count(),
+                    });
+                }
+            }
 
             if node_name == target {
-                final_target_geo = Some(inspect_geo);
+                target_elapsed_ms = elapsed_ms;
+                target_cache_hit = cache_hit;
             }
+
+            if inspect_all_nodes && node_name != target {
+                let known_hash = Some(self.content_hash_of(&geo));
+                let report =
+                    inspect_geometry_with_hash(node_name.clone(), &geo, known_hash, elapsed_ms, cache_hit, &[])
+                        .map_err(|source| DagError::Inspect {
+                            node: node_name.clone(),
+                            source,
+                        })?;
+                node_reports.insert(node_name.clone(), report);
+            }
+
             evaluated.insert(node_name.clone(), geo);
-            node_reports.insert(node_name.clone(), report);
         }
 
-        let geometry =
-            final_target_geo.ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))?;
-        let report = node_reports[target].clone();
+        // Inspect target node ONCE (applying root glTF extras if declared).
+        let base_target_geo = evaluated
+            .get(target)
+            .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))?;
+        let mut inspect_geo = Arc::clone(base_target_geo);
+        let mut extras_mutated = false;
+        if let Some(out_spec) = &graph.output
+            && out_spec.target == target
+            && let Some(extras) = &out_spec.extras
+            && !extras.is_empty()
+        {
+            let extras_json = serde_json::to_string(extras)?;
+            Arc::make_mut(&mut inspect_geo).set_gltf_extras_json(extras_json);
+            extras_mutated = true;
+        }
+
+        let target_hash = if extras_mutated {
+            None
+        } else {
+            Some(self.content_hash_of(&inspect_geo))
+        };
+        let mut report = inspect_geometry_with_hash(
+            target,
+            &inspect_geo,
+            target_hash,
+            target_elapsed_ms,
+            target_cache_hit,
+            target_assertions,
+        )
+        .map_err(|source| DagError::Inspect {
+            node: target.to_string(),
+            source,
+        })?;
+
+        hot_candidates.sort_by(|a, b| b.eval_time_ms.total_cmp(&a.eval_time_ms));
+        hot_candidates.truncate(5);
+        report.hot_nodes = hot_candidates;
+
+        node_reports.insert(target.to_string(), report.clone());
 
         Ok(DagEvalOutput {
             target: target.to_string(),
-            geometry,
+            geometry: inspect_geo,
             report,
             node_reports,
+            cached_nodes: cached_set.into_iter().collect(),
+            recomputed_nodes: recomputed_set.into_iter().collect(),
         })
     }
 }

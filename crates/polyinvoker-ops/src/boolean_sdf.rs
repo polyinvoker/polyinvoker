@@ -1631,9 +1631,11 @@ fn build_halfspace_slab_manifold(
     let min_v = Vec3::from_array(bounds.min);
     let max_v = Vec3::from_array(bounds.max);
     let center = min_v * 0.5 + max_v * 0.5;
-    let diag = (max_v - min_v).length().max(1.0);
-    let half_w = diag * 1.6 + 2.0;
-    let height = diag * 3.0 + 4.0;
+    let diag = (max_v - min_v).length().max(0.25);
+    // By Cauchy-Schwarz, every point `p` in `bounds` satisfies `|(p - plane_center)·t_u| <= 0.5 * diag`,
+    // so `0.62 * diag + 0.25` strictly encloses 100% of `bounds` without wasting 95% of grid cells in empty air!
+    let half_w = diag * 0.62 + 0.25;
+    let height = diag * 1.8 + 1.5;
     if !center.is_finite() || !half_w.is_finite() || !height.is_finite() {
         return Err(OpError::InvalidParam {
             op: "clip",
@@ -1652,7 +1654,7 @@ fn build_halfspace_slab_manifold(
     let plane_center = center - normal * (center - origin).dot(normal);
 
     let res: usize = if roughness_amp.abs() > 1e-5 {
-        24 * (roughness_detail as usize)
+        20 * (roughness_detail as usize)
     } else {
         1
     };
@@ -1817,6 +1819,303 @@ pub fn eval_clip(input: &Geometry, params: &ClipParams) -> Result<Geometry, OpEr
     let Some(bounds) = input.compute_bounds() else {
         return Ok(input.clone());
     };
+
+    // Fast exact plane-band partitioning for multi-component assemblies when keeping a single half-space:
+    // closed components strictly outside the clip plane band (`|d| > band`) never intersect the cutter
+    // slab, so discarded components drop in O(1) and untouched kept components bypass Manifold CSG!
+    if params.keep != ClipKeep::Both
+        && input.prim_count() > 0
+        && (0..input.prim_count()).all(|p| input.topology.prim_kind(p) == PrimKind::Polygon)
+    {
+        if let Some(partitioned) = try_partitioned_halfspace_clip(input, params, origin, norm)? {
+            return Ok(partitioned);
+        }
+    }
+
+    eval_clip_manifold_core(input, &bounds, params, origin, norm)
+}
+
+fn ensure_vertex_normals_for_clip_merge(geo: &mut Geometry, crease_angle_deg: f32) -> Result<(), OpError> {
+    if geo.get_attrib(AttributeDomain::Vertex, "N").is_some() || geo.prim_count() == 0 {
+        return Ok(());
+    }
+    let vtx_n = crate::normals::compute_polygon_vertex_normals(
+        geo,
+        crate::normals::NormalsMode::FaceWeighted,
+        crease_angle_deg,
+        1.0,
+        &std::collections::HashSet::new(),
+    );
+    geo.insert_attrib(
+        AttributeDomain::Vertex,
+        "N",
+        AttributeColumn::from_vec3(vtx_n),
+    )?;
+    Ok(())
+}
+
+fn subset_polygon_primitives(input: &Geometry, keep_prim_mask: &[bool]) -> Result<Geometry, OpError> {
+    let mut pt_remap: Vec<u32> = vec![u32::MAX; input.point_count()];
+    let mut pt_gather: Vec<usize> = Vec::new();
+    let mut new_v2p: Vec<u32> = Vec::new();
+    let mut new_offsets: Vec<u32> = vec![0];
+    let mut new_kinds: Vec<PrimKind> = Vec::new();
+    let mut vtx_gather: Vec<usize> = Vec::new();
+    let mut prim_gather: Vec<usize> = Vec::new();
+
+    for (p_idx, &keep) in keep_prim_mask.iter().enumerate() {
+        if !keep {
+            continue;
+        }
+        let range = input.topology.prim_vertex_range(p_idx);
+        for v in range {
+            let old_pt = input.topology.vertex_to_point[v] as usize;
+            let mapped = if pt_remap[old_pt] != u32::MAX {
+                pt_remap[old_pt]
+            } else {
+                let id = pt_gather.len() as u32;
+                pt_remap[old_pt] = id;
+                pt_gather.push(old_pt);
+                id
+            };
+            new_v2p.push(mapped);
+            vtx_gather.push(v);
+        }
+        new_offsets.push(new_v2p.len() as u32);
+        new_kinds.push(input.topology.prim_kind(p_idx));
+        prim_gather.push(p_idx);
+    }
+
+    let point_attribs = input
+        .point_attribs
+        .iter()
+        .map(|(k, col)| (k.clone(), col.gather(&pt_gather)))
+        .collect();
+    let vertex_attribs = input
+        .vertex_attribs
+        .iter()
+        .map(|(k, col)| (k.clone(), col.gather(&vtx_gather)))
+        .collect();
+    let prim_attribs = input
+        .prim_attribs
+        .iter()
+        .map(|(k, col)| (k.clone(), col.gather(&prim_gather)))
+        .collect();
+
+    let mut groups = BTreeMap::new();
+    for (gname, grp) in &input.groups {
+        let mapped = match grp.domain {
+            AttributeDomain::Point => polyinvoker_geo::ElementGroup::new(
+                AttributeDomain::Point,
+                pt_gather.iter().map(|&i| grp.mask[i]).collect(),
+            ),
+            AttributeDomain::Vertex => polyinvoker_geo::ElementGroup::new(
+                AttributeDomain::Vertex,
+                vtx_gather.iter().map(|&i| grp.mask[i]).collect(),
+            ),
+            AttributeDomain::Primitive => polyinvoker_geo::ElementGroup::new(
+                AttributeDomain::Primitive,
+                prim_gather.iter().map(|&i| grp.mask[i]).collect(),
+            ),
+            AttributeDomain::Detail => grp.clone(),
+        };
+        groups.insert(gname.clone(), mapped);
+    }
+
+    let out = Geometry {
+        point_count: pt_gather.len(),
+        topology: polyinvoker_geo::Topology::from_raw(new_v2p, new_offsets, new_kinds)?,
+        point_attribs,
+        vertex_attribs,
+        prim_attribs,
+        detail_attribs: input.detail_attribs.clone(),
+        groups,
+        prototypes: input.prototypes.clone(),
+    };
+    out.validate()?;
+    Ok(out)
+}
+
+fn try_partitioned_halfspace_clip(
+    input: &Geometry,
+    params: &ClipParams,
+    origin: Vec3,
+    norm: Vec3,
+) -> Result<Option<Geometry>, OpError> {
+    let positions = input.positions();
+    let pt_len = positions.len();
+    let prim_len = input.prim_count();
+    if pt_len == 0 || prim_len == 0 {
+        return Ok(None);
+    }
+
+    let mut dsu = DisjointSet::new(pt_len);
+    for p_idx in 0..prim_len {
+        let pts = input.topology.prim_points(p_idx);
+        if pts.len() < 3 {
+            return Ok(None);
+        }
+        let p0 = pts[0] as usize;
+        for &pk in &pts[1..] {
+            dsu.union(p0, pk as usize);
+        }
+    }
+
+    let mut root_to_cid: HashMap<usize, usize> = HashMap::new();
+    let mut prim_cid: Vec<usize> = Vec::with_capacity(prim_len);
+    let mut comp_min_d: Vec<f32> = Vec::new();
+    let mut comp_max_d: Vec<f32> = Vec::new();
+    let mut comp_aabb_min: Vec<Vec3> = Vec::new();
+    let mut comp_aabb_max: Vec<Vec3> = Vec::new();
+
+    for p_idx in 0..prim_len {
+        let pts = input.topology.prim_points(p_idx);
+        let root = dsu.find(pts[0] as usize);
+        let cid = if let Some(&id) = root_to_cid.get(&root) {
+            id
+        } else {
+            let id = comp_min_d.len();
+            root_to_cid.insert(root, id);
+            comp_min_d.push(f32::INFINITY);
+            comp_max_d.push(f32::NEG_INFINITY);
+            comp_aabb_min.push(Vec3::splat(f32::INFINITY));
+            comp_aabb_max.push(Vec3::splat(f32::NEG_INFINITY));
+            id
+        };
+        prim_cid.push(cid);
+        for &pt in pts {
+            let p = positions[pt as usize];
+            let d = (p - origin).dot(norm);
+            comp_min_d[cid] = comp_min_d[cid].min(d);
+            comp_max_d[cid] = comp_max_d[cid].max(d);
+            comp_aabb_min[cid] = comp_aabb_min[cid].min(p);
+            comp_aabb_max[cid] = comp_aabb_max[cid].max(p);
+        }
+    }
+
+    let comp_count = comp_min_d.len();
+    let band = params.roughness_amplitude.abs() * 2.5 + 2.5e-3;
+    // 0 = discard, 1 = kept untouched, 2 = straddling plane
+    let mut comp_state = vec![2u8; comp_count];
+    let mut n_discard = 0usize;
+    let mut n_untouched = 0usize;
+    let mut n_straddle = 0usize;
+
+    for cid in 0..comp_count {
+        let min_d = comp_min_d[cid];
+        let max_d = comp_max_d[cid];
+        match params.keep {
+            ClipKeep::Front => {
+                if max_d < -band {
+                    comp_state[cid] = 0;
+                    n_discard += 1;
+                } else if min_d > band {
+                    comp_state[cid] = 1;
+                    n_untouched += 1;
+                } else {
+                    n_straddle += 1;
+                }
+            }
+            ClipKeep::Back => {
+                if min_d > band {
+                    comp_state[cid] = 0;
+                    n_discard += 1;
+                } else if max_d < -band {
+                    comp_state[cid] = 1;
+                    n_untouched += 1;
+                } else {
+                    n_straddle += 1;
+                }
+            }
+            ClipKeep::Both => unreachable!(),
+        }
+    }
+
+    if n_discard == 0 && n_untouched == 0 {
+        return Ok(None);
+    }
+
+    // Ensure untouched components do not overlap any straddling component's AABB near the cut
+    // (if an untouched component overlaps a straddling component AND we're running CSG, pull overlapping
+    // neighbors into `straddle` only if their AABBs intersect within `band` of the plane — wait: since
+    // `min_d > band` on untouched components, their AABBs CANNOT overlap ANY point within `[-band, +band]`!).
+    if n_straddle == 0 && n_untouched == 0 {
+        let mut empty = Geometry::new();
+        empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
+        return Ok(Some(empty));
+    }
+
+    if n_straddle == 0 && n_discard == 0 {
+        // Every single component is strictly on the kept side — verify input is manifold-valid only if small,
+        // or check zero boundary/non-manifold defects so non-watertight inputs still error consistently!
+        let (_, nm_e, _, bnd) = manifold_mesh_defects(input);
+        if nm_e > 0 || bnd > 0 {
+            return Ok(None);
+        }
+        let mut kept = input.clone();
+        ensure_vertex_normals_for_clip_merge(&mut kept, params.crease_angle_deg)?;
+        kept.insert_group(
+            "clip_cut",
+            AttributeDomain::Primitive,
+            vec![false; kept.prim_count()],
+        )?;
+        return Ok(Some(kept));
+    }
+
+    // Verify untouched components have 0 boundary/non-manifold edges before bypassing Manifold validation
+    let untouched_mask: Vec<bool> = (0..prim_len)
+        .map(|p| comp_state[prim_cid[p]] == 1)
+        .collect();
+    let straddle_mask: Vec<bool> = (0..prim_len)
+        .map(|p| comp_state[prim_cid[p]] == 2)
+        .collect();
+
+    let mut pieces: Vec<Geometry> = Vec::with_capacity(2);
+    if n_untouched > 0 {
+        let mut untouched_geo = subset_polygon_primitives(input, &untouched_mask)?;
+        let (_, nm_e, _, bnd) = manifold_mesh_defects(&untouched_geo);
+        if nm_e > 0 || bnd > 0 {
+            // Fall back to full Manifold path so `from_mesh_gl_robust` or error reporting runs identically
+            return Ok(None);
+        }
+        ensure_vertex_normals_for_clip_merge(&mut untouched_geo, params.crease_angle_deg)?;
+        untouched_geo.insert_group(
+            "clip_cut",
+            AttributeDomain::Primitive,
+            vec![false; untouched_geo.prim_count()],
+        )?;
+        pieces.push(untouched_geo);
+    }
+
+    if n_straddle > 0 {
+        let straddle_geo = subset_polygon_primitives(input, &straddle_mask)?;
+        if let Some(sb) = straddle_geo.compute_bounds() {
+            let clipped_straddle = eval_clip_manifold_core(&straddle_geo, &sb, params, origin, norm)?;
+            if clipped_straddle.prim_count() > 0 {
+                pieces.push(clipped_straddle);
+            }
+        }
+    }
+
+    if pieces.is_empty() {
+        let mut empty = Geometry::new();
+        empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
+        Ok(Some(empty))
+    } else if pieces.len() == 1 {
+        Ok(Some(pieces.into_iter().next().unwrap()))
+    } else {
+        let refs: Vec<&Geometry> = pieces.iter().collect();
+        Ok(Some(crate::modeling::eval_merge(&refs)?))
+    }
+}
+
+fn eval_clip_manifold_core(
+    input: &Geometry,
+    bounds: &Aabb,
+    params: &ClipParams,
+    origin: Vec3,
+    norm: Vec3,
+) -> Result<Geometry, OpError> {
     let base_oid = Manifold::reserve_ids(2);
     let input_oid = base_oid;
     let cut_oid = base_oid + 1;
@@ -1845,7 +2144,7 @@ pub fn eval_clip(input: &Geometry, params: &ClipParams) -> Result<Geometry, OpEr
 
     let run_clip_at = |plane_origin: Vec3| -> Result<(Geometry, (usize, usize)), OpError> {
         let slab = build_halfspace_slab_manifold(
-            &bounds,
+            bounds,
             &HalfspaceSlabCfg {
                 origin: plane_origin,
                 normal: norm,

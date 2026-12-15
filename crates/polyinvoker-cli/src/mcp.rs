@@ -664,20 +664,22 @@ impl McpServer {
                     }));
                 }
 
-                // Evaluate all ancestor/graph nodes to report exact cached vs recomputed breakdown!
-                let eval_out = self.engine.eval_all_nodes(&ir)?;
+                // Validate full graph topology (catching cycles/dangling inputs even on unreferenced branches),
+                // then evaluate only the target ancestor cone without inspecting intermediate nodes!
+                let full_order = ir.expand_subgraphs()?.topological_order()?;
+                let eval_out = if ir.output.is_some() || ir.nodes.len() == 1 {
+                    self.engine.eval_graph(&ir)?
+                } else {
+                    let fallback_target = full_order
+                        .last()
+                        .ok_or_else(|| anyhow!("graph '{}' contains no nodes", graph_id))?;
+                    self.engine.eval_node(&ir, fallback_target, &[])?
+                };
                 let params_snapshot = ir.params.clone();
                 self.store_session(graph_id.clone(), ir)?;
 
-                let mut cached_nodes = Vec::new();
-                let mut recomputed_nodes = Vec::new();
-                for (n, rep) in &eval_out.node_reports {
-                    if rep.cache_hit {
-                        cached_nodes.push(n.clone());
-                    } else {
-                        recomputed_nodes.push(n.clone());
-                    }
-                }
+                let cached_nodes = eval_out.cached_nodes;
+                let recomputed_nodes = eval_out.recomputed_nodes;
 
                 let overwrite = args
                     .get("overwrite")

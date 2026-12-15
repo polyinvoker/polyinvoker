@@ -10,7 +10,7 @@ use glam::{Vec2, Vec3};
 use parry3d::math::Vector as PVec;
 use parry3d::query::{PointQuery, Ray, RayCast};
 use parry3d::shape::TriMesh;
-use polyinvoker_geo::{Aabb, AttributeDomain, AttributeType, Geometry, PrimKind};
+use polyinvoker_geo::{Aabb, AttributeDomain, AttributeType, ContentHash, Geometry, PrimKind};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -131,12 +131,27 @@ pub struct UvStats {
     pub texel_density_cv: f64,
 }
 
+/// Per-node execution hotspot summary attached to [`GeoReport::hot_nodes`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HotNodeReport {
+    pub node: String,
+    pub op: String,
+    pub eval_time_ms: f64,
+    pub primitives: usize,
+}
+
 /// High-density structured geometry telemetry packet returned to AI Agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GeoReport {
     pub node: String,
     pub content_hash: String,
     pub eval_time_ms: f64,
+    /// Total end-to-end DAG evaluation + target inspection time in milliseconds across all ancestors.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub total_eval_time_ms: Option<f64>,
+    /// Top slowest recomputed upstream nodes during this evaluation (helps AI Agents spot bottlenecks immediately).
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub hot_nodes: Vec<HotNodeReport>,
     pub cache_hit: bool,
     pub counts: ElementCounts,
     pub bounds: Option<BoundsReport>,
@@ -290,8 +305,8 @@ struct CompGeometry {
     kdtree: Option<KdTree>,
 }
 
-fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry) -> f32 {
-    let mut best = f32::INFINITY;
+fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) -> f32 {
+    let mut best = cutoff;
 
     // Query smaller component against larger component first so `best` shrinks immediately for AABB pruning!
     let (first_pts_vs_b, second_pts_vs_a) =
@@ -494,7 +509,9 @@ fn detect_floating_components(
             if aabb_distance(&comps[i].aabb, &comps[j].aabb) > CONTACT_TOLERANCE {
                 continue;
             }
-            if pairwise_component_distance(&comps[i], &comps[j]) <= CONTACT_TOLERANCE {
+            if pairwise_component_distance(&comps[i], &comps[j], CONTACT_TOLERANCE + 1e-4)
+                <= CONTACT_TOLERANCE
+            {
                 contact_dsu.union(i, j);
             }
         }
@@ -569,7 +586,11 @@ fn detect_floating_components(
             if lb >= nearest {
                 break;
             }
-            nearest = nearest.min(pairwise_component_distance(&comps[cid], &comps[m]));
+            nearest = nearest.min(pairwise_component_distance(
+                &comps[cid],
+                &comps[m],
+                nearest,
+            ));
         }
         floating.push(FloatingComponentReport {
             component_index: cid,
@@ -1560,6 +1581,18 @@ pub fn inspect_geometry(
     cache_hit: bool,
     assertions: &[String],
 ) -> Result<GeoReport, InspectError> {
+    inspect_geometry_with_hash(node_name, geo, None, eval_time_ms, cache_hit, assertions)
+}
+
+/// Builds a [`GeoReport`] reusing a precomputed [`ContentHash`] when already known by [`polyinvoker_dag`].
+pub fn inspect_geometry_with_hash(
+    node_name: impl Into<String>,
+    geo: &Geometry,
+    precomputed_hash: Option<ContentHash>,
+    eval_time_ms: f64,
+    cache_hit: bool,
+    assertions: &[String],
+) -> Result<GeoReport, InspectError> {
     let bounds = geo
         .compute_bounds()
         .filter(Aabb::is_finite)
@@ -1619,10 +1652,15 @@ pub fn inspect_geometry(
         })
         .unwrap_or_default();
 
+    let content_hash = precomputed_hash
+        .unwrap_or_else(|| geo.content_hash())
+        .to_hex();
     let mut report = GeoReport {
         node: node_name.into(),
-        content_hash: geo.content_hash().to_hex(),
+        content_hash,
         eval_time_ms: (eval_time_ms * 1000.0).round() / 1000.0,
+        total_eval_time_ms: None,
+        hot_nodes: Vec::new(),
         cache_hit,
         counts: ElementCounts {
             points: geo.point_count(),

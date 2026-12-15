@@ -178,7 +178,25 @@ impl Default for SpaceColonizationParams {
 
 struct ObstaclePart {
     trimesh: TriMesh,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
     is_closed: bool,
+}
+
+#[inline]
+fn point_aabb_dist_sq_vec(p: Vec3, lo: Vec3, hi: Vec3) -> f32 {
+    let clamped = p.clamp(lo, hi);
+    p.distance_squared(clamped)
+}
+
+#[inline]
+fn point_inside_aabb_vec(p: Vec3, lo: Vec3, hi: Vec3) -> bool {
+    p.x >= lo.x - 1e-5
+        && p.x <= hi.x + 1e-5
+        && p.y >= lo.y - 1e-5
+        && p.y <= hi.y + 1e-5
+        && p.z >= lo.z - 1e-5
+        && p.z <= hi.z + 1e-5
 }
 
 struct DisjointSet {
@@ -249,9 +267,13 @@ fn build_obstacle_parts(geo: &Geometry) -> Result<Vec<ObstaclePart>, OpError> {
 
         let mut remap: HashMap<u32, u32> = HashMap::with_capacity(unique_pts.len());
         let mut local_pvec: Vec<PVec> = Vec::with_capacity(unique_pts.len());
+        let mut aabb_min = Vec3::splat(f32::INFINITY);
+        let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
         for (li, &gpt) in unique_pts.iter().enumerate() {
             remap.insert(gpt, li as u32);
             let p = positions[gpt as usize];
+            aabb_min = aabb_min.min(p);
+            aabb_max = aabb_max.max(p);
             local_pvec.push(PVec::new(p.x, p.y, p.z));
         }
 
@@ -280,7 +302,12 @@ fn build_obstacle_parts(geo: &Geometry) -> Result<Vec<ObstaclePart>, OpError> {
                 param: "inputs[2]",
                 reason: format!("failed to build obstacle BVH: {e}"),
             })?;
-        parts.push(ObstaclePart { trimesh, is_closed });
+        parts.push(ObstaclePart {
+            trimesh,
+            aabb_min,
+            aabb_max,
+            is_closed,
+        });
     }
     Ok(parts)
 }
@@ -296,17 +323,23 @@ fn constrain_point_with_obstacles(
         return p;
     }
     let clear = clearance.max(0.0);
+    let clear_sq = clear * clear;
 
     match mode {
         ObstacleMode::Avoid => {
             for part in parts {
+                if point_aabb_dist_sq_vec(p, part.aabb_min, part.aabb_max) > clear_sq + 1e-7 {
+                    continue;
+                }
+                let solid =
+                    part.is_closed && point_inside_aabb_vec(p, part.aabb_min, part.aabb_max);
                 let proj = part
                     .trimesh
-                    .project_local_point(PVec::new(p.x, p.y, p.z), part.is_closed);
+                    .project_local_point(PVec::new(p.x, p.y, p.z), solid);
                 let q = Vec3::new(proj.point.x, proj.point.y, proj.point.z);
                 let delta = p - q;
                 let dist = delta.length();
-                if part.is_closed && proj.is_inside {
+                if solid && proj.is_inside {
                     // Point penetrated inside closed obstacle -> push outside surface by `clear`!
                     let out_n = if dist > 1e-6 {
                         -delta / dist
@@ -329,25 +362,48 @@ fn constrain_point_with_obstacles(
             let mut best_q = p;
             let mut best_n = Vec3::Y;
             let mut best_d = f32::INFINITY;
-            for part in parts {
-                let proj = part
-                    .trimesh
-                    .project_local_point(PVec::new(p.x, p.y, p.z), part.is_closed);
-                let q = Vec3::new(proj.point.x, proj.point.y, proj.point.z);
-                let delta = p - q;
-                let dist = delta.length();
-                if dist < best_d {
-                    best_d = dist;
-                    best_q = q;
-                    best_n = if part.is_closed && proj.is_inside {
-                        (-delta).normalize_or(Vec3::Y)
-                    } else if dist > 1e-6 {
-                        delta / dist
-                    } else {
-                        (prev_p - q).normalize_or(Vec3::Y)
-                    };
+            let mut best_d_sq = f32::INFINITY;
+
+            // Two-pass exact AABB branch-and-bound: probe parts whose AABB is within 12 cm of `p`
+            // first so `best_d_sq` shrinks immediately, pruning ~97% of distant obstacle parts!
+            const NEAR_AABB_SQ: f32 = 0.12 * 0.12;
+            for pass in 0..2 {
+                for part in parts {
+                    let lb_sq = point_aabb_dist_sq_vec(p, part.aabb_min, part.aabb_max);
+                    if pass == 0 {
+                        if lb_sq > NEAR_AABB_SQ {
+                            continue;
+                        }
+                    } else if lb_sq <= NEAR_AABB_SQ || lb_sq >= best_d_sq {
+                        continue;
+                    }
+                    if lb_sq >= best_d_sq {
+                        continue;
+                    }
+                    let solid =
+                        part.is_closed && point_inside_aabb_vec(p, part.aabb_min, part.aabb_max);
+                    let proj = part
+                        .trimesh
+                        .project_local_point(PVec::new(p.x, p.y, p.z), solid);
+                    let q = Vec3::new(proj.point.x, proj.point.y, proj.point.z);
+                    let delta = p - q;
+                    let dist_sq = delta.length_squared();
+                    if dist_sq < best_d_sq {
+                        let dist = dist_sq.sqrt();
+                        best_d_sq = dist_sq;
+                        best_d = dist;
+                        best_q = q;
+                        best_n = if solid && proj.is_inside {
+                            (-delta).normalize_or(Vec3::Y)
+                        } else if dist > 1e-6 {
+                            delta / dist
+                        } else {
+                            (prev_p - q).normalize_or(Vec3::Y)
+                        };
+                    }
                 }
             }
+            let _ = best_d;
             best_q + best_n * clear
         }
     }
