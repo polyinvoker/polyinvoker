@@ -1603,6 +1603,9 @@ pub fn eval_copy_to_points(
     }
     let prototypes = &inputs[..inputs.len() - 1];
     let target_points = inputs[inputs.len() - 1];
+    if target_points.point_count() == 0 {
+        return Ok(Geometry::new());
+    }
     let num_protos = prototypes.len();
 
     let pt_mask = match &params.group {

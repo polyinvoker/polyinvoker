@@ -17,6 +17,7 @@ pub enum RenderColorMode {
     CdRgb,
     CdA,
     Normal,
+    UvChecker,
 }
 
 impl RenderColorMode {
@@ -26,6 +27,7 @@ impl RenderColorMode {
             Self::CdRgb => "CD_RGB",
             Self::CdA => "CD_A",
             Self::Normal => "NORM",
+            Self::UvChecker => "UV",
         }
     }
 }
@@ -61,8 +63,13 @@ struct RenderTri {
     p: [Vec3; 3],
     n: [Vec3; 3],
     cd: [Vec4; 3],
+    uv: [Vec2; 3],
+    uv_island: Option<i32>,
+    has_uv: bool,
     mat_rgb: Vec3,
     emissive_rgb: Vec3,
+    metallic: f32,
+    roughness: f32,
     has_cd: bool,
     has_explicit_base_color: bool,
 }
@@ -170,6 +177,17 @@ fn collect_renderables(
         || prim_cd4.is_some()
         || prim_cd3.is_some();
 
+    let vtx_uv = geo
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .and_then(AttributeColumn::as_vec2);
+    let pt_uv = geo
+        .get_attrib(AttributeDomain::Point, "uv")
+        .and_then(AttributeColumn::as_vec2);
+    let has_uv = vtx_uv.is_some() || pt_uv.is_some();
+    let prim_uv_island = geo
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .and_then(AttributeColumn::as_i32);
+
     let mats = geo
         .get_attrib(AttributeDomain::Primitive, "material")
         .and_then(AttributeColumn::as_strings);
@@ -181,6 +199,12 @@ fn collect_renderables(
     let prim_emissive = geo
         .get_attrib(AttributeDomain::Primitive, "emissive")
         .and_then(AttributeColumn::as_vec3);
+    let prim_metallic = geo
+        .get_attrib(AttributeDomain::Primitive, "metallic")
+        .and_then(AttributeColumn::as_f32);
+    let prim_roughness = geo
+        .get_attrib(AttributeDomain::Primitive, "roughness")
+        .and_then(AttributeColumn::as_f32);
 
     let flip = linear_mat.determinant() < 0.0;
 
@@ -213,6 +237,14 @@ fn collect_renderables(
                     .filter(|c| c.is_finite() && c.length_squared() > 1e-8)
                     .map(|c| c.clamp(Vec3::ZERO, Vec3::splat(4.0)))
                     .unwrap_or(Vec3::ZERO);
+                let metallic = prim_metallic
+                    .and_then(|v| v.get(prim_idx).copied())
+                    .filter(|v| v.is_finite())
+                    .map_or(0.0, |v| v.clamp(0.0, 1.0));
+                let roughness = prim_roughness
+                    .and_then(|v| v.get(prim_idx).copied())
+                    .filter(|v| v.is_finite())
+                    .map_or(0.85, |v| v.clamp(0.04, 1.0));
 
                 let v0 = range.start;
                 for k in 1..(range.len() - 1) {
@@ -280,6 +312,19 @@ fn collect_renderables(
                         )
                     });
 
+                    let wuv = [0, 1, 2].map(|c| {
+                        if let Some(vuv) = vtx_uv {
+                            vuv[vs[c]]
+                        } else if let Some(puv) = pt_uv {
+                            puv[pts[c]]
+                        } else {
+                            Vec2::ZERO
+                        }
+                    });
+                    let uv_island = prim_uv_island
+                        .and_then(|col| col.get(prim_idx).copied())
+                        .filter(|&id| id >= 0);
+
                     let tri_has_cd = has_cd
                         && wcd
                             .iter()
@@ -293,8 +338,13 @@ fn collect_renderables(
                         p: wp,
                         n: wn,
                         cd: wcd,
+                        uv: wuv,
+                        uv_island,
+                        has_uv,
                         mat_rgb,
                         emissive_rgb,
+                        metallic,
+                        roughness,
                         has_cd: tri_has_cd,
                         has_explicit_base_color,
                     });
@@ -509,16 +559,44 @@ fn linear_to_srgb_vec3(v: Vec3) -> Vec3 {
     )
 }
 
+fn island_pastel_tint(island_id: i32) -> Vec3 {
+    let h = (island_id as u32)
+        .wrapping_mul(2_654_435_761)
+        .wrapping_add(0x9E37_79B9);
+    let hue = ((h % 360) as f32) / 60.0;
+    let c = 0.42f32;
+    let x = c * (1.0 - (hue % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match hue as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = 0.56f32;
+    Vec3::new(r1 + m, g1 + m, b1 + m)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn shade_fragment(
     world_n: Vec3,
+    view_dir: Vec3,
     cd: Vec4,
+    uv: Vec2,
+    uv_island: Option<i32>,
+    has_uv: bool,
+    screen_xy: [usize; 2],
     mat_rgb: Vec3,
     emissive_rgb: Vec3,
+    metallic: f32,
+    roughness: f32,
     has_cd: bool,
     has_explicit_base_color: bool,
     mode: RenderColorMode,
 ) -> Vec3 {
     let n = world_n.normalize_or_zero();
+    let v = view_dir.normalize_or_zero();
     let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
     let fill_dir = Vec3::new(-0.62, 0.25, -0.45).normalize();
     let key = n.dot(key_dir).max(0.0);
@@ -542,7 +620,43 @@ fn shade_fragment(
             } else {
                 mat_rgb
             };
-            let lit = albedo * lighting;
+            let m = metallic.clamp(0.0, 1.0);
+            let r = roughness.clamp(0.04, 1.0);
+            let smoothness = 1.0 - r;
+            let shininess = 4.0 + 92.0 * smoothness * smoothness;
+
+            let h_key = (key_dir + v).normalize_or_zero();
+            let h_fill = (fill_dir + v).normalize_or_zero();
+            let spec_key = if key > 0.0 {
+                libm::powf(n.dot(h_key).max(0.0), shininess)
+            } else {
+                0.0
+            };
+            let spec_fill = if fill > 0.0 {
+                libm::powf(n.dot(h_fill).max(0.0), shininess * 0.5)
+            } else {
+                0.0
+            };
+
+            let ndotv = n.dot(v).clamp(0.0, 1.0);
+            let fresnel_pow = libm::powf(1.0 - ndotv, 5.0);
+            let f0 = Vec3::splat(0.04).lerp(albedo, m);
+            let fresnel = f0 + (Vec3::ONE - f0) * fresnel_pow;
+
+            let spec_strength = (0.14 + 0.86 * smoothness * smoothness) * (0.35 + 0.65 * m);
+            let spec_tint = Vec3::ONE.lerp(albedo * 1.15 + Vec3::splat(0.12), m);
+            let spec_color = spec_tint * (spec_key * 0.95 + spec_fill * 0.30) * spec_strength;
+
+            let env_hemi =
+                Vec3::new(0.72, 0.78, 0.88).lerp(Vec3::new(1.0, 0.96, 0.90), n.y * 0.5 + 0.5);
+            let rim_spec = fresnel
+                * env_hemi
+                * (0.10 + 0.42 * smoothness)
+                * (0.15 + 0.85 * m)
+                * (0.20 + 0.80 * fresnel_pow);
+
+            let diffuse_scale = 1.0 - 0.38 * m;
+            let lit = albedo * lighting * diffuse_scale + spec_color + rim_spec;
             let glow = if emissive_rgb.length_squared() > 1e-8 {
                 linear_to_srgb_vec3(emissive_rgb.clamp(Vec3::ZERO, Vec3::ONE)) * 0.85
             } else {
@@ -563,6 +677,60 @@ fn shade_fragment(
             (cold.lerp(moss, a) * (0.72 + 0.28 * lighting)).clamp(Vec3::ZERO, Vec3::ONE)
         }
         RenderColorMode::Normal => (n * 0.5 + Vec3::splat(0.5)).clamp(Vec3::ZERO, Vec3::ONE),
+        RenderColorMode::UvChecker => {
+            let form_light = (0.52 + 0.48 * (hemi + 0.55 * key + 0.18 * fill)).clamp(0.42, 1.08);
+            if !has_uv {
+                let chk = (screen_xy[0] / 8 + screen_xy[1] / 8).is_multiple_of(2);
+                let base = if chk {
+                    Vec3::new(0.48, 0.08, 0.38)
+                } else {
+                    Vec3::new(0.15, 0.03, 0.13)
+                };
+                return (base * form_light).clamp(Vec3::ZERO, Vec3::ONE);
+            }
+
+            let u = uv.x;
+            let v = uv.y;
+            let oob = !u.is_finite()
+                || !v.is_finite()
+                || u < -1e-4
+                || u > 1.0001
+                || v < -1e-4
+                || v > 1.0001;
+            let su = if u.is_finite() { u } else { 0.0 };
+            let sv = if v.is_finite() { v } else { 0.0 };
+            let cells = 16.0f32;
+            let cu = (su * cells).floor() as i32;
+            let cv = (sv * cells).floor() as i32;
+            let is_light = (cu + cv).rem_euclid(2) == 0;
+            let mut col = if is_light {
+                Vec3::new(0.88, 0.89, 0.91)
+            } else {
+                Vec3::new(0.30, 0.33, 0.38)
+            };
+
+            if let Some(isl) = uv_island {
+                let pastel = island_pastel_tint(isl);
+                col = col.lerp(col * pastel * 1.15, 0.58);
+            }
+
+            let fu = (su * cells).rem_euclid(1.0);
+            let fv = (sv * cells).rem_euclid(1.0);
+            let minor_line = fu < 0.055 || fu > 0.945 || fv < 0.055 || fv > 0.945;
+            let mu = (su * 4.0).rem_euclid(1.0);
+            let mv = (sv * 4.0).rem_euclid(1.0);
+            let major_line = mu < 0.025 || mu > 0.975 || mv < 0.025 || mv > 0.975;
+            if major_line {
+                col = col * 0.42 + Vec3::new(0.05, 0.07, 0.10);
+            } else if minor_line {
+                col *= 0.74;
+            }
+
+            if oob {
+                col = col.lerp(Vec3::new(0.96, 0.30, 0.12), 0.58);
+            }
+            (col * form_light).clamp(Vec3::ZERO, Vec3::ONE)
+        }
     }
 }
 
@@ -767,11 +935,19 @@ fn render_tile(
                         interp_n = -interp_n;
                     }
                     let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
+                    let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
                     let shaded = shade_fragment(
                         interp_n,
+                        view.forward_towards_cam,
                         interp_cd,
+                        interp_uv,
+                        tri.uv_island,
+                        tri.has_uv,
+                        [px, py],
                         tri.mat_rgb,
                         tri.emissive_rgb,
+                        tri.metallic,
+                        tri.roughness,
                         tri.has_cd,
                         tri.has_explicit_base_color,
                         options.color_mode,
@@ -931,6 +1107,9 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         'U' => [
             0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
         ],
         '[' => [
             0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,

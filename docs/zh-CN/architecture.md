@@ -27,10 +27,10 @@ CLI (`polyinvoker` / `polyi`)、`serve` WebGL2 预览工作室与 MCP 服务器 
 | Crate | 核心职责 | 关键依赖 |
 | :--- | :--- | :--- |
 | `polyinvoker-geo` | 4 域 SoA 几何模型（`Point`、`Vertex`、`Primitive`、`Detail`）、基于 `Arc` 的写时复制属性列、CSR 邻接拓扑、`ElementGroup` 掩码、确定性 `ContentHash`（纯 Rust SHA-256） | `glam`、`sha2`、`schemars`、`serde` |
-| `polyinvoker-ops` | 42 个程序化算子（含自然语言别名与精选发现目录）、`@attrib` AST 表达式求值器、精确 CSG（`manifold-rust`）、BVH 射线查询与凸包（`parry3d`）、空间定殖生长算法、上下文分组与属性诊断 | `manifold-rust`、`parry3d`、`rayon`、`glam`、`libm` |
+| `polyinvoker-ops` | 43 个程序化算子（含自然语言别名与精选发现目录）、`@attrib` AST 表达式求值器、精确 CSG（`manifold-rust`）、BVH 射线查询与凸包（`parry3d`）、纯 Rust `uv_unwrap` 自动分岛展平与 MaxRects 排布、空间定殖生长算法、上下文分组与属性诊断 | `manifold-rust`、`parry3d`、`rayon`、`glam`、`libm` |
 | `polyinvoker-dag` | 声明式 TOML/JSON `GraphIr`、顶层 `[params]` 模板解析、递归 `subgraph` 展开、拓扑排序执行、增量内容寻址缓存 | `toml`、`serde_json` |
-| `polyinvoker-inspect` | 纯 Rust 拓扑健康分析器（流形性、水密性、环绕方向、退化面、悬浮连通分量检查）、属性场分布统计与 `craft_hints`、断言验证器、四视图 F/R/T/ISO 软件光栅化渲染器 | `png`、`glam` |
-| `polyinvoker-io` | Meshopt `EXT_meshopt_compression` 与 `KHR_mesh_quantization` 导入器（`meshopt-pure`）、glTF 2.0 `.glb`/`.gltf` 导出器（`@node_name`、`EXT_mesh_gpu_instancing`、共享原型 `pack`、`extras`）、OpenUSD `.usda`（`PolyInvokerRoot`、`PointInstancer`、`UsdPhysics.CollisionAPI`）、`.obj` | `meshopt-pure`、`serde_json` |
+| `polyinvoker-inspect` | 纯 Rust 拓扑健康分析器（流形性、水密性、环绕方向、退化面、悬浮连通分量检查）、`UvStats` 与 `uv.*` 断言、属性场分布统计与 `craft_hints`、断言验证器、四视图 F/R/T/ISO 软件光栅化渲染器（含 `uv_checker` 棋盘格预览） | `png`、`glam` |
+| `polyinvoker-io` | Meshopt `EXT_meshopt_compression` 与 `KHR_mesh_quantization` 导入器（`meshopt-pure`）、glTF 2.0 `.glb`/`.gltf` 导出器（`TEXCOORD_0` `@uv` 与 `TEXCOORD_1` `@uv2`、`@node_name`、`EXT_mesh_gpu_instancing`、共享原型 `pack`、`extras`）、OpenUSD `.usda`（`PolyInvokerRoot`、`primvars:st` / `primvars:st1`、`PointInstancer`、`UsdPhysics.CollisionAPI`）、`.obj` | `meshopt-pure`、`serde_json` |
 | `polyinvoker-wasm` | 零胶水纯 Rust `wasm32-unknown-unknown` 运行时（排除 `meshopt-pure`），与原生 CLI 保持逐比特 `ContentHash` 一致，面向 Three.js / Web Worker 实时编译 | `polyinvoker-dag`、`polyinvoker-io` |
 | `polyinvoker-cli` | 原生 CLI（`polyinvoker` 及短别名 `polyi`）、`pack`、锁定回环的本地 `serve` WebGL2 预览服务器，以及受 `--root` 沙箱约束的有状态 `polyinvoker mcp` JSON-RPC 2.0 服务器 | `clap`、`anyhow` |
 
@@ -39,7 +39,7 @@ CLI (`polyinvoker` / `polyi`)、`serve` WebGL2 预览工作室与 MCP 服务器 
 `Geometry` 将顶点位置及强类型属性列（`F32`、`I32`、`Bool`、`Vec2`、`Vec3`、`Vec4`、`Quat`、`String`）保存在带写时复制（CoW）语义的 `Arc<Vec<T>>` 包装器中，横跨以下 4 个拓扑域：
 
 - **Point（点域）**：3D 空间中的几何顶点（如 `@P`、`@N`、`@pscale`、`@orient`、`@root_dist`、`@Cd`、`@marker`）。
-- **Vertex（面顶点域）**：每个多边形角点上的独有属性（如接缝拆分的 `@uv`、硬边拆分的 `@N`）。
+- **Vertex（面顶点域）**：每个多边形角点上的独有属性（如接缝拆分的 `@uv` → `TEXCOORD_0`、第二套光照贴图 UV `@uv2` → `TEXCOORD_1`、硬边拆分的 `@N`）。
 - **Primitive（面元域）**：多边形、折线或打包实例（如 `@material`、`@node_name`、`@piece_id`、`@collider`、`@collider_part` 以及通用 `extra_<key>` glTF/USD 透传属性）。
 - **Detail（全局细节域）**：整张几何图共享的全局元数据（如 `gltf_extras_json` 或汇总后的总表面积等）。
 

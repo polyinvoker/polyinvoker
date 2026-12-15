@@ -14,6 +14,7 @@ pub mod modeling;
 pub mod noise_measure;
 pub mod spatial;
 pub mod subdiv_blur;
+pub mod uv_unwrap;
 
 use polyinvoker_geo::Geometry;
 use schemars::JsonSchema;
@@ -71,6 +72,7 @@ pub use crate::spatial::{
 pub use crate::subdiv_blur::{
     AttribBlurParams, SubdivideMode, SubdivideParams, eval_attrib_blur, eval_subdivide,
 };
+pub use crate::uv_unwrap::{UvUnwrapMethod, UvUnwrapParams, eval_uv_unwrap};
 
 /// Parameters for invoking a reusable parameterized subgraph module (`op = "subgraph"`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -177,8 +179,16 @@ pub enum OperatorParams {
     Subdivide(SubdivideParams),
     /// Chamfer or round sharp polygon edges/faces with configurable profile segments.
     Bevel(BevelParams),
-    /// Generate planar, box, or triplanar `@uv` texture coordinates.
+    /// Generate planar, box, triplanar, cylindrical, or spherical `@uv` texture coordinates.
     UvProject(UvProjectParams),
+    /// Automatically unwrap non-overlapping `[0, 1]^2` UV or lightmap (`uv2`) atlases with MaxRects packing (`aliases: unwrap_uv, auto_uv, uv_atlas, lightmap_uv`).
+    #[serde(
+        alias = "unwrap_uv",
+        alias = "auto_uv",
+        alias = "uv_atlas",
+        alias = "lightmap_uv"
+    )]
+    UvUnwrap(UvUnwrapParams),
     /// Decompose a complex concave mesh into engine-ready watertight convex collision hulls (`aliases: colliders, vhacd`).
     #[serde(alias = "colliders", alias = "vhacd")]
     ConvexDecomposition(ConvexDecompositionParams),
@@ -239,6 +249,7 @@ impl OperatorParams {
             Self::Subdivide(_) => "subdivide",
             Self::Bevel(_) => "bevel",
             Self::UvProject(_) => "uv_project",
+            Self::UvUnwrap(_) => "uv_unwrap",
             Self::ConvexDecomposition(_) => "convex_decomposition",
             Self::Boolean(_) => "boolean",
             Self::Clip(_) => "clip",
@@ -421,6 +432,10 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
         OperatorParams::UvProject(p) => {
             let input = require_one("uv_project")?;
             eval_uv_project(input, p)
+        }
+        OperatorParams::UvUnwrap(p) => {
+            let input = require_one("uv_unwrap")?;
+            eval_uv_unwrap(input, p)
         }
         OperatorParams::ConvexDecomposition(p) => {
             let input = require_one("convex_decomposition")?;

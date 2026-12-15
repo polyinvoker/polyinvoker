@@ -2,12 +2,12 @@
 
 **English** | [简体中文](zh-CN/operator-reference.md)
 
-All 42 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
+All 43 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
 
 Inspect live schemas incrementally without dumping the full union:
 
 ```bash
-polyi schema list                       # Compact directory of all 42 operators + examples
+polyi schema list                       # Compact directory of all 43 operators + examples
 polyi schema list --category modeling   # Filter catalog by category
 polyi schema operators --op bevel       # Focused JSON Schema for a single operator (accepts aliases too)
 polyi schema operators                  # Full OperatorParams JSON Schema
@@ -18,7 +18,7 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | `box` | — | Welded outward-oriented hexahedron | `size`, `center`, `divisions` |
-| `grid` | — | Planar subdivided quad grid (`xz`, `xy`, `yz`) | `size`, `rows`, `cols`, `orientation`, `center` |
+| `grid` | — | Planar subdivided quad grid (`xz`, `xy`, `yz`); `rows` and `cols` are **vertex counts** `>= 2` (e.g. `rows=2, cols=2` = 1 quad, unlike `box.divisions` segment counts) | `size`, `rows`, `cols`, `orientation`, `center` |
 | `sphere` | — | Outward icosphere or UV sphere | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
 | `cylinder` | `tube` | Vertical cylinder or tapered frustum/cone | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
 | `import_glb` | — | Pure-Rust `.glb` / `.gltf` importer decoding `EXT_meshopt_compression` & `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
@@ -56,10 +56,10 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `curve` | `line`, `path` | Procedural polyline, Catmull-Rom, Bezier, Arc, Helix, or **Catenary** curves | `mode`, `points`, `start`, `end`, `sag`, `samples`, `closed`, `radius`, `turns` |
+| `curve` | `line`, `path` | Procedural polyline, Catmull-Rom, Bezier, Arc (defaults to the horizontal `XZ` plane), Helix, or **Catenary** curves | `mode`, `points`, `start`, `end`, `sag`, `samples`, `closed`, `radius`, `turns` |
 | `resample` | — | Uniform arc-length resampling interpolating custom Point attributes & updating `@curveu`/`@tangent` | `segment_length`, `segments`, `group` |
-| `sweep` | — | Parallel-transport Bishop frame sweep driven by `@pscale`/`radius_attrib` and `twist_attrib`, inheriting custom Point attribs & groups | `radius`, `radius_attrib`, `sides`, `scale_start`, `scale_end`, `twist_deg`, `twist_attrib`, `caps`, `material` |
-| `revolve` | `lathe` | Revolve a 2D/3D profile curve around an axis into watertight columns, vessels, domes, or hollow shells (`thickness > 0`) | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
+| `sweep` | — | Parallel-transport Bishop frame sweep driven by `@pscale`/`radius_attrib` and `twist_attrib`, inheriting custom Point attribs & groups; 2-input profiles map `+X` inward on CCW closed paths and outward on CW paths (chamfer + `resample` sharp closed corners for clean mitering) | `radius`, `radius_attrib`, `sides`, `scale_start`, `scale_end`, `twist_deg`, `twist_attrib`, `caps`, `material` |
+| `revolve` | `lathe` | Revolve a 2D/3D profile curve around an axis into watertight columns, vessels, domes, or hollow shells (`thickness > 0`); partial `angle_deg` sweeps `+X` around `+Y` into `-Z` | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | Surface-mesh Dijkstra geodesic path with `prerefine_max_edge` coarse tessellation & seam bridging | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
 
 ## Spatial Placement & Instancing
@@ -75,7 +75,8 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | `bevel` | — | Manifold dihedral edge chamfer/fillet outputting `bevel_faces` & `@material` with optional per-vertex/face `width_attrib` modulation | `width`, `width_attrib`, `segments`, `angle_threshold_deg`, `group`, `bevel_material`, `clamp_overlap` |
-| `uv_project` | — | Seamless continuous `Box`, `Triplanar`, or `Planar` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
+| `uv_project` | — | Seamless continuous `box`, `triplanar`, `planar`, `cylindrical`, or `spherical` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
+| `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | Pure-Rust non-overlapping `[0,1]` UV chart unwrapping (`smart_project` / `conformal` clamped-cotangent relaxation) & MaxRects atlas packing for texture baking (`@uv`) or lightmaps (`target_attrib="uv2"` → `TEXCOORD_1`), writing Primitive `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |
 | `boolean` | — | Exact closed 2-manifold CSG (`union`, `subtract`, `intersect`) with `boolean_cut`/`boolean_keep` | `mode`, `cut_material`, `crease_angle_deg` |
 | `clip` | — | Watertight half-space planar / rough (`fbm`/`ridge`/`stepped`) cut & split (`front`, `back`, `both`) outputting `clip_cut` | `origin`, `normal`, `keep`, `roughness_amplitude`, `roughness_frequency`, `roughness_style`, `roughness_detail`, `cut_material` |
 | `voronoi_fracture` | `fracture`, `shatter` | Watertight interlocking Voronoi fracture chunks (`target_solid`, `seed_points`) with `@piece_id`, `@piece_centroid`, `@piece_extent` & `fracture_interior` | `cell_gap`, `roughness_amplitude`, `roughness_frequency`, `roughness_style`, `roughness_detail`, `seed`, `cut_material`, `crease_angle_deg` |

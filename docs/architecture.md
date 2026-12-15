@@ -27,10 +27,10 @@ Pure-Rust SoA CoW Geometry Kernel (`polyinvoker-geo` + `polyinvoker-ops`)
 | Crate | Role | Key Dependencies |
 | :--- | :--- | :--- |
 | `polyinvoker-geo` | 4-domain SoA Geometry (`Point`, `Vertex`, `Primitive`, `Detail`), `Arc`-backed CoW attribute columns, CSR topology, `ElementGroup` masks, deterministic `ContentHash` (pure-Rust SHA-256) | `glam`, `sha2`, `schemars`, `serde` |
-| `polyinvoker-ops` | 42 procedural operators (plus plain-language aliases & curated discovery catalog), `@attrib` AST expression evaluator, exact CSG (`manifold-rust`), BVH rayqueries/hulls (`parry3d`), space colonization, contextual group/attribute diagnostics | `manifold-rust`, `parry3d`, `rayon`, `glam`, `libm` |
+| `polyinvoker-ops` | 43 procedural operators (plus plain-language aliases & curated discovery catalog), `@attrib` AST expression evaluator, exact CSG (`manifold-rust`), BVH rayqueries/hulls (`parry3d`), pure-Rust `uv_unwrap` chart unwrapping & MaxRects atlas packing, space colonization, contextual group/attribute diagnostics | `manifold-rust`, `parry3d`, `rayon`, `glam`, `libm` |
 | `polyinvoker-dag` | Declarative TOML/JSON `GraphIr`, top-level `[params]` template resolution, recursive `subgraph` expansion, topological execution, incremental content-addressed caching | `toml`, `serde_json` |
-| `polyinvoker-inspect` | Pure-Rust topology health analyzer (manifoldness, watertightness, winding, degenerate faces, floating component checks), attribute-field statistics & `craft_hints`, assertion verifier, 4-view F/R/T/ISO software rasterizer | `png`, `glam` |
-| `polyinvoker-io` | Meshopt `EXT_meshopt_compression` & `KHR_mesh_quantization` importer (`meshopt-pure`), glTF 2.0 `.glb`/`.gltf` exporter (`@node_name`, `EXT_mesh_gpu_instancing`, shared-prototype `pack`, `extras`), OpenUSD `.usda` (`PolyInvokerRoot`, `PointInstancer`, `UsdPhysics.CollisionAPI`), `.obj` | `meshopt-pure`, `serde_json` |
+| `polyinvoker-inspect` | Pure-Rust topology health analyzer (manifoldness, watertightness, winding, degenerate faces, floating component checks), `UvStats` (`uv.*` assertions), attribute-field statistics & `craft_hints`, assertion verifier, 4-view F/R/T/ISO software rasterizer (including `uv_checker` preview) | `png`, `glam` |
+| `polyinvoker-io` | Meshopt `EXT_meshopt_compression` & `KHR_mesh_quantization` importer (`meshopt-pure`), glTF 2.0 `.glb`/`.gltf` exporter (`TEXCOORD_0` `@uv` + `TEXCOORD_1` `@uv2`, `@node_name`, `EXT_mesh_gpu_instancing`, shared-prototype `pack`, `extras`), OpenUSD `.usda` (`PolyInvokerRoot`, `primvars:st` / `primvars:st1`, `PointInstancer`, `UsdPhysics.CollisionAPI`), `.obj` | `meshopt-pure`, `serde_json` |
 | `polyinvoker-wasm` | Zero-glue pure-Rust `wasm32-unknown-unknown` runtime (`meshopt-pure` excluded) with bit-exact `ContentHash` parity against the native CLI for live Three.js / Web Worker generation | `polyinvoker-dag`, `polyinvoker-io` |
 | `polyinvoker-cli` | Native CLI (`polyinvoker` + short alias `polyi`), `pack`, loopback-locked WebGL2 `serve` preview studio, and stateful `--root`-sandboxed `polyinvoker mcp` JSON-RPC 2.0 server | `clap`, `anyhow` |
 
@@ -38,7 +38,7 @@ Pure-Rust SoA CoW Geometry Kernel (`polyinvoker-geo` + `polyinvoker-ops`)
 
 `Geometry` stores positions and typed columns (`F32`, `I32`, `Bool`, `Vec2`, `Vec3`, `Vec4`, `Quat`, `String`) inside copy-on-write `Arc<Vec<T>>` wrappers across 4 domains:
 - **Point**: vertices in 3D space (`@P`, `@N`, `@pscale`, `@orient`, `@root_dist`, `@Cd`, `@marker`).
-- **Vertex**: per-face-corner properties (`@uv`, hard-edge split `@N`).
+- **Vertex**: per-face-corner properties (`@uv` → `TEXCOORD_0`, `@uv2` → `TEXCOORD_1`, hard-edge split `@N`).
 - **Primitive**: polygons, polylines, or packed instances (`@material`, `@node_name`, `@piece_id`, `@collider`, `@collider_part`, and generic `extra_<key>` glTF/USD pass-through attributes).
 - **Detail**: graph-global metadata (such as `gltf_extras_json` or promoted area totals).
 

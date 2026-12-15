@@ -118,7 +118,7 @@
 
   <div class="lab glass">
     <h2>WASM Live Param Lab (Worker #0)</h2>
-    <p class="sub">Hot-swap a revolved or fractured hero specimen on the central dais via cached slim WASM (~791 KiB gz, 20/20 Native=WASM ContentHash).</p>
+    <p class="sub">Hot-swap a revolved or fractured hero specimen on the central dais via cached slim WASM (~821 KiB gz, 20/20 Native=WASM ContentHash).</p>
     <div class="ctrl">
       <label>Hero Specimen</label>
       <select id="lab-target">
@@ -334,7 +334,7 @@
 
     async function ensureWasmPool() {
       if (!wasmPool.initialized) {
-        const wasmGz = benchMeta?.sizes?.wasm_gzip_bytes ? fmtBytes(benchMeta.sizes.wasm_gzip_bytes) : "~791 KiB";
+        const wasmGz = benchMeta?.sizes?.wasm_gzip_bytes ? fmtBytes(benchMeta.sizes.wasm_gzip_bytes) : "~821 KiB";
         setStatus(`Compiling slim WASM (${wasmGz} gz)...`);
         await wasmPool.init("/polyinvoker_wasm.wasm", {
           workerCount: 4,

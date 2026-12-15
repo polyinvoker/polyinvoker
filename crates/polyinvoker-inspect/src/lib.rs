@@ -6,7 +6,7 @@ pub mod render;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use parry3d::math::Vector as PVec;
 use parry3d::query::{PointQuery, Ray, RayCast};
 use parry3d::shape::TriMesh;
@@ -119,6 +119,18 @@ pub struct AttributeFieldStats {
     pub zero_ratio: f64,
 }
 
+/// Quantitative UV layout and texel-density telemetry reported in [`GeoReport::uv_stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct UvStats {
+    pub has_uv: bool,
+    pub has_uv2: bool,
+    pub island_count: usize,
+    pub coverage: f64,
+    pub out_of_bounds_ratio: f64,
+    pub flipped_faces: usize,
+    pub texel_density_cv: f64,
+}
+
 /// High-density structured geometry telemetry packet returned to AI Agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GeoReport {
@@ -132,9 +144,11 @@ pub struct GeoReport {
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub attribute_stats: BTreeMap<String, AttributeFieldStats>,
     pub topology_health: TopologyHealth,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub uv_stats: Option<UvStats>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub floating_details: Vec<FloatingComponentReport>,
-    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    #[serde(default)]
     pub craft_hints: Vec<CraftHint>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub markers: Vec<String>,
@@ -496,20 +510,51 @@ fn detect_floating_components(
         return Vec::new();
     }
 
-    let Some((&main_root, _)) = cluster_members.iter().max_by(|(_, a_list), (_, b_list)| {
-        let a_prims: usize = a_list.iter().map(|&c| comps[c].prim_count).sum();
-        let b_prims: usize = b_list.iter().map(|&c| comps[c].prim_count).sum();
-        let a_pts: usize = a_list.iter().map(|&c| comps[c].points.len()).sum();
-        let b_pts: usize = b_list.iter().map(|&c| comps[c].points.len()).sum();
-        (a_prims, a_pts).cmp(&(b_prims, b_pts))
-    }) else {
+    let overall_min_y = comps
+        .iter()
+        .map(|c| c.aabb.min[1])
+        .fold(f32::INFINITY, f32::min);
+    let cluster_min_y: BTreeMap<usize, f32> = cluster_members
+        .iter()
+        .map(|(&root, members)| {
+            let min_y = members
+                .iter()
+                .map(|&m| comps[m].aabb.min[1])
+                .fold(f32::INFINITY, f32::min);
+            (root, min_y)
+        })
+        .collect();
+    let is_cluster_grounded = |root: usize| -> bool {
+        let c_min_y = cluster_min_y[&root];
+        overall_min_y >= -0.05 && c_min_y <= 0.005 && (c_min_y - overall_min_y) <= 0.005
+    };
+
+    let Some((&main_root, _)) =
+        cluster_members
+            .iter()
+            .max_by(|(a_root, a_list), (b_root, b_list)| {
+                let a_grounded = is_cluster_grounded(**a_root);
+                let b_grounded = is_cluster_grounded(**b_root);
+                let a_prims: usize = a_list.iter().map(|&c| comps[c].prim_count).sum();
+                let b_prims: usize = b_list.iter().map(|&c| comps[c].prim_count).sum();
+                let a_pts: usize = a_list.iter().map(|&c| comps[c].points.len()).sum();
+                let b_pts: usize = b_list.iter().map(|&c| comps[c].points.len()).sum();
+                (a_grounded, a_prims, a_pts).cmp(&(b_grounded, b_prims, b_pts))
+            })
+    else {
         return Vec::new();
     };
 
     let main_set = &cluster_members[&main_root];
     let mut floating = Vec::new();
     for cid in 0..comp_count {
-        if contact_dsu.find(cid) == main_root {
+        let root = contact_dsu.find(cid);
+        if root == main_root {
+            continue;
+        }
+        // Do not flag disconnected components/clusters seated flush on the Y=0 ground plane
+        // (aligns with `micro_floating_gap` so ground-seated rubble chunks aren't marked floating).
+        if is_cluster_grounded(root) {
             continue;
         }
         // Sort main_set candidates by AABB lower bound so exact BVH distance prunes distant parts
@@ -840,7 +885,7 @@ fn collect_attribute_stats(geo: &Geometry) -> BTreeMap<String, AttributeFieldSta
         for (name, col) in geo.attribs(domain) {
             if matches!(
                 name.as_str(),
-                "P" | "N" | "uv" | "up" | "tangent" | "orient" | "scale"
+                "P" | "N" | "uv" | "uv2" | "up" | "tangent" | "orient" | "scale"
             ) {
                 continue;
             }
@@ -889,6 +934,34 @@ fn collect_attribute_stats(geo: &Geometry) -> BTreeMap<String, AttributeFieldSta
         }
     }
     out
+}
+
+fn geometry_polygon_area(geo: &Geometry) -> f64 {
+    if geo.has_nan_or_inf() {
+        return 0.0;
+    }
+    let positions = geo.positions();
+    let mut total = 0.0f64;
+    for p_idx in 0..geo.prim_count() {
+        if geo.topology.prim_kind(p_idx) != PrimKind::Polygon {
+            continue;
+        }
+        let pts = geo.topology.prim_points(p_idx);
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+        let mut newell = Vec3::ZERO;
+        for i in 0..n {
+            let pu = positions[pts[i] as usize];
+            let pv = positions[pts[(i + 1) % n] as usize];
+            newell.x += (pu.y - pv.y) * (pu.z + pv.z);
+            newell.y += (pu.z - pv.z) * (pu.x + pv.x);
+            newell.z += (pu.x - pv.x) * (pu.y + pv.y);
+        }
+        total += 0.5 * f64::from(newell.length());
+    }
+    total
 }
 
 fn compute_craft_hints(
@@ -1020,8 +1093,8 @@ fn compute_craft_hints(
         }
     }
 
-    // 4. Heavy instanced prototype check (warns before solid-blob canopies blow up GPU triangle budget)
-    if geo.instance_count() >= 10 && !geo.prototypes.is_empty() {
+    // 4. Instanced prototype checks (collapsed/zero-area prototypes & heavy prototypes)
+    if geo.instance_count() > 0 && !geo.prototypes.is_empty() {
         let mut counts = vec![0usize; geo.prototypes.len()];
         for p_idx in 0..geo.prim_count() {
             if let PrimKind::Instance { asset_id } = geo.topology.prim_kind(p_idx)
@@ -1031,23 +1104,43 @@ fn compute_craft_hints(
             }
         }
         for (proto_id, &inst_cnt) in counts.iter().enumerate() {
-            if inst_cnt < 10 {
+            if inst_cnt == 0 {
                 continue;
             }
             let proto = &geo.prototypes[proto_id];
-            let tri_est: usize = (0..proto.prim_count())
-                .filter(|&p| proto.topology.prim_kind(p) == PrimKind::Polygon)
-                .map(|p| proto.topology.prim_points(p).len().saturating_sub(2))
-                .sum();
-            if tri_est > 2_000 {
+
+            // 4a. Catch silently collapsed / zero-area prototypes (e.g. `grid(2,2)` shaped with `sin(u*PI)`)
+            let max_extent = proto
+                .compute_bounds()
+                .filter(Aabb::is_finite)
+                .map_or(0.0f32, |b| b.size_vec().max_element());
+            let total_area = geometry_polygon_area(proto);
+            if total_area < 1e-6 || max_extent < 1e-4 {
                 hints.push(CraftHint {
-                    code: "heavy_instance_prototype".to_string(),
+                    code: "collapsed_instance_prototype".to_string(),
                     message: format!(
-                        "prototype #{proto_id} has {tri_est} triangles instanced {inst_cnt} times ({} total tris)",
-                        tri_est * inst_cnt
+                        "prototype #{proto_id} (instanced {inst_cnt} time(s)) has collapsed geometry (polygon area = {total_area:.2e}, max extent = {max_extent:.2e})"
                     ),
-                    suggestion: "Simplify prototype geometry or use open double_sided + alpha_cutoff MASK cards for dense foliage/scatters.".to_string(),
+                    suggestion: "Check prototype dimensions and vertex counts (`grid` rows/cols are vertex counts >= 2; use >= 3 when shaping with sin(u*PI) so edges do not collapse to zero area).".to_string(),
                 });
+            }
+
+            // 4b. Heavy instanced prototype check (warns before solid-blob canopies blow up GPU triangle budget)
+            if inst_cnt >= 10 {
+                let tri_est: usize = (0..proto.prim_count())
+                    .filter(|&p| proto.topology.prim_kind(p) == PrimKind::Polygon)
+                    .map(|p| proto.topology.prim_points(p).len().saturating_sub(2))
+                    .sum();
+                if tri_est > 2_000 {
+                    hints.push(CraftHint {
+                        code: "heavy_instance_prototype".to_string(),
+                        message: format!(
+                            "prototype #{proto_id} has {tri_est} triangles instanced {inst_cnt} times ({} total tris)",
+                            tri_est * inst_cnt
+                        ),
+                        suggestion: "Simplify prototype geometry or use open double_sided + alpha_cutoff MASK cards for dense foliage/scatters.".to_string(),
+                    });
+                }
             }
         }
     }
@@ -1104,6 +1197,287 @@ fn compute_craft_hints(
     hints
 }
 
+fn clip_poly_half_plane(
+    poly: &[[f64; 2]],
+    inside: impl Fn([f64; 2]) -> bool,
+    intersect: impl Fn([f64; 2], [f64; 2]) -> [f64; 2],
+) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(poly.len() + 2);
+    let mut prev = *poly.last().unwrap();
+    let mut prev_in = inside(prev);
+    for &cur in poly {
+        let cur_in = inside(cur);
+        if cur_in {
+            if !prev_in {
+                out.push(intersect(prev, cur));
+            }
+            out.push(cur);
+        } else if prev_in {
+            out.push(intersect(prev, cur));
+        }
+        prev = cur;
+        prev_in = cur_in;
+    }
+    out
+}
+
+fn triangle_area_in_unit_square(u0: Vec2, u1: Vec2, u2: Vec2) -> f64 {
+    if !u0.is_finite() || !u1.is_finite() || !u2.is_finite() {
+        return 0.0;
+    }
+    let p0 = [u0.x as f64, u0.y as f64];
+    let p1 = [u1.x as f64, u1.y as f64];
+    let p2 = [u2.x as f64, u2.y as f64];
+    let min_x = p0[0].min(p1[0]).min(p2[0]);
+    let max_x = p0[0].max(p1[0]).max(p2[0]);
+    let min_y = p0[1].min(p1[1]).min(p2[1]);
+    let max_y = p0[1].max(p1[1]).max(p2[1]);
+    if max_x <= 0.0 || min_x >= 1.0 || max_y <= 0.0 || min_y >= 1.0 {
+        return 0.0;
+    }
+    if min_x >= 0.0 && max_x <= 1.0 && min_y >= 0.0 && max_y <= 1.0 {
+        return 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+    }
+
+    let mut poly = vec![p0, p1, p2];
+    poly = clip_poly_half_plane(
+        &poly,
+        |p| p[0] >= 0.0,
+        |a, b| {
+            let t = (0.0 - a[0]) / (b[0] - a[0]);
+            [0.0, a[1] + t * (b[1] - a[1])]
+        },
+    );
+    poly = clip_poly_half_plane(
+        &poly,
+        |p| p[0] <= 1.0,
+        |a, b| {
+            let t = (1.0 - a[0]) / (b[0] - a[0]);
+            [1.0, a[1] + t * (b[1] - a[1])]
+        },
+    );
+    poly = clip_poly_half_plane(
+        &poly,
+        |p| p[1] >= 0.0,
+        |a, b| {
+            let t = (0.0 - a[1]) / (b[1] - a[1]);
+            [a[0] + t * (b[0] - a[0]), 0.0]
+        },
+    );
+    poly = clip_poly_half_plane(
+        &poly,
+        |p| p[1] <= 1.0,
+        |a, b| {
+            let t = (1.0 - a[1]) / (b[1] - a[1]);
+            [a[0] + t * (b[0] - a[0]), 1.0]
+        },
+    );
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut area2 = 0.0f64;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        area2 += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * area2.abs()
+}
+
+pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
+    let vtx_uv = geo
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .and_then(|c| c.as_vec2());
+    let pt_uv = geo
+        .get_attrib(AttributeDomain::Point, "uv")
+        .and_then(|c| c.as_vec2());
+    let has_uv = vtx_uv.is_some() || pt_uv.is_some();
+
+    let vtx_uv2 = geo
+        .get_attrib(AttributeDomain::Vertex, "uv2")
+        .and_then(|c| c.as_vec2());
+    let pt_uv2 = geo
+        .get_attrib(AttributeDomain::Point, "uv2")
+        .and_then(|c| c.as_vec2());
+    let has_uv2 = vtx_uv2.is_some() || pt_uv2.is_some();
+
+    if !has_uv && !has_uv2 {
+        return None;
+    }
+
+    if !has_uv {
+        return Some(UvStats {
+            has_uv: false,
+            has_uv2: true,
+            ..Default::default()
+        });
+    }
+
+    let positions = geo.positions();
+    let uv_of = |v_idx: usize| -> Vec2 {
+        if let Some(vuv) = vtx_uv {
+            vuv[v_idx]
+        } else if let Some(puv) = pt_uv {
+            puv[geo.topology.vertex_to_point[v_idx] as usize]
+        } else {
+            Vec2::ZERO
+        }
+    };
+
+    let prim_uv_island = geo
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .and_then(|c| c.as_i32());
+
+    let mut total_poly_verts = 0usize;
+    let mut oob_verts = 0usize;
+    let mut coverage_sum = 0.0f64;
+    let mut flipped_faces = 0usize;
+
+    let mut td_count = 0usize;
+    let mut td_mean = 0.0f64;
+    let mut td_m2 = 0.0f64;
+
+    let mut poly_prims: Vec<usize> = Vec::new();
+    let mut explicit_islands: HashSet<i32> = HashSet::new();
+
+    for prim_idx in 0..geo.prim_count() {
+        if geo.topology.prim_kind(prim_idx) != PrimKind::Polygon {
+            continue;
+        }
+        let range = geo.topology.prim_vertex_range(prim_idx);
+        if range.len() < 3 {
+            continue;
+        }
+        poly_prims.push(prim_idx);
+        if let Some(isl_col) = prim_uv_island
+            && let Some(&isl_id) = isl_col.get(prim_idx)
+            && isl_id >= 0
+        {
+            explicit_islands.insert(isl_id);
+        }
+
+        for v_idx in range.clone() {
+            total_poly_verts += 1;
+            let uv = uv_of(v_idx);
+            if !uv.is_finite() || uv.x < -1e-4 || uv.x > 1.0001 || uv.y < -1e-4 || uv.y > 1.0001 {
+                oob_verts += 1;
+            }
+        }
+
+        let v0 = range.start;
+        let pt0 = geo.topology.vertex_to_point[v0] as usize;
+        let p0 = positions[pt0];
+        let u0 = uv_of(v0);
+        for k in 1..(range.len() - 1) {
+            let v1 = range.start + k;
+            let v2 = range.start + k + 1;
+            let pt1 = geo.topology.vertex_to_point[v1] as usize;
+            let pt2 = geo.topology.vertex_to_point[v2] as usize;
+            let p1 = positions[pt1];
+            let p2 = positions[pt2];
+            let u1 = uv_of(v1);
+            let u2 = uv_of(v2);
+
+            if !u0.is_finite() || !u1.is_finite() || !u2.is_finite() {
+                continue;
+            }
+
+            let signed_area = 0.5
+                * (((u1.x - u0.x) as f64) * ((u2.y - u0.y) as f64)
+                    - ((u1.y - u0.y) as f64) * ((u2.x - u0.x) as f64));
+            if signed_area < -1e-10 {
+                flipped_faces += 1;
+            }
+
+            let uv_area = signed_area.abs();
+            if uv_area > 1e-12 {
+                let clipped_area = triangle_area_in_unit_square(u0, u1, u2);
+                if clipped_area > 1e-12 {
+                    coverage_sum += clipped_area;
+                }
+            }
+
+            let area_3d = 0.5 * ((p1 - p0).cross(p2 - p0)).length() as f64;
+            if area_3d.is_finite() && area_3d > 1e-12 && uv_area > 1e-12 {
+                let density = (uv_area / area_3d).sqrt();
+                if density.is_finite() {
+                    td_count += 1;
+                    let delta = density - td_mean;
+                    td_mean += delta / td_count as f64;
+                    let delta2 = density - td_mean;
+                    td_m2 += delta * delta2;
+                }
+            }
+        }
+    }
+
+    let island_count = if prim_uv_island.is_some() && !explicit_islands.is_empty() {
+        explicit_islands.len()
+    } else if poly_prims.is_empty() {
+        0
+    } else {
+        type UvEnd = (u32, i64, i64);
+        let quant_uv = |uv: Vec2| -> (i64, i64) {
+            if uv.is_finite() {
+                (
+                    (uv.x as f64 * 10_000.0).round() as i64,
+                    (uv.y as f64 * 10_000.0).round() as i64,
+                )
+            } else {
+                (0, 0)
+            }
+        };
+        let mut dsu = DisjointSet::new(poly_prims.len());
+        let mut edge_owner: HashMap<(UvEnd, UvEnd), usize> = HashMap::new();
+        for (local_id, &prim_idx) in poly_prims.iter().enumerate() {
+            let range = geo.topology.prim_vertex_range(prim_idx);
+            let n = range.len();
+            for i in 0..n {
+                let va = range.start + i;
+                let vb = range.start + (i + 1) % n;
+                let pa = geo.topology.vertex_to_point[va];
+                let pb = geo.topology.vertex_to_point[vb];
+                let (ua_x, ua_y) = quant_uv(uv_of(va));
+                let (ub_x, ub_y) = quant_uv(uv_of(vb));
+                let ea = (pa, ua_x, ua_y);
+                let eb = (pb, ub_x, ub_y);
+                let key = if ea <= eb { (ea, eb) } else { (eb, ea) };
+                if let Some(&prev_id) = edge_owner.get(&key) {
+                    dsu.union(prev_id, local_id);
+                } else {
+                    edge_owner.insert(key, local_id);
+                }
+            }
+        }
+        dsu.count_roots()
+    };
+
+    let out_of_bounds_ratio = if total_poly_verts == 0 {
+        0.0
+    } else {
+        round4(oob_verts as f64 / total_poly_verts as f64)
+    };
+    let texel_density_cv = if td_count == 0 || td_mean <= 1e-12 {
+        0.0
+    } else {
+        let std_dev = (td_m2 / td_count as f64).max(0.0).sqrt();
+        round4(std_dev / td_mean)
+    };
+
+    Some(UvStats {
+        has_uv,
+        has_uv2,
+        island_count,
+        coverage: round4(coverage_sum),
+        out_of_bounds_ratio,
+        flipped_faces,
+        texel_density_cv,
+    })
+}
+
 pub fn analyze_topology_health(geo: &Geometry) -> TopologyHealth {
     analyze_topology_health_with_details(geo).0
 }
@@ -1154,6 +1528,7 @@ pub fn inspect_geometry(
     }
 
     let (topology_health, floating_details) = analyze_topology_health_with_details(geo);
+    let uv_stats = analyze_uv_stats(geo);
     let attribute_stats = collect_attribute_stats(geo);
     let craft_hints = compute_craft_hints(
         geo,
@@ -1196,6 +1571,7 @@ pub fn inspect_geometry(
         },
         attribute_stats,
         topology_health,
+        uv_stats,
         floating_details,
         craft_hints,
         markers,
@@ -1227,7 +1603,7 @@ pub fn inspect_geometry(
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use glam::{Vec2, Vec3};
     use polyinvoker_geo::{AttributeColumn, AttributeDomain, Geometry};
 
     use super::*;
@@ -1624,6 +2000,378 @@ mod tests {
         assert!(
             r > 120 && r > g.saturating_mul(2) && r > b.saturating_mul(2),
             "Material render must respect @Cd RGB albedo without legacy alpha moss tinting; got RGB=({r},{g},{b})"
+        );
+    }
+
+    #[test]
+    fn ground_flush_rubble_reports_zero_floating_while_airborne_chunks_still_flag() {
+        // Main tetrahedron + 2 disconnected rubble tetrahedra seated flush on Y=0 ground plane
+        let mut pts = Vec::new();
+        let mut polys = Vec::new();
+        let add_tet = |pts: &mut Vec<Vec3>, polys: &mut Vec<Vec<u32>>, offset: Vec3, scale: f32| {
+            let base = pts.len() as u32;
+            pts.extend_from_slice(&[
+                offset + Vec3::new(0.0, 0.0, 0.0) * scale,
+                offset + Vec3::new(1.0, 0.0, 0.0) * scale,
+                offset + Vec3::new(0.0, 1.0, 0.0) * scale,
+                offset + Vec3::new(0.0, 0.0, 1.0) * scale,
+            ]);
+            polys.extend_from_slice(&[
+                vec![base, base + 2, base + 1],
+                vec![base, base + 1, base + 3],
+                vec![base, base + 3, base + 2],
+                vec![base + 1, base + 2, base + 3],
+            ]);
+        };
+
+        add_tet(&mut pts, &mut polys, Vec3::new(0.0, 0.0, 0.0), 1.0);
+        add_tet(&mut pts, &mut polys, Vec3::new(2.2, 0.0, 0.0), 0.35);
+        add_tet(&mut pts, &mut polys, Vec3::new(-1.8, 0.002, 0.5), 0.25);
+
+        let grounded_rubble = Geometry::from_points_and_polygons(pts.clone(), &polys).unwrap();
+        let rep_ground = inspect_geometry("rubble", &grounded_rubble, 0.1, false, &[]).unwrap();
+        assert_eq!(rep_ground.topology_health.connected_components, 3);
+        assert_eq!(
+            rep_ground.topology_health.floating_components, 0,
+            "ground-flush rubble must not be marked floating: {:?}",
+            rep_ground.floating_details
+        );
+        assert!(rep_ground.floating_details.is_empty());
+
+        // Now add an airborne chunk at Y = 0.8 -> MUST be flagged as floating!
+        add_tet(&mut pts, &mut polys, Vec3::new(0.5, 0.8, 1.5), 0.2);
+        let with_airborne = Geometry::from_points_and_polygons(pts, &polys).unwrap();
+        let rep_air = inspect_geometry("rubble_air", &with_airborne, 0.1, false, &[]).unwrap();
+        assert_eq!(rep_air.topology_health.connected_components, 4);
+        assert_eq!(rep_air.topology_health.floating_components, 1);
+    }
+
+    #[test]
+    fn craft_hints_catch_collapsed_instance_prototype() {
+        // 1. Collapsed sliver prototype (like grid(2,2) + sin(u*PI) where width collapses to 0)
+        let collapsed_sliver = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.12, 0.0),
+                Vec3::new(0.0, 0.12, 0.0),
+            ],
+            &[vec![0, 1, 2, 3]],
+        )
+        .unwrap();
+        let mut inst_geo = Geometry::with_points(vec![Vec3::ZERO, Vec3::new(0.5, 0.0, 0.0)]);
+        inst_geo
+            .prototypes
+            .push(std::sync::Arc::new(collapsed_sliver));
+        let proto_id = 0u32;
+        inst_geo.topology = polyinvoker_geo::Topology::from_raw(
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![
+                PrimKind::Instance { asset_id: proto_id },
+                PrimKind::Instance { asset_id: proto_id },
+            ],
+        )
+        .unwrap();
+
+        let rep = inspect_geometry("collapsed_leaves", &inst_geo, 0.1, false, &[]).unwrap();
+        let codes: Vec<&str> = rep.craft_hints.iter().map(|h| h.code.as_str()).collect();
+        assert!(
+            codes.contains(&"collapsed_instance_prototype"),
+            "expected collapsed_instance_prototype hint, got {codes:?}"
+        );
+
+        // 2. Healthy quad prototype should NOT emit collapsed_instance_prototype
+        let healthy_leaf = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(-0.04, 0.0, 0.0),
+                Vec3::new(0.04, 0.0, 0.0),
+                Vec3::new(0.04, 0.12, 0.0),
+                Vec3::new(-0.04, 0.12, 0.0),
+            ],
+            &[vec![0, 1, 2, 3]],
+        )
+        .unwrap();
+        let mut healthy_geo = Geometry::with_points(vec![Vec3::ZERO]);
+        healthy_geo
+            .prototypes
+            .push(std::sync::Arc::new(healthy_leaf));
+        let healthy_id = 0u32;
+        healthy_geo.topology = polyinvoker_geo::Topology::from_raw(
+            vec![0],
+            vec![0, 1],
+            vec![PrimKind::Instance {
+                asset_id: healthy_id,
+            }],
+        )
+        .unwrap();
+        let rep_ok = inspect_geometry("healthy_leaves", &healthy_geo, 0.1, false, &[]).unwrap();
+        assert!(
+            !rep_ok
+                .craft_hints
+                .iter()
+                .any(|h| h.code == "collapsed_instance_prototype"),
+            "healthy prototype must not trigger collapsed_instance_prototype: {:?}",
+            rep_ok.craft_hints
+        );
+    }
+
+    #[test]
+    fn metallic_specular_preview_brightens_specular_and_grazing_angles() {
+        let make_angled_quad = |normal: Vec3, metallic: f32, roughness: f32| -> Geometry {
+            let n = normal.normalize();
+            let up = if n.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let t = up.cross(n).normalize();
+            let b = n.cross(t).normalize();
+            let mut g = Geometry::from_points_and_polygons(
+                vec![-t - b, t - b, t + b, -t + b],
+                &[vec![0, 1, 2, 3]],
+            )
+            .unwrap();
+            g.insert_attrib(
+                AttributeDomain::Primitive,
+                "base_color",
+                AttributeColumn::from_vec3(vec![Vec3::new(0.68, 0.56, 0.34)]),
+            )
+            .unwrap();
+            g.insert_attrib(
+                AttributeDomain::Primitive,
+                "metallic",
+                AttributeColumn::from_f32(vec![metallic]),
+            )
+            .unwrap();
+            g.insert_attrib(
+                AttributeDomain::Primitive,
+                "roughness",
+                AttributeColumn::from_f32(vec![roughness]),
+            )
+            .unwrap();
+            g
+        };
+
+        let sample_iso_center_luma = |geo: &Geometry| -> f32 {
+            let png_bytes = render_quad_sheet_png(
+                geo,
+                &RenderOptions {
+                    size: 128,
+                    color_mode: RenderColorMode::Material,
+                    outlines: false,
+                    show_grid: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            let bytes = &buf[..info.buffer_size()];
+            let bpp = info.color_type.samples();
+            // ISO quadrant is bottom-right: center at (3/4 width, 3/4 height)
+            let cx = (info.width * 3 / 4) as usize;
+            let cy = (info.height * 3 / 4) as usize;
+            let idx = (cy * info.width as usize + cx) * bpp;
+            0.2126 * f32::from(bytes[idx])
+                + 0.7152 * f32::from(bytes[idx + 1])
+                + 0.0722 * f32::from(bytes[idx + 2])
+        };
+
+        let iso_view = Vec3::new(1.0, 0.76, 1.0).normalize();
+        let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
+
+        // 1. Specular peak angle (normal aligned with Blinn-Phong half-vector for ISO view)
+        let spec_normal = (key_dir + iso_view).normalize();
+        let brass_spec = sample_iso_center_luma(&make_angled_quad(spec_normal, 0.95, 0.18));
+        let matte_spec = sample_iso_center_luma(&make_angled_quad(spec_normal, 0.0, 0.90));
+        assert!(
+            brass_spec > matte_spec + 20.0,
+            "polished metallic quad should read visibly brighter at specular angle: brass={brass_spec:.1}, matte={matte_spec:.1}"
+        );
+
+        // 2. Grazing Fresnel angle (normal ~80 deg away from ISO view direction)
+        let iso_right = Vec3::Y.cross(iso_view).normalize();
+        let grazing_normal = (iso_right * 0.985 + iso_view * 0.17).normalize();
+        let brass_grazing = sample_iso_center_luma(&make_angled_quad(grazing_normal, 0.95, 0.18));
+        let matte_grazing = sample_iso_center_luma(&make_angled_quad(grazing_normal, 0.0, 0.90));
+        assert!(
+            brass_grazing > matte_grazing + 8.0,
+            "polished metallic quad should read brighter at grazing Fresnel angle: brass={brass_grazing:.1}, matte={matte_grazing:.1}"
+        );
+    }
+
+    #[test]
+    fn uv_stats_assertions_and_uv_checker_rendering_cover_islands_oob_flips_and_missing_uv() {
+        // 1. Two 1x1 quads in XY plane (front-facing +Z):
+        //    Quad 0: clean [0, 0.5] x [0, 0.5] UV (area 0.25, positive winding, island 0)
+        //    Quad 1: 2x wider UV [0.5, 1.5] x [0, 0.5] with FLIPPED winding (2 vertices out-of-bounds u=1.5 > 1.0, island 1)
+        let mut geo = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(-1.0, -0.5, 0.0),
+                Vec3::new(0.0, -0.5, 0.0),
+                Vec3::new(0.0, 0.5, 0.0),
+                Vec3::new(-1.0, 0.5, 0.0),
+                Vec3::new(0.0, -0.5, 0.0),
+                Vec3::new(1.0, -0.5, 0.0),
+                Vec3::new(1.0, 0.5, 0.0),
+                Vec3::new(0.0, 0.5, 0.0),
+            ],
+            &[vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        )
+        .unwrap();
+        geo.insert_attrib(
+            AttributeDomain::Vertex,
+            "uv",
+            AttributeColumn::from_vec2(vec![
+                // Quad 0: positive CCW UV in [0, 0.5]^2 -> area 0.25, density sqrt(0.25 / 1.0) = 0.5
+                Vec2::new(0.0, 0.0),
+                Vec2::new(0.5, 0.0),
+                Vec2::new(0.5, 0.5),
+                Vec2::new(0.0, 0.5),
+                // Quad 1: flipped CW UV in [0.5, 1.5] x [0, 0.5] -> area 0.50 (clipped to [0,1]^2 = 0.25), density sqrt(0.5 / 1.0)
+                Vec2::new(0.5, 0.5),
+                Vec2::new(1.5, 0.5),
+                Vec2::new(1.5, 0.0),
+                Vec2::new(0.5, 0.0),
+            ]),
+        )
+        .unwrap();
+        geo.insert_attrib(
+            AttributeDomain::Vertex,
+            "uv2",
+            AttributeColumn::from_vec2(vec![
+                Vec2::new(0.05, 0.05),
+                Vec2::new(0.45, 0.05),
+                Vec2::new(0.45, 0.95),
+                Vec2::new(0.05, 0.95),
+                Vec2::new(0.55, 0.05),
+                Vec2::new(0.95, 0.05),
+                Vec2::new(0.95, 0.95),
+                Vec2::new(0.55, 0.95),
+            ]),
+        )
+        .unwrap();
+
+        // Connectivity fallback (no @uv_island yet) -> 2 UV islands
+        let rep_conn = inspect_geometry(
+            "uv_conn",
+            &geo,
+            0.1,
+            false,
+            &[
+                "uv.has_uv == true".to_string(),
+                "uv.has_uv2 == true".to_string(),
+                "uv.island_count == 2".to_string(),
+                "uv.coverage >= 0.49 && uv.coverage <= 0.51".to_string(),
+                "uv.out_of_bounds_ratio >= 0.24 && uv.out_of_bounds_ratio <= 0.26".to_string(),
+                "uv.flipped_faces == 2".to_string(),
+                "uv.texel_density_cv > 0.1".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            rep_conn.assertions_passed,
+            "uv assertions failed: {:?}",
+            rep_conn.assertion_results
+        );
+        let uv_st = rep_conn.uv_stats.expect("uv_stats must be present");
+        assert!(uv_st.has_uv && uv_st.has_uv2);
+        assert_eq!(uv_st.island_count, 2);
+        assert_eq!(uv_st.flipped_faces, 2);
+
+        // Explicit Primitive @uv_island overrides connectivity count
+        geo.insert_attrib(
+            AttributeDomain::Primitive,
+            "uv_island",
+            AttributeColumn::from_i32(vec![7, 7]),
+        )
+        .unwrap();
+        let rep_explicit = inspect_geometry(
+            "uv_explicit",
+            &geo,
+            0.1,
+            false,
+            &["uv.island_count == 1".to_string()],
+        )
+        .unwrap();
+        assert!(rep_explicit.assertions_passed);
+
+        // 2. Render UvChecker on geometry WITH @uv (left quad inside [0,1], right quad partially OOB -> warm red/orange tint)
+        let decode_png = |bytes: &[u8]| -> (u32, u32, usize, Vec<u8>) {
+            let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            let mut reader = decoder.read_info().unwrap();
+            let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+            let info = reader.next_frame(&mut buf).unwrap();
+            let bpp = info.color_type.samples();
+            (
+                info.width,
+                info.height,
+                bpp,
+                buf[..info.buffer_size()].to_vec(),
+            )
+        };
+        let uv_png = render_quad_sheet_png(
+            &geo,
+            &RenderOptions {
+                size: 256,
+                color_mode: RenderColorMode::UvChecker,
+                outlines: false,
+                show_grid: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&uv_png[0..8], b"\x89PNG\r\n\x1a\n");
+        let (w, h, bpp, pixels) = decode_png(&uv_png);
+        // Sample front-view (top-left 128x128 quadrant) right half (x ~ 88, y ~ 64 -> u > 1.0 OOB region)
+        let oob_idx = ((h / 4) as usize * w as usize + (w * 3 / 8) as usize) * bpp;
+        let (or, og, ob) = (pixels[oob_idx], pixels[oob_idx + 1], pixels[oob_idx + 2]);
+        assert!(
+            or > og + 25 && or > ob + 35,
+            "OOB UV region should show warm red/orange tint, got RGB=({or},{og},{ob})"
+        );
+
+        // 3. Geometry WITHOUT @uv reports uv_stats = None, uv.has_uv == false, and renders dark magenta warning checker
+        let no_uv_geo = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ],
+            &[vec![0, 1, 2, 3]],
+        )
+        .unwrap();
+        let no_uv_rep = inspect_geometry(
+            "no_uv",
+            &no_uv_geo,
+            0.1,
+            false,
+            &[
+                "uv.has_uv == false".to_string(),
+                "uv.has_uv2 == false".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(no_uv_rep.uv_stats.is_none());
+        assert!(no_uv_rep.assertions_passed);
+
+        let missing_png = render_quad_sheet_png(
+            &no_uv_geo,
+            &RenderOptions {
+                size: 256,
+                color_mode: RenderColorMode::UvChecker,
+                outlines: false,
+                show_grid: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (mw, mh, mbpp, mpix) = decode_png(&missing_png);
+        let mid_idx = ((mh / 4) as usize * mw as usize + (mw / 4) as usize) * mbpp;
+        let (mr, mg, mb) = (mpix[mid_idx], mpix[mid_idx + 1], mpix[mid_idx + 2]);
+        assert!(
+            mr > mg + 10 && mb > mg + 8,
+            "missing @uv should render dark magenta warning checker, got RGB=({mr},{mg},{mb})"
         );
     }
 }

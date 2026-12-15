@@ -31,6 +31,7 @@ export const SHOTS = {
   kit_boulder: { kind: "single", glb: G + "kit_boulder.glb", size: [1200, 900], az: 30, el: 18, fov: 30 },
 
   smart_mask: { kind: "single", glb: G + "smart_mask_compare.glb", size: [1600, 800], az: 12, el: 13, fov: 28, margin: 0.9 },
+  craft_heroes: { kind: "pair", left: G + "hero_lantern.glb", right: G + "hero_astrolabe.glb", size: [1600, 800], az: 18, el: 11, fov: 26, gap: 0.26, margin: 0.96 },
   colliders: { kind: "pair", left: G + "pillar_visual.glb", right: G + "pillar_colliders.glb", rightStyle: "colliders", size: [1600, 800], az: 24, el: 16, fov: 28 },
 
   variant_wall: {

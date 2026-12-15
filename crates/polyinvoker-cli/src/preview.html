@@ -532,6 +532,7 @@
           <button class="seg-btn active" data-shade="material">Material</button>
           <button class="seg-btn" data-shade="cd" title="Vertex Color (@Cd)">Vertex</button>
           <button class="seg-btn" data-shade="normal">Normals</button>
+          <button class="seg-btn" data-shade="uv_checker" title="UV Checkerboard (TEXCOORD_0)">UV Checker</button>
           <button class="seg-btn" data-shade="collider">Colliders</button>
         </div>
 
@@ -861,6 +862,69 @@
       ];
       for (const l of leaves) drawLeaf(...l);
       cachedLeafCanvas = c;
+      return c;
+    }
+
+    // =========================================================================
+    // Procedural UV Checkerboard Texture (16x16 grid + 4x4 major lines + labels)
+    // =========================================================================
+    let cachedUvCheckerCanvas = null;
+    function getUvCheckerCanvas(size = 512) {
+      if (cachedUvCheckerCanvas) return cachedUvCheckerCanvas;
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext("2d");
+      const cells = 16;
+      const cellPx = size / cells;
+      const palette = [
+        ["#e3e7ee", "#4d5563"],
+        ["#dce8e6", "#46595b"],
+        ["#ebe4dc", "#5c5249"],
+        ["#e2e1ee", "#524f66"],
+      ];
+      for (let gy = 0; gy < cells; gy++) {
+        for (let gx = 0; gx < cells; gx++) {
+          const quadIdx = ((Math.floor(gy / 4) * 2 + Math.floor(gx / 4)) % 4);
+          const isLight = (gx + gy) % 2 === 0;
+          ctx.fillStyle = isLight ? palette[quadIdx][0] : palette[quadIdx][1];
+          ctx.fillRect(gx * cellPx, gy * cellPx, cellPx, cellPx);
+        }
+      }
+      // Fine 16x16 grid lines
+      ctx.strokeStyle = "rgba(18, 22, 28, 0.32)";
+      ctx.lineWidth = Math.max(1, size / 512);
+      for (let i = 0; i <= cells; i++) {
+        const p = i * cellPx;
+        ctx.beginPath();
+        ctx.moveTo(p, 0); ctx.lineTo(p, size);
+        ctx.moveTo(0, p); ctx.lineTo(size, p);
+        ctx.stroke();
+      }
+      // Major 4x4 quadrant grid lines
+      ctx.strokeStyle = "rgba(14, 18, 24, 0.80)";
+      ctx.lineWidth = Math.max(2, size / 256);
+      for (let i = 0; i <= 4; i++) {
+        const p = (i * size) / 4;
+        ctx.beginPath();
+        ctx.moveTo(p, 0); ctx.lineTo(p, size);
+        ctx.moveTo(0, p); ctx.lineTo(size, p);
+        ctx.stroke();
+      }
+      // Subtle quadrant labels to expose UV flips/rotations immediately
+      ctx.font = `600 ${Math.round(cellPx * 0.58)}px ui-monospace, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const rows = ["D", "C", "B", "A"];
+      for (let qy = 0; qy < 4; qy++) {
+        for (let qx = 0; qx < 4; qx++) {
+          const cx = (qx + 0.5) * (size / 4);
+          const cy = (qy + 0.5) * (size / 4);
+          ctx.fillStyle = "rgba(20, 24, 32, 0.72)";
+          ctx.fillText(`${rows[qy]}${qx + 1}`, cx, cy);
+        }
+      }
+      cachedUvCheckerCanvas = c;
       return c;
     }
 
@@ -1208,6 +1272,7 @@
               roughness: pbr.roughnessFactor ?? 0.68,
               materialName: matDef.name || "default",
               hasColor: prim.attributes.COLOR_0 !== undefined || hasInstTint,
+              hasUv,
               extras,
             });
           }
@@ -1315,6 +1380,7 @@
         uniform int uUseProcLeafAlpha;
         uniform int uShadeMode;
         uniform int uHasColor;
+        uniform int uHasUv;
         uniform sampler2D uLeafTex;
         out vec4 fragColor;
 
@@ -1351,18 +1417,44 @@
           float diffFill = max(dot(n, lFill), 0.0);
           float hemi = 0.5 + 0.5 * n.y;
           vec3 h = normalize(lKey + v);
-          float specPow = mix(56.0, 8.0, clamp(uRoughness, 0.05, 1.0));
-          float spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.14, 0.65, uMetallic);
           float fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.10;
 
           vec3 albedo = uBaseColor.rgb;
+          float effRoughness = uRoughness;
+          float effMetallic = uMetallic;
           if (uShadeMode == 1) {
             albedo = (uHasColor == 1) ? vCol.rgb : vec3(0.50);
+          } else if (uShadeMode == 3) {
+            effRoughness = 0.86;
+            effMetallic = 0.0;
+            if (uHasUv == 0) {
+              vec2 sc = floor(gl_FragCoord.xy / 12.0);
+              float chk = mod(sc.x + sc.y, 2.0);
+              albedo = mix(vec3(0.06, 0.01, 0.05), vec3(0.30, 0.03, 0.22), chk);
+            } else {
+              vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+              vec2 cell = floor(uv * 16.0);
+              float chk = mod(cell.x + cell.y, 2.0);
+              vec2 fMinor = fract(uv * 16.0);
+              float minorLine = (fMinor.x < 0.05 || fMinor.x > 0.95 || fMinor.y < 0.05 || fMinor.y > 0.95) ? 1.0 : 0.0;
+              vec2 fMajor = fract(uv * 4.0);
+              float majorLine = (fMajor.x < 0.025 || fMajor.x > 0.975 || fMajor.y < 0.025 || fMajor.y > 0.975) ? 1.0 : 0.0;
+              albedo = mix(vec3(0.09, 0.11, 0.14), vec3(0.76, 0.78, 0.82), chk);
+              albedo *= mix(vec3(0.92, 0.96, 1.0), vec3(1.0, 0.96, 0.90), clamp(uv.x, 0.0, 1.0));
+              albedo = mix(albedo, albedo * 0.55, minorLine);
+              albedo = mix(albedo, vec3(0.03, 0.04, 0.06), majorLine * 0.75);
+              bool oob = (uv.x < -1e-4 || uv.x > 1.0001 || uv.y < -1e-4 || uv.y > 1.0001);
+              if (oob) {
+                albedo = mix(albedo, vec3(0.86, 0.14, 0.04), 0.55);
+              }
+            }
           } else if (uShadeMode == 0) {
             // Spec-compliant glTF 2.0 linear baseColorFactor * COLOR_0 * _COLOR_0
             albedo *= vCol.rgb;
           }
 
+          float specPow = mix(56.0, 8.0, clamp(effRoughness, 0.05, 1.0));
+          float spec = pow(max(dot(n, h), 0.0), specPow) * mix(0.14, 0.65, effMetallic);
           vec3 ambient = 0.38 * mix(vec3(0.45, 0.52, 0.62), vec3(1.0, 0.98, 0.94), hemi);
           vec3 lit = albedo * (ambient + 1.15 * diffKey + 0.34 * diffFill)
                    + vec3(0.96, 0.97, 1.0) * spec + vec3(0.72, 0.82, 0.95) * fresnel
@@ -1433,6 +1525,7 @@
           uUseProcLeafAlpha: gl.getUniformLocation(meshProg, "uUseProcLeafAlpha"),
           uShadeMode: gl.getUniformLocation(meshProg, "uShadeMode"),
           uHasColor: gl.getUniformLocation(meshProg, "uHasColor"),
+          uHasUv: gl.getUniformLocation(meshProg, "uHasUv"),
           uLeafTex: gl.getUniformLocation(meshProg, "uLeafTex"),
         },
         lineUniforms: {
@@ -1665,7 +1758,7 @@
       }
 
       // 2. Solid primitives (hardware instanced)
-      const shadeIdx = { material: 0, cd: 1, normal: 2, collider: 0 }[appState.shading] ?? 0;
+      const shadeIdx = { material: 0, cd: 1, normal: 2, uv_checker: 3, collider: 0 }[appState.shading] ?? 0;
       gl.useProgram(glRes.meshProg);
       gl.uniformMatrix4fv(glRes.meshUniforms.uViewProj, false, viewProj);
       gl.uniform3fv(glRes.meshUniforms.uCamPos, eye);
@@ -1702,6 +1795,7 @@
         gl.uniform1i(glRes.meshUniforms.uUseProcLeafAlpha, (appState.shading === "material" && p.useProcLeafAlpha) ? 1 : 0);
         gl.uniform1i(glRes.meshUniforms.uShadeMode, mode);
         gl.uniform1i(glRes.meshUniforms.uHasColor, p.hasColor ? 1 : 0);
+        gl.uniform1i(glRes.meshUniforms.uHasUv, p.hasUv ? 1 : 0);
 
         gl.bindVertexArray(item.vao);
         gl.drawElementsInstanced(gl.TRIANGLES, item.indexCount, gl.UNSIGNED_INT, 0, item.instanceCount);
@@ -1899,6 +1993,14 @@
         leafAlphaTex.flipY = false;
         leafAlphaTex.needsUpdate = true;
 
+        const uvCheckerTex = new THREE.CanvasTexture(getUvCheckerCanvas(512));
+        uvCheckerTex.flipY = false;
+        uvCheckerTex.wrapS = THREE.RepeatWrapping;
+        uvCheckerTex.wrapT = THREE.RepeatWrapping;
+        if (THREE.SRGBColorSpace) uvCheckerTex.colorSpace = THREE.SRGBColorSpace;
+        uvCheckerTex.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy?.() || 4);
+        uvCheckerTex.needsUpdate = true;
+
         const loader = new gltfMod.GLTFLoader();
         loader.register((parser) => ({
           name: "EXT_mesh_gpu_instancing",
@@ -1945,7 +2047,7 @@
           },
         }));
 
-        appState.threeApi = { THREE, renderer, scene, camera, controls, grid, modelRoot, boundsBox, loader, leafAlphaTex };
+        appState.threeApi = { THREE, renderer, scene, camera, controls, grid, modelRoot, boundsBox, loader, leafAlphaTex, uvCheckerTex };
         appState.threeReady = true;
 
         function animate() {
@@ -2058,6 +2160,25 @@
             wireframe: appState.wireframe,
             side: THREE.DoubleSide,
           });
+          obj.material = obj._overrideMat;
+        } else if (appState.shading === "uv_checker") {
+          const { uvCheckerTex } = appState.threeApi;
+          const hasUv = !!obj.geometry.getAttribute("uv");
+          obj._overrideMat = hasUv
+            ? new THREE.MeshStandardMaterial({
+                map: uvCheckerTex,
+                roughness: 0.78,
+                metalness: 0.0,
+                wireframe: appState.wireframe,
+                side: THREE.DoubleSide,
+              })
+            : new THREE.MeshStandardMaterial({
+                color: 0x7a1c64,
+                roughness: 0.82,
+                metalness: 0.0,
+                wireframe: appState.wireframe,
+                side: THREE.DoubleSide,
+              });
           obj.material = obj._overrideMat;
         } else if (appState.shading === "collider") {
           const extraKeys = Object.keys(extras || {});
@@ -2198,6 +2319,23 @@
         if (th.floating_components > 0) {
           badgeNodes.push(makeEl("span", "badge warn", `${th.floating_components} floating`));
         }
+        if (rep.uv_stats) {
+          if (rep.uv_stats.has_uv) {
+            const uvWarn = rep.uv_stats.flipped_faces > 0 || rep.uv_stats.out_of_bounds_ratio > 0.001;
+            badgeNodes.push(
+              makeEl(
+                "span",
+                `badge ${uvWarn ? "warn" : "ok"}`,
+                rep.uv_stats.flipped_faces > 0
+                  ? `UV (${rep.uv_stats.flipped_faces} flipped)`
+                  : "UV"
+              )
+            );
+          }
+          if (rep.uv_stats.has_uv2) {
+            badgeNodes.push(makeEl("span", "badge ok", "UV2"));
+          }
+        }
         const hints = rep.craft_hints || [];
         badgeNodes.push(
           makeEl(
@@ -2273,6 +2411,16 @@
           ["GLB size", `${(data.glb_bytes / 1024).toFixed(1)} KB`],
         ];
         if (rep.counts.instances > 0) rows.push(["Instances / Protos", `${rep.counts.instances} / ${rep.counts.prototypes}`]);
+        if (rep.uv_stats && rep.uv_stats.has_uv) {
+          const covPct = `${(rep.uv_stats.coverage * 100).toFixed(1)}%`;
+          rows.push(["UV", `${covPct} cov · ${rep.uv_stats.island_count} isl`]);
+          if (rep.uv_stats.texel_density_cv > 0 || rep.uv_stats.out_of_bounds_ratio > 0 || rep.uv_stats.flipped_faces > 0) {
+            rows.push([
+              "UV quality",
+              `CV ${rep.uv_stats.texel_density_cv.toFixed(2)} · OOB ${(rep.uv_stats.out_of_bounds_ratio * 100).toFixed(1)}%${rep.uv_stats.flipped_faces > 0 ? ` · ${rep.uv_stats.flipped_faces} flip` : ""}`,
+            ]);
+          }
+        }
         kv.replaceChildren(...rows.map(([k, v]) => {
           const row = makeEl("div", "kv-row", "");
           row.append(makeEl("span", "kv-key", k), makeEl("span", "kv-val", v));

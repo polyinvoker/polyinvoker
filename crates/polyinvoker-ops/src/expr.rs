@@ -1229,6 +1229,10 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             req(1)?;
             map_unary_float(args.into_iter().next().unwrap(), f32::round)
         }
+        "int" => {
+            req(1)?;
+            map_unary_float(args.into_iter().next().unwrap(), f32::trunc)
+        }
         "saturate" => {
             req(1)?;
             map_unary_float(args.into_iter().next().unwrap(), |x| x.clamp(0.0, 1.0))

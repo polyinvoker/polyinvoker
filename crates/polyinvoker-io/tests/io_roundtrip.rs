@@ -1373,3 +1373,122 @@ fn engine_target_presets_format_web_godot_and_unity_colliders_and_instancing() {
     );
     assert!(unity_names.contains(&"pillar_visual".to_string()));
 }
+
+#[test]
+fn glb_and_usda_dual_uv_channels_texcoord0_texcoord1_roundtrip_and_split_seams() {
+    // Two triangles sharing an interior edge (pts 1-2) with continuous @uv,
+    // but a SPLIT lightmap seam on @uv2 (left tri in [0.05..0.45], right tri in [0.55..0.95])!
+    let mut geo = Geometry::from_points_and_polygons(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ],
+        &[vec![0, 2, 1], vec![0, 3, 2]],
+    )
+    .unwrap();
+    let src_uv = vec![
+        Vec2::new(0.0, 0.0),
+        Vec2::new(2.0, 2.0), // tiled > 1.0 so TEXCOORD_0 stays FLOAT even when quantized
+        Vec2::new(2.0, 0.0),
+        Vec2::new(0.0, 0.0),
+        Vec2::new(0.0, 2.0),
+        Vec2::new(2.0, 2.0),
+    ];
+    let src_uv2 = vec![
+        Vec2::new(0.05, 0.10),
+        Vec2::new(0.45, 0.90),
+        Vec2::new(0.45, 0.10),
+        // Second triangle uses a distinct lightmap island in [0.55..0.95] at shared points 0 and 2!
+        Vec2::new(0.55, 0.10),
+        Vec2::new(0.55, 0.90),
+        Vec2::new(0.95, 0.90),
+    ];
+    geo.insert_attrib(
+        AttributeDomain::Vertex,
+        "uv",
+        AttributeColumn::from_vec2(src_uv.clone()),
+    )
+    .unwrap();
+    geo.insert_attrib(
+        AttributeDomain::Vertex,
+        "uv2",
+        AttributeColumn::from_vec2(src_uv2.clone()),
+    )
+    .unwrap();
+
+    // 1. Standard GLB export + import round-trip
+    let std_glb = to_glb_bytes(&geo).unwrap();
+    let jlen = u32::from_le_bytes(std_glb[12..16].try_into().unwrap()) as usize;
+    let gltf: serde_json::Value = serde_json::from_slice(&std_glb[20..(20 + jlen)]).unwrap();
+    let attrs = &gltf["meshes"][0]["primitives"][0]["attributes"];
+    let uv0_acc = attrs["TEXCOORD_0"].as_u64().expect("TEXCOORD_0 present") as usize;
+    let uv1_acc = attrs["TEXCOORD_1"].as_u64().expect("TEXCOORD_1 present") as usize;
+    // Because points 0 and 2 have DIFFERENT @uv2 values across the two triangles, RenderVertexKey MUST keep all 6 vertices split!
+    assert_eq!(gltf["accessors"][uv0_acc]["count"], 6);
+    assert_eq!(gltf["accessors"][uv1_acc]["count"], 6);
+    assert_eq!(gltf["accessors"][uv0_acc]["componentType"], 5126);
+    assert_eq!(gltf["accessors"][uv1_acc]["componentType"], 5126);
+
+    let reimp_std = import_glb_bytes(&std_glb, 1e-5).unwrap();
+    reimp_std.validate().unwrap();
+    assert_eq!(reimp_std.point_count(), 4);
+    assert_eq!(reimp_std.prim_count(), 2);
+    let got_uv = reimp_std
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let got_uv2 = reimp_std
+        .get_attrib(AttributeDomain::Vertex, "uv2")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    assert_eq!(got_uv.len(), 6);
+    assert_eq!(got_uv2.len(), 6);
+    for (a, b) in got_uv.iter().zip(&src_uv) {
+        assert!((*a - *b).length() < 1e-5, "uv mismatch: {a:?} vs {b:?}");
+    }
+    for (a, b) in got_uv2.iter().zip(&src_uv2) {
+        assert!((*a - *b).length() < 1e-5, "uv2 mismatch: {a:?} vs {b:?}");
+    }
+
+    // 2. Quantized GLB export + import round-trip:
+    //    tiled @uv stays FLOAT (5126), while [0,1] @uv2 quantizes cleanly to UNSIGNED_SHORT (5123) normalized!
+    let q_glb = to_glb_bytes_with_options(&geo, GlbExportOptions::quantized()).unwrap();
+    let q_jlen = u32::from_le_bytes(q_glb[12..16].try_into().unwrap()) as usize;
+    let q_gltf: serde_json::Value = serde_json::from_slice(&q_glb[20..(20 + q_jlen)]).unwrap();
+    let q_attrs = &q_gltf["meshes"][0]["primitives"][0]["attributes"];
+    let q_uv0_acc = q_attrs["TEXCOORD_0"].as_u64().unwrap() as usize;
+    let q_uv1_acc = q_attrs["TEXCOORD_1"].as_u64().unwrap() as usize;
+    assert_eq!(q_gltf["accessors"][q_uv0_acc]["componentType"], 5126);
+    assert_eq!(q_gltf["accessors"][q_uv1_acc]["componentType"], 5123);
+    assert_eq!(q_gltf["accessors"][q_uv1_acc]["normalized"], true);
+
+    let reimp_q = import_glb_bytes(&q_glb, 1e-4).unwrap();
+    reimp_q.validate().unwrap();
+    let q_got_uv = reimp_q
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let q_got_uv2 = reimp_q
+        .get_attrib(AttributeDomain::Vertex, "uv2")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    for (a, b) in q_got_uv.iter().zip(&src_uv) {
+        assert!((*a - *b).length() < 1e-4, "q_uv mismatch: {a:?} vs {b:?}");
+    }
+    for (a, b) in q_got_uv2.iter().zip(&src_uv2) {
+        assert!((*a - *b).length() < 1e-3, "q_uv2 mismatch: {a:?} vs {b:?}");
+    }
+
+    // 3. OpenUSD `.usda` exports both `primvars:st` and `primvars:st1` as faceVarying texCoord2f[]
+    let usda = to_usda_string(&geo);
+    assert!(usda.contains("texCoord2f[] primvars:st = ["));
+    assert!(usda.contains("texCoord2f[] primvars:st1 = ["));
+    assert!(usda.contains("(0.55000, 0.10000)"));
+    assert!(usda.contains("interpolation = \"faceVarying\""));
+}

@@ -1105,3 +1105,43 @@ fn attrib_falloff_semantic_mesh_curve_point_and_group_modes_work() {
         .is_err()
     );
 }
+
+#[test]
+fn copy_to_points_zero_points_early_returns_even_with_attrib_params() {
+    use polyinvoker_geo::Geometry;
+
+    let proto_a = eval_box(&BoxParams::default()).unwrap();
+    let proto_b = eval_sphere(&SphereParams {
+        subdivisions: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let empty_target = Geometry::new();
+    let zero_scatter = eval_scatter(
+        &proto_a,
+        &ScatterParams {
+            count: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(zero_scatter.point_count(), 0);
+
+    for pack_instances in [false, true] {
+        let params = CopyToPointsParams {
+            scale_attrib: Some("moss_scale".to_string()),
+            color_attrib: Some("moss_tint".to_string()),
+            variant_attrib: Some("leaf_variant".to_string()),
+            group: Some("nonexistent_group".to_string()),
+            pack_instances,
+            ..Default::default()
+        };
+        let res_single = eval_copy_to_points(&[&proto_a, &empty_target], &params).unwrap();
+        assert_eq!(res_single.point_count(), 0);
+        assert_eq!(res_single.prim_count(), 0);
+
+        let res_multi = eval_copy_to_points(&[&proto_a, &proto_b, &zero_scatter], &params).unwrap();
+        assert_eq!(res_multi.point_count(), 0);
+        assert_eq!(res_multi.prim_count(), 0);
+    }
+}

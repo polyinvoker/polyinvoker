@@ -1,0 +1,1761 @@
+# ==============================================================================
+# Showcase: Overgrown Bronze Astrolabe & Clockwork Sundial Monument
+#
+# Pure-geometry multi-material pipeline for zero-texture @Cd rendering:
+#   1. Primary -> Secondary -> Tertiary silhouette hierarchy
+#      - Stepped octagonal carved stone dais with individual flagstones & corner bollards
+#      - Carved octagonal altar plinth with recessed bronze inscription plaques & moldings
+#      - Turned bronze baluster pedestal (revolve) with clockwork gear collar, side pinion
+#        yoke, scroll buttress volutes & semicircular lower support cradle
+#      - Nested tilted machined brass armillary rings, zodiac ecliptic, meridian notches,
+#        rivet studs, polar bearings, celestial core & tapered sundial gnomon spear
+#   2. Hard-surface mechanical & masonry detail
+#      - extrude(individual_faces=true) flagstones & recessed inscription panels
+#      - bevel chamfers, duplicate radial gears/notches/rivets
+#      - Explicit @material / @metallic / @roughness separation (stone / bronze / brass)
+#   3. Organic weathering & overgrowth
+#      - Ground-context attrib_occlusion (@ao, @sky_occlusion, @contact_dist)
+#      - Dihedral @curvature + 3-frequency verdigris patina vs worn metal & stone @Cd
+#      - space_colonization(obstacle_mode="cling") climbing woody vines up plinth & rings
+#      - GPU-instanced moss cushions & 5-leaf ivy sprigs (pack_instances=true, color_attrib)
+#
+# Usage:
+#   polyi eval examples/showcases/overgrown_astrolabe.toml --target web \
+#     --out out/overgrown_astrolabe.glb --render out/overgrown_astrolabe.png
+# ==============================================================================
+
+[params]
+seed = 42
+ring_tilt_deg = 23.5
+ring_yaw_deg = 24.0
+vine_density = 180
+patina = 0.75
+dais_radius = 1.32
+
+# ==============================================================================
+# STAGE 1A: CARVED OCTAGONAL STONE DAIS & RADIAL FLAGSTONE TERRACE (Y = 0.0..0.28)
+# ==============================================================================
+
+[nodes.dais_base_raw]
+op = "cylinder"
+radius = "$dais_radius"
+radius_top = "$eval(dais_radius * 0.99)"
+height = 0.18
+center = [0.0, 0.09, 0.0]
+segments = 8
+height_segments = 2
+caps = true
+
+[nodes.dais_base_rot]
+op = "transform"
+inputs = ["dais_base_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.dais_base_sides]
+op = "group_by_expr"
+inputs = ["dais_base_rot"]
+domain = "primitive"
+group_name = "side_faces"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.dais_base_relief]
+op = "attrib_expr"
+inputs = ["dais_base_sides"]
+domain = "primitive"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 2.8 + vec3(1.3, 4.1, 2.7), 3, ${seed});
+@relief_mask = clamp(0.42 + 0.58 * n, 0.25, 1.0);
+"""
+
+[nodes.dais_base_extruded]
+op = "extrude"
+inputs = ["dais_base_relief"]
+group = "side_faces"
+mode = "face_normal"
+distance = 0.024
+distance_attrib = "relief_mask"
+inset = 0.015
+inset_attrib = "relief_mask"
+divisions = 1
+individual_faces = true
+
+[nodes.dais_base_bevel]
+op = "bevel"
+inputs = ["dais_base_extruded"]
+width = 0.013
+segments = 2
+angle_threshold_deg = 32.0
+
+# Radial Flagstone Sector (one wedge of 8, individually extruded flagstones with tight radial fit)
+[nodes.flagstone_sector_raw]
+op = "box"
+size = [0.76, 0.09, 0.56]
+center = [0.0, 0.215, 0.89]
+divisions = [3, 1, 2]
+
+[nodes.flagstone_sector_wedge]
+op = "attrib_expr"
+inputs = ["flagstone_sector_raw"]
+domain = "point"
+expr = """
+let t = clamp((@P.z - 0.61) / 0.56, 0.0, 1.0);
+let wedge_w = 0.66 + 0.59 * t;
+let radius_scale = ${dais_radius} / 1.32;
+@P = vec3(@P.x * wedge_w * radius_scale, @P.y, @P.z * radius_scale);
+"""
+
+[nodes.flagstone_top_grp]
+op = "group_by_expr"
+inputs = ["flagstone_sector_wedge"]
+domain = "primitive"
+group_name = "flag_top"
+expr = "@N.y > 0.75"
+
+[nodes.flagstone_relief_field]
+op = "attrib_expr"
+inputs = ["flagstone_top_grp"]
+domain = "primitive"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 4.5 + vec3(3.1, 1.7, 6.2), 3, ${seed});
+@flag_h = clamp(0.40 + 0.60 * n, 0.25, 1.0);
+"""
+
+[nodes.flagstone_extruded]
+op = "extrude"
+inputs = ["flagstone_relief_field"]
+group = "flag_top"
+mode = "face_normal"
+distance = 0.026
+distance_attrib = "flag_h"
+inset = 0.016
+inset_attrib = "flag_h"
+divisions = 1
+individual_faces = true
+
+[nodes.flagstone_beveled]
+op = "bevel"
+inputs = ["flagstone_extruded"]
+width = 0.010
+segments = 1
+angle_threshold_deg = 36.0
+
+[nodes.flagstones_ring]
+op = "duplicate"
+inputs = ["flagstone_beveled"]
+count = 8
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# 4 Carved Stone Corner Bollards on outer dais diagonals
+[nodes.bollard_base]
+op = "box"
+size = [0.22, 0.34, 0.22]
+center = [0.0, 0.31, "$eval(dais_radius * 0.78)"]
+divisions = [2, 3, 2]
+
+[nodes.bollard_top_grp]
+op = "group_by_expr"
+inputs = ["bollard_base"]
+domain = "primitive"
+group_name = "bollard_top"
+expr = "@N.y > 0.75"
+
+[nodes.bollard_cap]
+op = "extrude"
+inputs = ["bollard_top_grp"]
+group = "bollard_top"
+mode = "face_normal"
+distance = 0.045
+inset = 0.022
+divisions = 1
+individual_faces = false
+
+[nodes.bollard_bevel]
+op = "bevel"
+inputs = ["bollard_cap"]
+width = 0.014
+segments = 2
+angle_threshold_deg = 35.0
+
+[nodes.bollard_rot_offset]
+op = "transform"
+inputs = ["bollard_bevel"]
+rotate_deg = [0.0, 45.0, 0.0]
+
+[nodes.bollards_array]
+op = "duplicate"
+inputs = ["bollard_rot_offset"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# ==============================================================================
+# STAGE 1B: CARVED OCTAGONAL STONE ALTAR PLINTH & STEPPED CORNICE (Y = 0.24..1.04)
+# ==============================================================================
+
+# Crisp stepped octagonal base plinth molding via revolve(segments = 8)
+[nodes.plinth_molding_prof]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.0,  0.17, 0.0],
+  [0.95, 0.17, 0.0],
+  [0.95, 0.26, 0.0],
+  [0.88, 0.26, 0.0],
+  [0.88, 0.33, 0.0],
+  [0.79, 0.36, 0.0],
+  [0.75, 0.41, 0.0],
+  [0.0,  0.41, 0.0],
+]
+
+[nodes.plinth_molding_rev]
+op = "revolve"
+inputs = ["plinth_molding_prof"]
+segments = 8
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 22.0
+
+[nodes.plinth_molding_rot]
+op = "transform"
+inputs = ["plinth_molding_rev"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.plinth_molding_bevel]
+op = "bevel"
+inputs = ["plinth_molding_rot"]
+width = 0.009
+segments = 1
+angle_threshold_deg = 30.0
+
+# Central Octagonal Altar Drum with deeply recessed inscription panels
+[nodes.altar_drum_raw]
+op = "cylinder"
+radius = 0.73
+radius_top = 0.71
+height = 0.48
+center = [0.0, 0.64, 0.0]
+segments = 8
+height_segments = 1
+caps = true
+
+[nodes.altar_drum_rot]
+op = "transform"
+inputs = ["altar_drum_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.altar_panels_grp]
+op = "group_by_expr"
+inputs = ["altar_drum_rot"]
+domain = "primitive"
+group_name = "panel_faces"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.altar_panel_frame]
+op = "extrude"
+inputs = ["altar_panels_grp"]
+group = "panel_faces"
+mode = "face_normal"
+distance = 0.012
+inset = 0.048
+divisions = 1
+individual_faces = true
+
+[nodes.altar_inner_grp]
+op = "group_by_expr"
+inputs = ["altar_panel_frame"]
+domain = "primitive"
+group_name = "inner_panels"
+expr = "abs(@N.y) < 0.25 && @P.y > 0.48 && @P.y < 0.80 && length(vec2(@P.x, @P.z)) > 0.63"
+
+[nodes.altar_panel_recess]
+op = "extrude"
+inputs = ["altar_inner_grp"]
+group = "inner_panels"
+mode = "face_normal"
+distance = -0.054
+inset = 0.022
+divisions = 1
+individual_faces = true
+
+[nodes.altar_drum_bevel]
+op = "bevel"
+inputs = ["altar_panel_recess"]
+width = 0.009
+segments = 2
+angle_threshold_deg = 34.0
+
+# Crisp Stepped Architectural Stone Cornice Cap (classical sharp fascia ledges)
+[nodes.cornice_prof]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.0,  0.86, 0.0],
+  [0.72, 0.86, 0.0],
+  [0.72, 0.89, 0.0],
+  [0.79, 0.89, 0.0],
+  [0.82, 0.94, 0.0],
+  [0.89, 0.95, 0.0],
+  [0.89, 1.02, 0.0],
+  [0.84, 1.04, 0.0],
+  [0.0,  1.04, 0.0],
+]
+
+[nodes.cornice_rev]
+op = "revolve"
+inputs = ["cornice_prof"]
+segments = 8
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 22.0
+
+[nodes.cornice_rot]
+op = "transform"
+inputs = ["cornice_rev"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.cornice_bevel]
+op = "bevel"
+inputs = ["cornice_rot"]
+width = 0.008
+segments = 1
+angle_threshold_deg = 32.0
+
+# Merge Stone Masonry, subdivide linearly for dense @Cd, add subtle weathering chiseling
+[nodes.stone_merged]
+op = "merge"
+inputs = [
+  "dais_base_bevel",
+  "flagstones_ring",
+  "bollards_array",
+  "plinth_molding_bevel",
+  "altar_drum_bevel",
+  "cornice_bevel",
+]
+
+[nodes.stone_subdiv]
+op = "subdivide"
+inputs = ["stone_merged"]
+mode = "linear"
+iterations = 1
+
+[nodes.stone_weathered_geo]
+op = "attrib_expr"
+inputs = ["stone_subdiv"]
+domain = "point"
+expr = """
+let ground_lock = smoothstep(0.025, 0.14, @P.y);
+let n1 = fbm(@P * 3.4 + vec3(2.1, 5.7, 1.4), 3, ${seed});
+let n2 = fbm(@P * 9.5 + vec3(7.3, 2.2, 4.9), 2, ${seed});
+let disp = (n1 * 0.0055 + n2 * 0.0020) * ground_lock;
+@P = @P + @N * disp;
+@mat_id = 0.0;
+"""
+
+[nodes.stone_mat0]
+op = "attrib_create"
+inputs = ["stone_weathered_geo"]
+domain = "primitive"
+name = "material"
+value = "smart_stone"
+
+[nodes.stone_mat1]
+op = "attrib_create"
+inputs = ["stone_mat0"]
+domain = "primitive"
+name = "metallic"
+value = 0.0
+
+[nodes.stone_ready]
+op = "attrib_create"
+inputs = ["stone_mat1"]
+domain = "primitive"
+name = "roughness"
+value = 0.88
+
+# ==============================================================================
+# STAGE 1C: AGED CAST BRONZE — PLAQUES, SUNDIAL PLATE, TURNED PEDESTAL, CRADLE
+# ==============================================================================
+
+# 8 Recessed Bronze Inscription Plaques seated inside the octagonal altar panels
+[nodes.plaque_plate]
+op = "box"
+size = [0.30, 0.22, 0.026]
+center = [0.0, 0.64, 0.635]
+divisions = [3, 2, 1]
+
+[nodes.plaque_bar_a]
+op = "box"
+size = [0.22, 0.022, 0.016]
+center = [0.0, 0.69, 0.652]
+divisions = [1, 1, 1]
+
+[nodes.plaque_bar_b]
+op = "box"
+size = [0.18, 0.022, 0.016]
+center = [0.0, 0.64, 0.652]
+divisions = [1, 1, 1]
+
+[nodes.plaque_bar_c]
+op = "box"
+size = [0.21, 0.022, 0.016]
+center = [0.0, 0.59, 0.652]
+divisions = [1, 1, 1]
+
+[nodes.plaque_unit]
+op = "merge"
+inputs = ["plaque_plate", "plaque_bar_a", "plaque_bar_b", "plaque_bar_c"]
+
+[nodes.plaque_bevel]
+op = "bevel"
+inputs = ["plaque_unit"]
+width = 0.004
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.plaques_ring]
+op = "duplicate"
+inputs = ["plaque_bevel"]
+count = 8
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# Turned Bronze Baluster Pedestal & Sundial Base Plate via revolve
+[nodes.pedestal_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 40
+points = [
+  [0.0,  1.02, 0.0],
+  [0.65, 1.02, 0.0],
+  [0.65, 1.07, 0.0],
+  [0.58, 1.09, 0.0],
+  [0.44, 1.11, 0.0],
+  [0.36, 1.15, 0.0],
+  [0.24, 1.21, 0.0],
+  [0.19, 1.26, 0.0],
+  [0.27, 1.33, 0.0],
+  [0.26, 1.39, 0.0],
+  [0.15, 1.46, 0.0],
+  [0.14, 1.52, 0.0],
+  [0.25, 1.57, 0.0],
+  [0.28, 1.62, 0.0],
+  [0.18, 1.65, 0.0],
+  [0.0,  1.65, 0.0],
+]
+
+[nodes.pedestal_revolved]
+op = "revolve"
+inputs = ["pedestal_profile"]
+segments = 32
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 34.0
+
+# 4 Curved Bronze Scroll Buttress Volutes bracing the pedestal to the sundial plate
+[nodes.volute_path]
+op = "curve"
+mode = "catmull_rom"
+samples = 18
+points = [
+  [0.0, 1.07, 0.54],
+  [0.0, 1.16, 0.50],
+  [0.0, 1.28, 0.36],
+  [0.0, 1.43, 0.30],
+  [0.0, 1.56, 0.22],
+  [0.0, 1.60, 0.14],
+]
+
+[nodes.volute_resampled]
+op = "resample"
+inputs = ["volute_path"]
+segments = 16
+
+[nodes.volute_radius_expr]
+op = "attrib_expr"
+inputs = ["volute_resampled"]
+domain = "point"
+expr = """
+let r = 0.036 * (1.0 - 0.36 * @curveu) + 0.008 * sin(@curveu * 9.42);
+@vol_r = max(r, 0.017);
+"""
+
+[nodes.volute_swept]
+op = "sweep"
+inputs = ["volute_radius_expr"]
+radius = 1.0
+radius_attrib = "vol_r"
+sides = 8
+caps = true
+
+[nodes.volutes_array]
+op = "duplicate"
+inputs = ["volute_swept"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# Structural Bronze Pinion Gear Support Yoke Arm (bracing side pinion axle back to pedestal)
+[nodes.pinion_yoke_raw]
+op = "box"
+size = [0.24, 0.044, 0.064]
+center = [0.31, 1.25, 0.0]
+divisions = [2, 1, 1]
+
+[nodes.pinion_yoke]
+op = "bevel"
+inputs = ["pinion_yoke_raw"]
+width = 0.006
+segments = 1
+angle_threshold_deg = 38.0
+
+# Heavy Cast-Bronze Semicircular LOWER Armillary Support Cradle (Y = 1.54..2.46, R = 0.855)
+# Revolved 196 deg around Y, centered symmetrically around -Z, then pitched -90 deg X -> BOTTOM hemisphere!
+[nodes.cradle_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.815, -0.044, 0.0],
+  [0.830, -0.058, 0.0],
+  [0.885, -0.058, 0.0],
+  [0.900, -0.044, 0.0],
+  [0.900,  0.044, 0.0],
+  [0.885,  0.058, 0.0],
+  [0.830,  0.058, 0.0],
+  [0.815,  0.044, 0.0],
+]
+
+[nodes.cradle_arc_flat]
+op = "revolve"
+inputs = ["cradle_section"]
+segments = 32
+angle_deg = 196.0
+caps = true
+crease_angle_deg = 30.0
+
+[nodes.cradle_arc_centered]
+op = "transform"
+inputs = ["cradle_arc_flat"]
+rotate_deg = [0.0, -8.0, 0.0]
+
+[nodes.cradle_arc_placed]
+op = "transform"
+inputs = ["cradle_arc_centered"]
+rotate_deg = [-90.0, 0.0, 0.0]
+translate = [0.0, 2.42, 0.0]
+
+# Pedestal-to-Cradle saddle clamp block bridging Y = 1.50..1.68 cleanly
+[nodes.cradle_saddle_raw]
+op = "box"
+size = [0.26, 0.18, 0.22]
+center = [0.0, 1.58, 0.0]
+divisions = [2, 2, 2]
+
+[nodes.cradle_saddle]
+op = "bevel"
+inputs = ["cradle_saddle_raw"]
+width = 0.015
+segments = 2
+angle_threshold_deg = 35.0
+
+# Fixed Horizontal Bronze Horizon Ring (R = 0.86, Y = 2.42) resting atop the lower cradle tips
+[nodes.horizon_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.785, -0.026, 0.0],
+  [0.800, -0.038, 0.0],
+  [0.915, -0.038, 0.0],
+  [0.930, -0.026, 0.0],
+  [0.930,  0.026, 0.0],
+  [0.915,  0.038, 0.0],
+  [0.800,  0.038, 0.0],
+  [0.785,  0.026, 0.0],
+]
+
+[nodes.horizon_ring_raw]
+op = "revolve"
+inputs = ["horizon_section"]
+segments = 48
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 28.0
+
+[nodes.horizon_ring_placed]
+op = "transform"
+inputs = ["horizon_ring_raw"]
+translate = [0.0, 2.42, 0.0]
+
+# 4 Heavy Bronze Clamp Brackets joining horizon ring, lower cradle & meridian ring
+[nodes.horizon_clamp_raw]
+op = "box"
+size = [0.15, 0.12, 0.18]
+center = [0.0, 2.42, 0.858]
+divisions = [2, 2, 2]
+
+[nodes.horizon_clamp_bev]
+op = "bevel"
+inputs = ["horizon_clamp_raw"]
+width = 0.011
+segments = 1
+angle_threshold_deg = 35.0
+
+[nodes.horizon_clamps]
+op = "duplicate"
+inputs = ["horizon_clamp_bev"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 2.42, 0.0]
+
+# 4 Bronze Corner Finial Caps sitting atop the 4 stone bollards
+[nodes.bollard_finial_prof]
+op = "curve"
+mode = "catmull_rom"
+samples = 14
+points = [
+  [0.0,   0.51, 0.0],
+  [0.088, 0.51, 0.0],
+  [0.076, 0.55, 0.0],
+  [0.042, 0.58, 0.0],
+  [0.070, 0.63, 0.0],
+  [0.046, 0.68, 0.0],
+  [0.012, 0.72, 0.0],
+  [0.0,   0.73, 0.0],
+]
+
+[nodes.bollard_finial_rev]
+op = "revolve"
+inputs = ["bollard_finial_prof"]
+segments = 16
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 36.0
+
+[nodes.bollard_finial_placed]
+op = "transform"
+inputs = ["bollard_finial_rev"]
+translate = [0.0, 0.0, "$eval(dais_radius * 0.78)"]
+
+[nodes.bollard_finial_rot]
+op = "transform"
+inputs = ["bollard_finial_placed"]
+rotate_deg = [0.0, 45.0, 0.0]
+
+[nodes.bollard_finials]
+op = "duplicate"
+inputs = ["bollard_finial_rot"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# Rotate upper cradle + horizon ring assembly by ring_yaw_deg
+[nodes.bronze_upper_raw]
+op = "merge"
+inputs = ["cradle_arc_placed", "cradle_saddle", "horizon_ring_placed", "horizon_clamps"]
+
+[nodes.bronze_upper_rot]
+op = "transform"
+inputs = ["bronze_upper_raw"]
+rotate_deg = [0.0, "$ring_yaw_deg", 0.0]
+pivot = [0.0, 2.42, 0.0]
+
+[nodes.bronze_merged]
+op = "merge"
+inputs = [
+  "plaques_ring",
+  "pedestal_revolved",
+  "volutes_array",
+  "pinion_yoke",
+  "bollard_finials",
+  "bronze_upper_rot",
+]
+
+[nodes.bronze_tagged]
+op = "attrib_create"
+inputs = ["bronze_merged"]
+domain = "point"
+name = "mat_id"
+value = 1.0
+
+[nodes.bronze_mat0]
+op = "attrib_create"
+inputs = ["bronze_tagged"]
+domain = "primitive"
+name = "material"
+value = "bronze"
+
+[nodes.bronze_mat1]
+op = "attrib_create"
+inputs = ["bronze_mat0"]
+domain = "primitive"
+name = "metallic"
+value = 0.80
+
+[nodes.bronze_ready]
+op = "attrib_create"
+inputs = ["bronze_mat1"]
+domain = "primitive"
+name = "roughness"
+value = 0.44
+
+# ==============================================================================
+# STAGE 1D: POLISHED MACHINED BRASS — CLOCKWORK GEARS, NESTED ARMILLARY RINGS,
+#           MERIDIAN NOTCHES, RIVETS, ZODIAC BAND & SUNDIAL GNOMON SPEAR
+# ==============================================================================
+
+# --- 1. Sundial Base Compass Index Ticks ---
+[nodes.dial_tick_raw]
+op = "box"
+size = [0.018, 0.020, 0.10]
+center = [0.0, 1.08, 0.52]
+divisions = [1, 1, 1]
+
+[nodes.dial_tick_bev]
+op = "bevel"
+inputs = ["dial_tick_raw"]
+width = 0.003
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.dial_ticks_ring]
+op = "duplicate"
+inputs = ["dial_tick_bev"]
+count = 16
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# --- 2. Pedestal Clockwork Main Gear Collar (Y = 1.36) + Side Meshing Pinion ---
+[nodes.main_gear_hub]
+op = "cylinder"
+radius = 0.30
+height = 0.044
+center = [0.0, 1.36, 0.0]
+segments = 28
+height_segments = 1
+caps = true
+
+[nodes.main_gear_tooth_raw]
+op = "box"
+size = [0.036, 0.036, 0.058]
+center = [0.0, 1.36, 0.318]
+divisions = [1, 1, 1]
+
+[nodes.main_gear_tooth_bev]
+op = "bevel"
+inputs = ["main_gear_tooth_raw"]
+width = 0.005
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.main_gear_teeth]
+op = "duplicate"
+inputs = ["main_gear_tooth_bev"]
+count = 24
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 1.36, 0.0]
+
+[nodes.pinion_hub]
+op = "cylinder"
+radius = 0.095
+height = 0.052
+center = [0.405, 1.36, 0.0]
+segments = 16
+caps = true
+
+[nodes.pinion_axle]
+op = "cylinder"
+radius = 0.024
+height = 0.30
+center = [0.405, 1.23, 0.0]
+segments = 12
+caps = true
+
+[nodes.pinion_tooth_raw]
+op = "box"
+size = [0.024, 0.040, 0.036]
+center = [0.405, 1.36, 0.106]
+divisions = [1, 1, 1]
+
+[nodes.pinion_teeth]
+op = "duplicate"
+inputs = ["pinion_tooth_raw"]
+count = 12
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.405, 1.36, 0.0]
+
+# --- 3. Outer Vertical Meridian Ring (R = 0.77, centered at [0, 2.42, 0]) ---
+[nodes.meridian_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.725, -0.026, 0.0],
+  [0.738, -0.038, 0.0],
+  [0.798, -0.038, 0.0],
+  [0.810, -0.026, 0.0],
+  [0.810,  0.026, 0.0],
+  [0.798,  0.038, 0.0],
+  [0.738,  0.038, 0.0],
+  [0.725,  0.026, 0.0],
+]
+
+[nodes.meridian_ring_flat]
+op = "revolve"
+inputs = ["meridian_section"]
+segments = 48
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 30.0
+
+# 24 Raised Meridian Degree Notches
+[nodes.meridian_notch_raw]
+op = "box"
+size = [0.028, 0.090, 0.018]
+center = [0.808, 0.0, 0.0]
+divisions = [1, 1, 1]
+
+[nodes.meridian_notch_bev]
+op = "bevel"
+inputs = ["meridian_notch_raw"]
+width = 0.003
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.meridian_notches]
+op = "duplicate"
+inputs = ["meridian_notch_bev"]
+count = 24
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# 12 Brass Rivet Studs on both faces of the meridian ring
+[nodes.meridian_rivet_raw]
+op = "cylinder"
+radius = 0.016
+height = 0.096
+center = [0.768, 0.0, 0.0]
+segments = 10
+caps = true
+
+[nodes.meridian_rivets]
+op = "duplicate"
+inputs = ["meridian_rivet_raw"]
+count = 12
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+[nodes.meridian_assembly_flat]
+op = "merge"
+inputs = ["meridian_ring_flat", "meridian_notches", "meridian_rivets"]
+
+[nodes.meridian_assembly]
+op = "transform"
+inputs = ["meridian_assembly_flat"]
+rotate_deg = [90.0, 0.0, 0.0]
+translate = [0.0, 2.42, 0.0]
+
+# 16 Brass Horizon Ring Azimuth Ticks (on top of the bronze horizon ring at Y = 2.46)
+[nodes.horizon_tick_raw]
+op = "box"
+size = [0.018, 0.018, 0.115]
+center = [0.0, 2.462, 0.858]
+divisions = [1, 1, 1]
+
+[nodes.horizon_ticks]
+op = "duplicate"
+inputs = ["horizon_tick_raw"]
+count = 16
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 2.42, 0.0]
+
+# --- 4. Nested Tilted Armillary Core Assembly (tilted by $ring_tilt_deg!) ---
+[nodes.ecliptic_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.628, -0.074, 0.0],
+  [0.642, -0.080, 0.0],
+  [0.676, -0.080, 0.0],
+  [0.686, -0.066, 0.0],
+  [0.670, -0.048, 0.0],
+  [0.670,  0.048, 0.0],
+  [0.686,  0.066, 0.0],
+  [0.676,  0.080, 0.0],
+  [0.642,  0.080, 0.0],
+  [0.628,  0.074, 0.0],
+]
+
+[nodes.ecliptic_band_local]
+op = "revolve"
+inputs = ["ecliptic_section"]
+segments = 48
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 30.0
+
+# 12 Zodiac Raised Brass Plaques
+[nodes.zodiac_plaque_raw]
+op = "box"
+size = [0.022, 0.070, 0.092]
+center = [0.676, 0.0, 0.0]
+divisions = [1, 1, 1]
+
+[nodes.zodiac_plaque_bev]
+op = "bevel"
+inputs = ["zodiac_plaque_raw"]
+width = 0.004
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.zodiac_plaques]
+op = "duplicate"
+inputs = ["zodiac_plaque_bev"]
+count = 12
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# Equatorial Brass Ring (R = 0.60)
+[nodes.equator_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.576, -0.018, 0.0],
+  [0.586, -0.026, 0.0],
+  [0.622, -0.026, 0.0],
+  [0.630, -0.018, 0.0],
+  [0.630,  0.018, 0.0],
+  [0.622,  0.026, 0.0],
+  [0.586,  0.026, 0.0],
+  [0.576,  0.018, 0.0],
+]
+
+[nodes.equator_ring_flat]
+op = "revolve"
+inputs = ["equator_section"]
+segments = 44
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 30.0
+
+[nodes.equator_ring_tilted]
+op = "transform"
+inputs = ["equator_ring_flat"]
+rotate_deg = [0.0, 0.0, -23.5]
+
+# Solstitial Colure Rings (orthogonal vertical rings inside the sphere, R = 0.56)
+[nodes.colure_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.535, -0.018, 0.0],
+  [0.544, -0.024, 0.0],
+  [0.576, -0.024, 0.0],
+  [0.584, -0.018, 0.0],
+  [0.584,  0.018, 0.0],
+  [0.576,  0.024, 0.0],
+  [0.544,  0.024, 0.0],
+  [0.535,  0.018, 0.0],
+]
+
+[nodes.colure_ring_flat]
+op = "revolve"
+inputs = ["colure_section"]
+segments = 44
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 30.0
+
+[nodes.colure_ring_a]
+op = "transform"
+inputs = ["colure_ring_flat"]
+rotate_deg = [90.0, 45.0, 0.0]
+
+[nodes.colure_ring_b]
+op = "transform"
+inputs = ["colure_ring_flat"]
+rotate_deg = [90.0, -45.0, 0.0]
+
+# Inner Astrolabe Rete Ring (R = 0.39) with 6 inward celestial star pointers
+[nodes.rete_section]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [0.365, -0.016, 0.0],
+  [0.374, -0.022, 0.0],
+  [0.412, -0.022, 0.0],
+  [0.420, -0.016, 0.0],
+  [0.420,  0.016, 0.0],
+  [0.412,  0.022, 0.0],
+  [0.374,  0.022, 0.0],
+  [0.365,  0.016, 0.0],
+]
+
+[nodes.rete_ring_local]
+op = "revolve"
+inputs = ["rete_section"]
+segments = 36
+angle_deg = 360.0
+caps = false
+crease_angle_deg = 30.0
+
+[nodes.star_ptr_raw]
+op = "cylinder"
+radius = 0.024
+radius_top = 0.003
+height = 0.22
+center = [0.0, 0.0, 0.0]
+segments = 6
+caps = true
+
+[nodes.star_ptr_rot]
+op = "transform"
+inputs = ["star_ptr_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+translate = [0.27, 0.0, 0.0]
+
+[nodes.star_pointers]
+op = "duplicate"
+inputs = ["star_ptr_rot"]
+count = 6
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+[nodes.rete_strut_raw]
+op = "cylinder"
+radius = 0.015
+height = 0.78
+center = [0.0, 0.0, 0.0]
+segments = 10
+caps = true
+
+[nodes.rete_strut_a]
+op = "transform"
+inputs = ["rete_strut_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+
+[nodes.rete_strut_b]
+op = "transform"
+inputs = ["rete_strut_raw"]
+rotate_deg = [90.0, 0.0, 0.0]
+
+# --- 5. Central Celestial Orb, Equatorial Gear & Polar Sundial Gnomon Spear ---
+[nodes.core_orb]
+op = "sphere"
+kind = "uv"
+radius = 0.14
+rows = 16
+cols = 24
+
+[nodes.core_belt_tooth_raw]
+op = "box"
+size = [0.022, 0.028, 0.036]
+center = [0.0, 0.0, 0.15]
+divisions = [1, 1, 1]
+
+[nodes.core_belt_teeth]
+op = "duplicate"
+inputs = ["core_belt_tooth_raw"]
+count = 16
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+# Polar Gnomon Spear Shaft with sculpted polar bearing collars & spearhead finial
+[nodes.gnomon_profile]
+op = "curve"
+mode = "polyline"
+points = [
+  [0.0,   -0.96, 0.0],
+  [0.016, -0.94, 0.0],
+  [0.056, -0.88, 0.0],
+  [0.038, -0.82, 0.0],
+  [0.062, -0.76, 0.0],
+  [0.024, -0.72, 0.0],
+  [0.022, -0.58, 0.0],
+  [0.048, -0.56, 0.0],
+  [0.048, -0.52, 0.0],
+  [0.022, -0.50, 0.0],
+  [0.022,  0.50, 0.0],
+  [0.048,  0.52, 0.0],
+  [0.048,  0.56, 0.0],
+  [0.022,  0.58, 0.0],
+  [0.022,  0.73, 0.0],
+  [0.062,  0.77, 0.0],
+  [0.036,  0.83, 0.0],
+  [0.080,  0.90, 0.0],
+  [0.042,  1.04, 0.0],
+  [0.004,  1.19, 0.0],
+  [0.0,    1.20, 0.0],
+]
+
+[nodes.gnomon_spear_local]
+op = "revolve"
+inputs = ["gnomon_profile"]
+segments = 16
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 32.0
+
+# Sculpted Gnomon Solar Pointer Fin (iconic triangular sundial shadow vane)
+[nodes.gnomon_vane_raw]
+op = "box"
+size = [0.018, 0.50, 0.28]
+center = [0.0, 0.36, 0.14]
+divisions = [1, 4, 2]
+
+[nodes.gnomon_vane_shaped]
+op = "attrib_expr"
+inputs = ["gnomon_vane_raw"]
+domain = "point"
+expr = """
+let u = clamp((@P.y - 0.11) / 0.50, 0.0, 1.0);
+let z_taper = max(0.08, 1.0 - 0.86 * u);
+@P = vec3(@P.x, @P.y, @P.z * z_taper);
+"""
+
+[nodes.gnomon_vane_bev]
+op = "bevel"
+inputs = ["gnomon_vane_shaped"]
+width = 0.004
+segments = 1
+angle_threshold_deg = 40.0
+
+[nodes.inner_sphere_local]
+op = "merge"
+inputs = [
+  "ecliptic_band_local",
+  "zodiac_plaques",
+  "equator_ring_tilted",
+  "colure_ring_a",
+  "colure_ring_b",
+  "rete_ring_local",
+  "star_pointers",
+  "rete_strut_a",
+  "rete_strut_b",
+  "core_orb",
+  "core_belt_teeth",
+  "gnomon_spear_local",
+  "gnomon_vane_bev",
+]
+
+[nodes.inner_sphere_placed]
+op = "transform"
+inputs = ["inner_sphere_local"]
+rotate_deg = [0.0, 0.0, "$ring_tilt_deg"]
+translate = [0.0, 2.42, 0.0]
+
+[nodes.brass_upper_raw]
+op = "merge"
+inputs = ["meridian_assembly", "horizon_ticks", "inner_sphere_placed"]
+
+[nodes.brass_upper_rot]
+op = "transform"
+inputs = ["brass_upper_raw"]
+rotate_deg = [0.0, "$ring_yaw_deg", 0.0]
+pivot = [0.0, 2.42, 0.0]
+
+[nodes.brass_merged]
+op = "merge"
+inputs = [
+  "dial_ticks_ring",
+  "main_gear_hub",
+  "main_gear_teeth",
+  "pinion_hub",
+  "pinion_axle",
+  "pinion_teeth",
+  "brass_upper_rot",
+]
+
+[nodes.brass_tagged]
+op = "attrib_create"
+inputs = ["brass_merged"]
+domain = "point"
+name = "mat_id"
+value = 2.0
+
+[nodes.brass_mat0]
+op = "attrib_create"
+inputs = ["brass_tagged"]
+domain = "primitive"
+name = "material"
+value = "polished_brass"
+
+[nodes.brass_mat1]
+op = "attrib_create"
+inputs = ["brass_mat0"]
+domain = "primitive"
+name = "metallic"
+value = 0.94
+
+[nodes.brass_ready]
+op = "attrib_create"
+inputs = ["brass_mat1"]
+domain = "primitive"
+name = "roughness"
+value = 0.24
+
+# ==============================================================================
+# STAGE 2: CLIMBING WOODY VINES via space_colonization(obstacle_mode = "cling")
+# ==============================================================================
+
+# Support surface includes stone plinth, bronze pedestal, lower cradle, horizon & meridian ring
+[nodes.meridian_for_vines]
+op = "transform"
+inputs = ["meridian_assembly"]
+rotate_deg = [0.0, "$ring_yaw_deg", 0.0]
+pivot = [0.0, 2.42, 0.0]
+
+[nodes.upper_metal_for_vines]
+op = "merge"
+inputs = ["bronze_ready", "meridian_for_vines"]
+
+[nodes.vine_support]
+op = "merge"
+inputs = ["stone_ready", "upper_metal_for_vines"]
+
+# 6 Root seed points grounded cleanly at Y = -0.04 inside the octagonal dais base seam
+[nodes.vine_seeds_curve]
+op = "curve"
+mode = "polyline"
+points = [
+  [-1.14, -0.04,  0.32],
+  [-0.82, -0.04,  0.82],
+  [-0.26, -0.04,  1.14],
+  [ 0.84, -0.04, -0.76],
+  [-1.00, -0.04, -0.56],
+  [ 0.32, -0.04, -1.12],
+]
+
+# Split attractors into stone zone + upper pedestal/cradle/ring zone so vines reliably reach the rings!
+[nodes.vine_attr_stone_raw]
+op = "scatter"
+inputs = ["stone_ready"]
+count = "$eval(vine_density + 40)"
+relax_iterations = 2
+seed = "$eval(seed + 101)"
+
+[nodes.vine_attr_stone]
+op = "blast"
+inputs = ["vine_attr_stone_raw"]
+domain = "point"
+expr = "@P.y > 0.12 && (@P.x < 0.48 || @P.z < 0.12)"
+keep_selected = true
+
+[nodes.vine_attr_upper_raw]
+op = "scatter"
+inputs = ["upper_metal_for_vines"]
+count = "$eval(vine_density + 80)"
+relax_iterations = 2
+seed = "$eval(seed + 137)"
+
+[nodes.vine_attr_upper]
+op = "blast"
+inputs = ["vine_attr_upper_raw"]
+domain = "point"
+expr = "@P.y > 1.04 && @P.y < 2.78 && (@P.x < 0.38 || @P.z < 0.20)"
+keep_selected = true
+
+[nodes.vine_attr_filtered]
+op = "merge"
+inputs = ["vine_attr_stone", "vine_attr_upper"]
+
+[nodes.vine_attr_weighted]
+op = "attrib_expr"
+inputs = ["vine_attr_filtered"]
+domain = "point"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 2.2 + vec3(4.1, 1.3, 2.9), 3, ${seed});
+let upper_pull = smoothstep(0.9, 2.5, @P.y) * 0.65 + 0.35;
+let flank = smoothstep(0.60, -0.85, @P.x) * 0.65 + 0.35;
+@weight = clamp(flank * upper_pull * (0.45 + 0.85 * n), 0.15, 1.0);
+"""
+
+[nodes.vine_skeleton]
+op = "space_colonization"
+inputs = ["vine_seeds_curve", "vine_attr_weighted", "vine_support"]
+obstacle_mode = "cling"
+obstacle_clearance = 0.025
+step_size = 0.078
+influence_radius = 1.06
+kill_distance = 0.14
+iterations = 148
+max_nodes = 2200
+tip_radius = 0.011
+max_radius = 0.052
+basal_flare = 0.58
+murray_exponent = 2.30
+inertia = 0.46
+gnarl_amplitude = 0.16
+gnarl_frequency = 1.65
+tropism = [0.0, 0.28, 0.0]
+smooth_iterations = 2
+taper_tips = true
+seed = "$eval(seed + 7)"
+
+[nodes.vine_fields]
+op = "attrib_expr"
+inputs = ["vine_skeleton"]
+domain = "point"
+expr = """
+let knot = 0.84 + 0.34 * sin(@P.y * 17.0 + @P.x * 11.0);
+@vine_r = clamp(@pscale * knot, 0.005, 0.062);
+@vine_twist = @P.y * 0.80 + 0.4 * fbm(@P * 3.0, 2, ${seed});
+"""
+
+[nodes.vine_swept]
+op = "sweep"
+inputs = ["vine_fields"]
+radius = 1.0
+radius_attrib = "vine_r"
+twist_deg = 160.0
+twist_attrib = "vine_twist"
+sides = 7
+caps = true
+
+[nodes.vine_clipped]
+op = "clip"
+inputs = ["vine_swept"]
+origin = [0.0, 0.0, 0.0]
+normal = [0.0, 1.0, 0.0]
+keep = "front"
+
+[nodes.vine_tagged]
+op = "attrib_create"
+inputs = ["vine_clipped"]
+domain = "point"
+name = "mat_id"
+value = 3.0
+
+[nodes.vine_mat0]
+op = "attrib_create"
+inputs = ["vine_tagged"]
+domain = "primitive"
+name = "material"
+value = "gnarled_bark"
+
+[nodes.vine_mat1]
+op = "attrib_create"
+inputs = ["vine_mat0"]
+domain = "primitive"
+name = "metallic"
+value = 0.0
+
+[nodes.vine_ready]
+op = "attrib_create"
+inputs = ["vine_mat1"]
+domain = "primitive"
+name = "roughness"
+value = 0.92
+
+# ==============================================================================
+# STAGE 3 & 4: GROUND-CONTEXT AO, CURVATURE & 3-FREQUENCY ZERO-TEXTURE @Cd
+# ==============================================================================
+
+[nodes.monument_solid]
+op = "merge"
+inputs = ["stone_ready", "bronze_ready", "brass_ready", "vine_ready"]
+
+[nodes.ground_ctx]
+op = "grid"
+size = [6.0, 6.0]
+rows = 2
+cols = 2
+center = [0.0, 0.0, 0.0]
+
+[nodes.monument_ao]
+op = "attrib_occlusion"
+inputs = ["monument_solid", "ground_ctx"]
+samples = 20
+max_distance = 1.65
+compute_sky_occlusion = true
+compute_contact_dist = true
+seed = "$seed"
+
+[nodes.monument_curv]
+op = "measure"
+inputs = ["monument_ao"]
+compute_area = false
+compute_perimeter = false
+compute_curvature = true
+curvature_scale = 1.35
+
+# Multi-material 3-frequency @Cd shading with strong limestone / verdigris bronze / gold brass contrast
+[nodes.monument_shaded]
+op = "attrib_expr"
+inputs = ["monument_curv"]
+domain = "point"
+expr = """
+let macro_n = 0.5 + 0.5 * fbm(@P * 1.15 + vec3(1.7, 2.3, 4.1), 3, ${seed});
+let meso_n  = 0.5 + 0.5 * fbm(@P * 3.80 + vec3(5.2, 1.1, 7.4), 3, ${seed});
+let micro_n = 0.5 + 0.5 * fbm(@P * 11.5 + vec3(9.1, 4.8, 2.6), 2, ${seed});
+
+let ao_lit  = clamp(1.0 - 0.66 * @ao, 0.24, 1.0);
+let crevice = clamp(max(0.0, -@curvature) * 1.30 + @ao * 0.65, 0.0, 1.0);
+let arris   = clamp(smoothstep(0.10, 0.65, @curvature) * (0.48 + 0.52 * micro_n), 0.0, 1.0);
+let upward  = smoothstep(0.24, 0.80, @N.y);
+let damp    = smoothstep(0.70, 0.02, @P.y);
+
+# Shared smart masks for quantitative checks & foliage scattering
+let moss_stone = clamp((upward * 0.72 + damp * 0.55 + @ao * 0.42) * smoothstep(0.30, 0.72, macro_n * 0.55 + meso_n * 0.45), 0.0, 1.0);
+@moss_mask = (@mat_id < 0.5) ? moss_stone : ((@mat_id > 2.5) ? clamp(0.45 * upward + 0.35 * meso_n, 0.0, 1.0) : clamp(upward * @ao * 0.55 * meso_n, 0.0, 0.45));
+@wear_mask = clamp(arris * 0.78 + (1.0 - @ao) * 0.22 * micro_n, 0.0, 1.0);
+
+# 1. Warm Carved Limestone / Travertine Stone (@mat_id == 0)
+let st_base = mix(vec3(0.31, 0.295, 0.255), vec3(0.52, 0.485, 0.415), macro_n * 0.55 + meso_n * 0.30 + micro_n * 0.15);
+let st_damp = mix(st_base, st_base * vec3(0.54, 0.57, 0.49), damp * 0.52);
+let st_ao   = mix(st_damp * ao_lit, vec3(0.062, 0.082, 0.052), crevice * 0.58);
+let st_edge = mix(st_ao, vec3(0.66, 0.62, 0.53), arris * 0.44);
+let st_col  = mix(st_edge, vec3(0.075, 0.235, 0.052), moss_stone * 0.82);
+
+# 2. Dark Aged Cast Bronze with Vibrant 3-Frequency Verdigris Patina (@mat_id == 1)
+let pat_field = clamp((@ao * 0.72 + max(0.0, -@curvature) * 0.78 + upward * 0.68 + damp * 0.28) * (0.58 + 0.85 * meso_n), 0.0, 1.0);
+let pat_raw = clamp(pat_field * ${patina}, 0.0, 1.0);
+let pat_col = mix(vec3(0.075, 0.44, 0.37), vec3(0.22, 0.66, 0.53), macro_n * 0.50 + micro_n * 0.50);
+let br_base = mix(vec3(0.12, 0.080, 0.048), vec3(0.25, 0.175, 0.098), macro_n * 0.5 + micro_n * 0.5);
+let br_ao   = br_base * (0.38 + 0.62 * ao_lit);
+let br_pat  = mix(br_ao, pat_col * (0.65 + 0.35 * ao_lit), smoothstep(0.12, 0.70, pat_raw) * 0.92);
+let br_col  = mix(br_pat, vec3(0.62, 0.46, 0.20), arris * (1.0 - pat_raw * 0.35) * 0.62);
+
+# 3. Polished Machined Celestial Brass (@mat_id == 2)
+let brass_pat_field = clamp((@ao * 0.75 + max(0.0, -@curvature) * 0.70) * (0.40 + 0.78 * meso_n) * 0.62, 0.0, 1.0);
+let brass_pat = clamp(brass_pat_field * ${patina}, 0.0, 1.0);
+let bs_base   = mix(vec3(0.60, 0.43, 0.14), vec3(0.84, 0.65, 0.24), macro_n * 0.5 + micro_n * 0.5);
+let bs_ao     = mix(bs_base * (0.46 + 0.54 * ao_lit), vec3(0.16, 0.11, 0.045), crevice * 0.55);
+let bs_pat    = mix(bs_ao, pat_col * 0.85, smoothstep(0.22, 0.82, brass_pat) * 0.76);
+let bs_col    = mix(bs_pat, vec3(0.92, 0.78, 0.38), arris * 0.52);
+
+# 4. Gnarled Woody Climbing Vine Bark (@mat_id == 3)
+let vk_base = mix(vec3(0.13, 0.088, 0.050), vec3(0.28, 0.195, 0.112), meso_n * 0.6 + micro_n * 0.4);
+let vk_ao   = vk_base * ao_lit;
+let vk_moss = clamp((upward * 0.65 + @ao * 0.42) * smoothstep(0.32, 0.72, meso_n), 0.0, 1.0);
+let vk_col  = mix(vk_ao, vec3(0.085, 0.24, 0.055), vk_moss * 0.65);
+
+@patina_mask = (@mat_id > 0.5 && @mat_id < 1.5) ? pat_field : ((@mat_id > 1.5 && @mat_id < 2.5) ? brass_pat_field : 0.0);
+
+let c = (@mat_id < 0.5) ? st_col : ((@mat_id < 1.5) ? br_col : ((@mat_id < 2.5) ? bs_col : vk_col));
+@Cd = vec4(
+  clamp(c.x, 0.02, 0.92),
+  clamp(c.y, 0.02, 0.92),
+  clamp(c.z, 0.02, 0.92),
+  1.0
+);
+"""
+
+# ==============================================================================
+# STAGE 5: GPU-INSTANCED MOSS CUSHIONS & CLIMBING IVY LEAF SPRIGS (pack_instances)
+# ==============================================================================
+
+# --- Moss Cushion Prototypes (2 lightweight bumpy organic variants, ~80 tris each) ---
+[nodes.moss_proto_a_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.068
+subdivisions = 1
+
+[nodes.moss_proto_a_shape]
+op = "attrib_expr"
+inputs = ["moss_proto_a_raw"]
+domain = "point"
+expr = """
+let bump = 0.78 + 0.44 * fbm(@P * 20.0 + vec3(1.1, 3.2, 2.4), 3, ${seed});
+@P = vec3(@P.x * 1.48 * bump, max(@P.y * 0.38 * bump - 0.010, -0.020), @P.z * 1.18 * bump);
+@Cd = vec4(vec3(0.80, 0.92, 0.68) * (0.62 + 0.38 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0)), 1.0);
+"""
+
+[nodes.moss_proto_a_m0]
+op = "attrib_create"
+inputs = ["moss_proto_a_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_proto_a]
+op = "attrib_create"
+inputs = ["moss_proto_a_m0"]
+domain = "primitive"
+name = "roughness"
+value = 0.95
+
+[nodes.moss_proto_b_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.052
+subdivisions = 1
+
+[nodes.moss_proto_b_shape]
+op = "attrib_expr"
+inputs = ["moss_proto_b_raw"]
+domain = "point"
+expr = """
+let bump = 0.74 + 0.48 * fbm(@P * 24.0 + vec3(4.7, 1.2, 5.1), 3, ${seed});
+@P = vec3(@P.x * 1.62 * bump, max(@P.y * 0.34 * bump - 0.008, -0.016), @P.z * 0.95 * bump);
+@Cd = vec4(vec3(0.74, 0.88, 0.60) * (0.58 + 0.42 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0)), 1.0);
+"""
+
+[nodes.moss_proto_b_m0]
+op = "attrib_create"
+inputs = ["moss_proto_b_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_proto_b]
+op = "attrib_create"
+inputs = ["moss_proto_b_m0"]
+domain = "primitive"
+name = "roughness"
+value = 0.95
+
+# Isolate stone masonry (preserving baked @ao, @curvature, @moss_mask!) before scattering moss
+[nodes.stone_only_shaded]
+op = "blast"
+inputs = ["monument_shaded"]
+domain = "point"
+expr = "@mat_id < 0.5"
+keep_selected = true
+
+[nodes.moss_scatter_raw]
+op = "scatter"
+inputs = ["stone_only_shaded"]
+count = "$eval(vine_density * 2)"
+density_attrib = "moss_mask"
+relax_iterations = 2
+seed = "$eval(seed + 19)"
+
+[nodes.moss_scatter_filt]
+op = "blast"
+inputs = ["moss_scatter_raw"]
+domain = "point"
+expr = "@moss_mask > 0.16 && (@ao > 0.14 || @curvature < -0.01) && @N.y > 0.18 && @P.y > 0.04 && @P.y < 1.08"
+keep_selected = true
+
+[nodes.moss_scatter_fields]
+op = "attrib_expr"
+inputs = ["moss_scatter_filt"]
+domain = "point"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 6.5 + vec3(2.1, 3.8, 1.4), 3, ${seed});
+let shelter = clamp(@ao * 0.85 + smoothstep(0.0, -0.40, @curvature) * 0.55, 0.0, 1.0);
+@moss_scale = clamp(0.55 + 1.05 * shelter * @moss_mask + 0.35 * n, 0.48, 1.75);
+@moss_tint = mix(vec3(0.055, 0.19, 0.038), vec3(0.20, 0.38, 0.078), clamp((1.0 - @sky_occlusion) * 0.55 + 0.45 * n, 0.0, 1.0));
+"""
+
+[nodes.moss_instances]
+op = "copy_to_points"
+inputs = ["moss_proto_a", "moss_proto_b", "moss_scatter_fields"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "moss_scale"
+color_attrib = "moss_tint"
+scale_range = [0.75, 1.40]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 18.0
+seed = "$eval(seed + 37)"
+
+# --- Ivy Leaf Cluster Prototypes (natural asymmetric layered ivy sprigs, rows=5 cols=3) ---
+[nodes.leaf_blade_raw]
+op = "grid"
+size = [0.054, 0.092]
+rows = 5
+cols = 3
+center = [0.0, 0.0, 0.046]
+
+[nodes.leaf_blade_bent]
+op = "attrib_expr"
+inputs = ["leaf_blade_raw"]
+domain = "point"
+expr = """
+let u = clamp(@P.z / 0.092, 0.0, 1.0);
+let width_profile = 0.18 + 0.92 * sin(u * 3.14159) * (1.18 - 0.36 * u);
+let arch = sin(u * 3.14159) * 0.022 - u * u * 0.016;
+let cup = abs(@P.x) * 0.30;
+@P = vec3(@P.x * width_profile, arch + cup, @P.z);
+@Cd = vec4(mix(vec3(0.50, 0.72, 0.38), vec3(0.86, 0.96, 0.64), u), 1.0);
+"""
+
+# Layered asymmetric 5-leaf botanical ivy spray (3 lower wider leaves + 2 upper offset smaller leaves)
+[nodes.leaf_tier_low]
+op = "transform"
+inputs = ["leaf_blade_bent"]
+rotate_deg = [-14.0, 0.0, 0.0]
+
+[nodes.leaf_low_3]
+op = "duplicate"
+inputs = ["leaf_tier_low"]
+count = 3
+radial_total_deg = 320.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.0, 0.0]
+
+[nodes.leaf_tier_high]
+op = "transform"
+inputs = ["leaf_blade_bent"]
+rotate_deg = [-42.0, 58.0, 12.0]
+translate = [0.0, 0.012, 0.0]
+uniform_scale = 0.76
+
+[nodes.leaf_high_2]
+op = "duplicate"
+inputs = ["leaf_tier_high"]
+count = 2
+radial_total_deg = 195.0
+radial_axis = [0.0, 1.0, 0.0]
+pivot = [0.0, 0.012, 0.0]
+
+[nodes.leaf_sprig_a]
+op = "merge"
+inputs = ["leaf_low_3", "leaf_high_2"]
+
+[nodes.leaf_proto_a_m0]
+op = "attrib_create"
+inputs = ["leaf_sprig_a"]
+domain = "primitive"
+name = "material"
+value = "foliage_cards"
+
+[nodes.leaf_proto_a_m1]
+op = "attrib_create"
+inputs = ["leaf_proto_a_m0"]
+domain = "primitive"
+name = "double_sided"
+value = true
+
+[nodes.leaf_proto_a]
+op = "attrib_create"
+inputs = ["leaf_proto_a_m1"]
+domain = "primitive"
+name = "roughness"
+value = 0.78
+
+# Second asymmetric 3-leaf trailing ivy shoot variant
+[nodes.leaf_shoot_a]
+op = "transform"
+inputs = ["leaf_blade_bent"]
+rotate_deg = [-28.0, 0.0, 8.0]
+uniform_scale = 0.84
+
+[nodes.leaf_shoot_b]
+op = "transform"
+inputs = ["leaf_blade_bent"]
+rotate_deg = [-12.0, 105.0, -10.0]
+translate = [0.0, 0.008, 0.02]
+uniform_scale = 0.72
+
+[nodes.leaf_shoot_c]
+op = "transform"
+inputs = ["leaf_blade_bent"]
+rotate_deg = [-46.0, -115.0, 6.0]
+translate = [0.0, 0.015, -0.01]
+uniform_scale = 0.64
+
+[nodes.leaf_sprig_b]
+op = "merge"
+inputs = ["leaf_shoot_a", "leaf_shoot_b", "leaf_shoot_c"]
+
+[nodes.leaf_proto_b_m0]
+op = "attrib_create"
+inputs = ["leaf_sprig_b"]
+domain = "primitive"
+name = "material"
+value = "foliage_cards"
+
+[nodes.leaf_proto_b_m1]
+op = "attrib_create"
+inputs = ["leaf_proto_b_m0"]
+domain = "primitive"
+name = "double_sided"
+value = true
+
+[nodes.leaf_proto_b]
+op = "attrib_create"
+inputs = ["leaf_proto_b_m1"]
+domain = "primitive"
+name = "roughness"
+value = 0.78
+
+# Isolate climbing vines WITH baked @ao before scattering ivy leaf clusters!
+[nodes.vines_only_shaded]
+op = "blast"
+inputs = ["monument_shaded"]
+domain = "point"
+expr = "@mat_id > 2.5"
+keep_selected = true
+
+[nodes.leaf_scatter_raw]
+op = "scatter"
+inputs = ["vines_only_shaded"]
+count = "$eval(vine_density + 110)"
+relax_iterations = 2
+seed = "$eval(seed + 53)"
+
+[nodes.leaf_scatter_filt]
+op = "blast"
+inputs = ["leaf_scatter_raw"]
+domain = "point"
+expr = "@P.y > 0.14"
+keep_selected = true
+
+[nodes.leaf_scatter_fields]
+op = "attrib_expr"
+inputs = ["leaf_scatter_filt"]
+domain = "point"
+expr = """
+let n = 0.5 + 0.5 * fbm(@P * 5.2 + vec3(3.7, 1.9, 6.4), 3, ${seed});
+@leaf_scale = clamp(0.65 + 0.58 * n + 0.22 * smoothstep(0.4, 2.4, @P.y), 0.56, 1.38);
+@leaf_tint = mix(vec3(0.052, 0.195, 0.042), vec3(0.21, 0.39, 0.088), clamp((1.0 - @ao) * 0.55 + 0.45 * n, 0.0, 1.0));
+"""
+
+[nodes.leaf_instances]
+op = "copy_to_points"
+inputs = ["leaf_proto_a", "leaf_proto_b", "leaf_scatter_fields"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "leaf_scale"
+color_attrib = "leaf_tint"
+scale_range = [0.75, 1.35]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 36.0
+seed = "$eval(seed + 71)"
+
+# ==============================================================================
+# FINAL HERO MONUMENT OUTPUT
+# ==============================================================================
+
+[nodes.overgrown_astrolabe_monument]
+op = "merge"
+inputs = ["monument_shaded", "moss_instances", "leaf_instances"]
+
+[output]
+target = "overgrown_astrolabe_monument"
+assertions = [
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.01 && bbox.min.y <= 0.01",
+  "bbox.max.y >= 3.0 && bbox.max.y <= 4.0",
+  "attrib.moss_mask.std_dev > 0.05",
+  "attrib.wear_mask.std_dev > 0.04",
+  "attrib.Cd.std_dev > 0.05",
+]

@@ -261,6 +261,23 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
                 return Ok(Val::Num(arr[idx] as f64));
             }
 
+            if parts.len() == 2 && (parts[0] == "uv" || parts[0] == "uv_stats") {
+                let uv = report.uv_stats.unwrap_or_default();
+                return match parts[1] {
+                    "has_uv" => Ok(Val::Bool(uv.has_uv)),
+                    "has_uv2" => Ok(Val::Bool(uv.has_uv2)),
+                    "island_count" => Ok(Val::Num(uv.island_count as f64)),
+                    "coverage" => Ok(Val::Num(uv.coverage)),
+                    "out_of_bounds_ratio" => Ok(Val::Num(uv.out_of_bounds_ratio)),
+                    "flipped_faces" => Ok(Val::Num(uv.flipped_faces as f64)),
+                    "texel_density_cv" => Ok(Val::Num(uv.texel_density_cv)),
+                    _ => Err(InspectError::UnknownMetric {
+                        expr: expr.to_string(),
+                        metric: path.to_string(),
+                    }),
+                };
+            }
+
             if parts.len() == 3 && parts[0] == "groups" {
                 let grp =
                     report

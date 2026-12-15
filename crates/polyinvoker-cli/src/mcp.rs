@@ -968,8 +968,9 @@ fn parse_render_options(args: &Value) -> Result<RenderOptions> {
         "cd_rgb" | "cd-rgb" => RenderColorMode::CdRgb,
         "cd_a" | "cd-a" => RenderColorMode::CdA,
         "normal" => RenderColorMode::Normal,
+        "uv_checker" | "uv-checker" => RenderColorMode::UvChecker,
         other => bail!(
-            "invalid color_mode '{other}' (expected 'material', 'cd_rgb', 'cd_a', or 'normal')"
+            "invalid color_mode '{other}' (expected 'material', 'cd_rgb', 'cd_a', 'normal', or 'uv_checker')"
         ),
     };
 
@@ -1193,7 +1194,7 @@ fn tool_definitions() -> Vec<Value> {
                     "render_path": { "type": "string", "description": "Optional 2x2 four-view PNG snapshot path inside --root." },
                     "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at export_path/render_path." },
                     "allow_failed_assertions": { "type": "boolean", "default": false, "description": "Keep isError=false even when assertions fail." },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"] },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"] },
                     "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
                     "focus_bounds": {
                         "type": "array",
@@ -1223,7 +1224,7 @@ fn tool_definitions() -> Vec<Value> {
                     "render_path": { "type": "string" },
                     "overwrite": { "type": "boolean", "default": false },
                     "allow_failed_assertions": { "type": "boolean", "default": false },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"] },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"] },
                     "focus_group": { "type": "string" },
                     "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 }
                 }
@@ -1258,7 +1259,7 @@ fn tool_definitions() -> Vec<Value> {
                     "params": { "type": "object", "description": "Optional top-level [params] overrides." },
                     "node": { "type": "string" },
                     "output_path": { "type": "string" },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal"], "default": "material" },
+                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"], "default": "material" },
                     "size": { "type": "integer", "default": 768 },
                     "focus_group": { "type": "string" },
                     "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 },
@@ -1574,10 +1575,22 @@ mod tests {
             serde_json::from_str(base_insp["content"][0]["text"].as_str().unwrap()).unwrap();
         assert!((base_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.0).abs() < 1e-4);
 
-        // 3. Inverted focus_bounds rejected
+        // 3. Inverted focus_bounds rejected & uv_checker color_mode parses cleanly
         assert!(
             parse_render_options(&json!({ "focus_bounds": [2.0, 0.0, 0.0, 1.0, 1.0, 1.0] }))
                 .is_err()
+        );
+        assert_eq!(
+            parse_render_options(&json!({ "color_mode": "uv_checker" }))
+                .unwrap()
+                .color_mode,
+            RenderColorMode::UvChecker
+        );
+        assert_eq!(
+            parse_render_options(&json!({ "color_mode": "uv-checker" }))
+                .unwrap()
+                .color_mode,
+            RenderColorMode::UvChecker
         );
 
         // 4. Multi-header RPC frame with Content-Type before Content-Length parses cleanly; mid-header EOF errors

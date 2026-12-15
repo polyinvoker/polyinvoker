@@ -829,3 +829,695 @@ fn bevel_width_attrib_with_zero_terminating_edges_and_segments_stays_watertight_
         "bevel with localized width_attrib should emit chamfer strips while staying watertight manifold"
     );
 }
+
+fn assert_strictly_clean_manifold(geo: &Geometry, label: &str) {
+    assert_watertight_2manifold(geo, label);
+    let pos = geo.positions();
+    let mut pt_corners: Vec<Vec<(u32, u32)>> = vec![Vec::new(); geo.point_count()];
+    for pi in 0..geo.prim_count() {
+        let pts = geo.topology.prim_points(pi);
+        let n = pts.len();
+        let mut newell = Vec3::ZERO;
+        for k in 0..n {
+            let u = pts[k];
+            let v = pts[(k + 1) % n];
+            let prev = pts[(k + n - 1) % n];
+            assert_ne!(u, v, "{label}: self-loop edge on prim {pi}");
+            pt_corners[u as usize].push((prev, v));
+            let pu = pos[u as usize];
+            let pv = pos[v as usize];
+            newell.x += (pu.y - pv.y) * (pu.z + pv.z);
+            newell.y += (pu.z - pv.z) * (pu.x + pv.x);
+            newell.z += (pu.x - pv.x) * (pu.y + pv.y);
+        }
+        assert!(
+            newell.length() > 1e-9,
+            "{label}: degenerate face {pi} with Newell double-area {}",
+            newell.length()
+        );
+    }
+    for (pt_idx, corners) in pt_corners.iter().enumerate() {
+        if corners.len() <= 1 {
+            continue;
+        }
+        let mut parent: Vec<usize> = (0..corners.len()).collect();
+        let find = |p: &mut [usize], mut x: usize| -> usize {
+            while p[x] != x {
+                p[x] = p[p[x]];
+                x = p[x];
+            }
+            x
+        };
+        let mut nbr_first = std::collections::BTreeMap::new();
+        for (i, &(a, b)) in corners.iter().enumerate() {
+            for nbr in [a, b] {
+                if let Some(&prev_i) = nbr_first.get(&nbr) {
+                    let ra = find(&mut parent, prev_i);
+                    let rb = find(&mut parent, i);
+                    parent[rb] = ra;
+                } else {
+                    nbr_first.insert(nbr, i);
+                }
+            }
+        }
+        let root0 = find(&mut parent, 0);
+        assert!(
+            (1..corners.len()).all(|i| find(&mut parent, i) == root0),
+            "{label}: non-manifold pinch vertex at point {pt_idx}"
+        );
+    }
+}
+
+fn assert_valid_uv_atlas(geo: &Geometry, uv_attr: &str, island_attr: &str, label: &str) {
+    use glam::Vec2;
+    use std::collections::BTreeMap;
+
+    geo.validate().unwrap();
+    let uvs = geo
+        .get_attrib(AttributeDomain::Vertex, uv_attr)
+        .unwrap_or_else(|| panic!("{label}: missing vertex attribute '{uv_attr}'"))
+        .as_vec2()
+        .unwrap();
+    let islands = geo
+        .get_attrib(AttributeDomain::Primitive, island_attr)
+        .unwrap_or_else(|| panic!("{label}: missing primitive attribute '{island_attr}'"))
+        .as_i32()
+        .unwrap();
+
+    let mut island_bounds: BTreeMap<i32, (Vec2, Vec2)> = BTreeMap::new();
+    let pos = geo.positions();
+
+    for (pi, &isl) in islands.iter().enumerate() {
+        if isl < 0 {
+            continue;
+        }
+        let range = geo.topology.prim_vertex_range(pi);
+        let pts = geo.topology.prim_points(pi);
+        let mut mn = Vec2::splat(f32::INFINITY);
+        let mut mx = Vec2::splat(f32::NEG_INFINITY);
+        for v in range.clone() {
+            let uv = uvs[v];
+            assert!(
+                uv.is_finite()
+                    && uv.x >= -1e-6
+                    && uv.x <= 1.0 + 1e-6
+                    && uv.y >= -1e-6
+                    && uv.y <= 1.0 + 1e-6,
+                "{label}: OOB UV {uv:?} on prim {pi} vertex {v}"
+            );
+            mn = mn.min(uv);
+            mx = mx.max(uv);
+        }
+        island_bounds
+            .entry(isl)
+            .and_modify(|(bmin, bmax)| {
+                *bmin = bmin.min(mn);
+                *bmax = bmax.max(mx);
+            })
+            .or_insert((mn, mx));
+
+        // Verify zero flipped UV faces.
+        let v0 = range.start;
+        let p0 = pos[pts[0] as usize];
+        let uv0 = uvs[v0];
+        for k in 1..(range.len() - 1) {
+            let p1 = pos[pts[k] as usize];
+            let p2 = pos[pts[k + 1] as usize];
+            let area3d_2 = (p1 - p0).cross(p2 - p0).length();
+            if area3d_2 > 1e-9 {
+                let uv1 = uvs[range.start + k];
+                let uv2 = uvs[range.start + k + 1];
+                let s2a = (uv1.x - uv0.x) * (uv2.y - uv0.y) - (uv1.y - uv0.y) * (uv2.x - uv0.x);
+                assert!(
+                    s2a > 0.0,
+                    "{label}: flipped or collapsed UV triangle on prim {pi} (signed_2a={s2a})"
+                );
+            }
+        }
+    }
+
+    assert!(
+        !island_bounds.is_empty(),
+        "{label}: expected at least one UV island"
+    );
+
+    // Verify strictly zero overlapping island bounding boxes.
+    let entries: Vec<(i32, Vec2, Vec2)> = island_bounds
+        .into_iter()
+        .map(|(id, (mn, mx))| (id, mn, mx))
+        .collect();
+    for i in 0..entries.len() {
+        for j in (i + 1)..entries.len() {
+            let (id_a, min_a, max_a) = entries[i];
+            let (id_b, min_b, max_b) = entries[j];
+            let overlap_x = min_a.x < max_b.x - 1e-5 && max_a.x > min_b.x + 1e-5;
+            let overlap_y = min_a.y < max_b.y - 1e-5 && max_a.y > min_b.y + 1e-5;
+            assert!(
+                !(overlap_x && overlap_y),
+                "{label}: overlapping UV island bboxes: island {id_a} ({min_a:?}..{max_a:?}) vs island {id_b} ({min_b:?}..{max_b:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn uv_unwrap_smart_project_conformal_uv2_and_split_by_material() {
+    use glam::Vec2;
+    use polyinvoker_geo::AttributeColumn;
+
+    // 1. Box SmartProject -> 6 clean non-overlapping islands inside [0, 1]^2, deterministic.
+    let bx = eval_box(&BoxParams {
+        size: [2.0, 1.0, 1.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let unwrapped_a = eval_uv_unwrap(&bx, &UvUnwrapParams::default()).unwrap();
+    let unwrapped_b = eval_uv_unwrap(&bx, &UvUnwrapParams::default()).unwrap();
+    assert_valid_uv_atlas(&unwrapped_a, "uv", "uv_island", "box_smart_project");
+    assert_eq!(
+        unwrapped_a
+            .get_attrib(AttributeDomain::Vertex, "uv")
+            .unwrap()
+            .as_vec2()
+            .unwrap(),
+        unwrapped_b
+            .get_attrib(AttributeDomain::Vertex, "uv")
+            .unwrap()
+            .as_vec2()
+            .unwrap(),
+        "uv_unwrap must be bit-identical across runs"
+    );
+    let box_islands: std::collections::BTreeSet<i32> = unwrapped_a
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .unwrap()
+        .as_i32()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(box_islands.len(), 6, "box should split into 6 UV islands");
+
+    // 2. Curved icosphere: both SmartProject and Conformal produce 0 OOB, 0 overlap, 0 flips.
+    let ico = eval_sphere(&SphereParams {
+        kind: SphereKind::Icosphere,
+        radius: 1.0,
+        subdivisions: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let ico_smart = eval_uv_unwrap(
+        &ico,
+        &UvUnwrapParams {
+            method: UvUnwrapMethod::SmartProject,
+            angle_limit_deg: 45.0,
+            max_chart_angle_deg: 65.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_valid_uv_atlas(&ico_smart, "uv", "uv_island", "ico_smart_project");
+
+    let ico_conf = eval_uv_unwrap(
+        &ico,
+        &UvUnwrapParams {
+            method: UvUnwrapMethod::Conformal,
+            angle_limit_deg: 45.0,
+            max_chart_angle_deg: 65.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_valid_uv_atlas(&ico_conf, "uv", "uv_island", "ico_conformal");
+
+    let uv_s = ico_smart
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let uv_c = ico_conf
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    assert!(
+        uv_s.iter()
+            .zip(uv_c.iter())
+            .any(|(a, b)| (*a - *b).length() > 1e-4),
+        "conformal relaxation should adjust interior vertices relative to smart_project"
+    );
+
+    // 3. target_attrib = "uv2" (lightmap TEXCOORD_1) preserves existing @uv untouched.
+    let with_uv1 = eval_uv_project(
+        &bx,
+        &UvProjectParams {
+            mode: UvProjectMode::Box,
+            scale: 2.5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let orig_uv1 = with_uv1
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap()
+        .to_vec();
+    let with_uv2 = eval_uv_unwrap(
+        &with_uv1,
+        &UvUnwrapParams {
+            target_attrib: "uv2".to_string(),
+            island_attrib: Some("lightmap_island".to_string()),
+            margin: 0.015,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        with_uv2
+            .get_attrib(AttributeDomain::Vertex, "uv")
+            .unwrap()
+            .as_vec2()
+            .unwrap(),
+        orig_uv1.as_slice(),
+        "writing uv2 must never clobber existing @uv"
+    );
+    assert_valid_uv_atlas(&with_uv2, "uv2", "lightmap_island", "box_uv2_lightmap");
+
+    // 4. split_by_material = true vs false on a coplanar 2-material grid.
+    let mut grid = eval_grid(&GridParams {
+        size: [2.0, 1.0],
+        rows: 2,
+        cols: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let mats: Vec<String> = (0..grid.prim_count())
+        .map(|pi| {
+            let pts = grid.topology.prim_points(pi);
+            let cx: f32 = pts
+                .iter()
+                .map(|&p| grid.positions()[p as usize].x)
+                .sum::<f32>()
+                / pts.len() as f32;
+            if cx < 0.0 {
+                "brick".to_string()
+            } else {
+                "plaster".to_string()
+            }
+        })
+        .collect();
+    grid.insert_attrib(
+        AttributeDomain::Primitive,
+        "material",
+        AttributeColumn::from_strings(mats),
+    )
+    .unwrap();
+
+    let split_mat = eval_uv_unwrap(
+        &grid,
+        &UvUnwrapParams {
+            split_by_material: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let split_ids: std::collections::BTreeSet<i32> = split_mat
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .unwrap()
+        .as_i32()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        split_ids.len(),
+        2,
+        "split_by_material=true must separate coplanar faces with different @material"
+    );
+    assert_valid_uv_atlas(&split_mat, "uv", "uv_island", "grid_split_by_material");
+
+    let merged_mat = eval_uv_unwrap(
+        &grid,
+        &UvUnwrapParams {
+            split_by_material: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let merged_ids: std::collections::BTreeSet<i32> = merged_mat
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .unwrap()
+        .as_i32()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        merged_ids.len(),
+        1,
+        "split_by_material=false should keep coplanar faces in a single UV island"
+    );
+
+    // 5. Group filter preserves existing UVs on unselected faces.
+    let mut grouped = eval_group_by_expr(
+        &bx,
+        &GroupByExprParams {
+            domain: AttributeDomain::Primitive,
+            group_name: "top".to_string(),
+            expr: "@N.y > 0.9".to_string(),
+        },
+    )
+    .unwrap();
+    let sentinel = Vec2::new(42.0, -7.0);
+    grouped
+        .insert_attrib(
+            AttributeDomain::Vertex,
+            "uv",
+            AttributeColumn::from_vec2(vec![sentinel; grouped.vertex_count()]),
+        )
+        .unwrap();
+    let partial = eval_uv_unwrap(
+        &grouped,
+        &UvUnwrapParams {
+            group: Some("top".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let top_mask = partial.get_group("top").unwrap().mask.as_ref();
+    let part_uvs = partial
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let part_isl = partial
+        .get_attrib(AttributeDomain::Primitive, "uv_island")
+        .unwrap()
+        .as_i32()
+        .unwrap();
+    for pi in 0..partial.prim_count() {
+        let range = partial.topology.prim_vertex_range(pi);
+        if top_mask[pi] {
+            assert_eq!(part_isl[pi], 0);
+            for v in range {
+                assert!(
+                    part_uvs[v].x >= 0.0
+                        && part_uvs[v].x <= 1.0
+                        && part_uvs[v].y >= 0.0
+                        && part_uvs[v].y <= 1.0
+                );
+            }
+        } else {
+            assert_eq!(part_isl[pi], -1);
+            for v in range {
+                assert_eq!(
+                    part_uvs[v], sentinel,
+                    "unselected face {pi} must keep pre-existing UV"
+                );
+            }
+        }
+    }
+
+    // 6. Aliases & strict parameter validation.
+    for alias in ["unwrap_uv", "auto_uv", "uv_atlas", "lightmap_uv"] {
+        let parsed: OperatorParams =
+            serde_json::from_value(serde_json::json!({ "op": alias })).unwrap();
+        assert_eq!(parsed.op_name(), "uv_unwrap");
+    }
+    assert!(
+        eval_uv_unwrap(
+            &bx,
+            &UvUnwrapParams {
+                angle_limit_deg: 2.0,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        eval_uv_unwrap(
+            &bx,
+            &UvUnwrapParams {
+                max_chart_angle_deg: 175.0,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        eval_uv_unwrap(
+            &bx,
+            &UvUnwrapParams {
+                margin: 0.25,
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        eval_uv_unwrap(
+            &bx,
+            &UvUnwrapParams {
+                target_attrib: "   ".to_string(),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn uv_project_cylindrical_and_spherical_unwrap_seams() {
+    // 1. Cylindrical UV projection around off-origin cylinder with seam unwrap.
+    let cyl = eval_cylinder(&CylinderParams {
+        radius: 0.4,
+        radius_top: Some(0.35),
+        height: 2.0,
+        center: [1.5, 2.0, -0.5],
+        segments: 24,
+        height_segments: 4,
+        caps: true,
+    })
+    .unwrap();
+    let cyl_uv = eval_uv_project(
+        &cyl,
+        &UvProjectParams {
+            mode: UvProjectMode::Cylindrical,
+            axis: [0.0, 1.0, 0.0],
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            group: None,
+        },
+    )
+    .unwrap();
+    cyl_uv.validate().unwrap();
+    let uvs = cyl_uv
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for pi in 0..cyl_uv.prim_count() {
+        let range = cyl_uv.topology.prim_vertex_range(pi);
+        let mut p_min_u = f32::INFINITY;
+        let mut p_max_u = f32::NEG_INFINITY;
+        for v in range.clone() {
+            assert!(uvs[v].is_finite());
+            p_min_u = p_min_u.min(uvs[v].x);
+            p_max_u = p_max_u.max(uvs[v].x);
+            min_v = min_v.min(uvs[v].y);
+            max_v = max_v.max(uvs[v].y);
+        }
+        // Check all side quads (exclude full 360-degree n-gon end caps).
+        if range.len() <= 4 {
+            assert!(
+                p_max_u - p_min_u < 0.25,
+                "cylindrical side polygon {pi} wrapped backwards across seam (u span = {})",
+                p_max_u - p_min_u
+            );
+        }
+    }
+    assert!(min_v <= 1e-4 && max_v >= 1.0 - 1e-4);
+
+    // Triangulated cylinder: every triangle on side walls (straddling seam) has narrow u span.
+    let cyl_tri = eval_triangulate(&cyl).unwrap();
+    let cyl_tri_uv = eval_uv_project(
+        &cyl_tri,
+        &UvProjectParams {
+            mode: UvProjectMode::Cylindrical,
+            axis: [0.0, 1.0, 0.0],
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            group: None,
+        },
+    )
+    .unwrap();
+    let tuvs = cyl_tri_uv
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    for pi in 0..cyl_tri_uv.prim_count() {
+        let range = cyl_tri_uv.topology.prim_vertex_range(pi);
+        let mut p_min_u = f32::INFINITY;
+        let mut p_max_u = f32::NEG_INFINITY;
+        let mut p_min_v = f32::INFINITY;
+        let mut p_max_v = f32::NEG_INFINITY;
+        for v in range {
+            assert!(tuvs[v].is_finite());
+            p_min_u = p_min_u.min(tuvs[v].x);
+            p_max_u = p_max_u.max(tuvs[v].x);
+            p_min_v = p_min_v.min(tuvs[v].y);
+            p_max_v = p_max_v.max(tuvs[v].y);
+        }
+        // Every side triangle (spanning vertical height) must never wrap backwards across u = 0 <-> 1.
+        if p_max_v - p_min_v > 1e-3 {
+            assert!(
+                p_max_u - p_min_u < 0.25,
+                "triangulated cylindrical side tri {pi} wrapped backwards across seam (u span = {})",
+                p_max_u - p_min_u
+            );
+        }
+    }
+
+    // 2. Spherical UV projection on off-origin icosphere with seam unwrap.
+    let sph = eval_sphere(&SphereParams {
+        kind: SphereKind::Icosphere,
+        radius: 0.75,
+        center: [-0.5, 1.25, 0.8],
+        subdivisions: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let sph_uv = eval_uv_project(
+        &sph,
+        &UvProjectParams {
+            mode: UvProjectMode::Spherical,
+            axis: [0.0, 1.0, 0.0],
+            scale: 1.0,
+            offset: [0.0, 0.0],
+            group: None,
+        },
+    )
+    .unwrap();
+    sph_uv.validate().unwrap();
+    let suvs = sph_uv
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    let mut s_min_v = f32::INFINITY;
+    let mut s_max_v = f32::NEG_INFINITY;
+    for pi in 0..sph_uv.prim_count() {
+        let range = sph_uv.topology.prim_vertex_range(pi);
+        let mut p_min_u = f32::INFINITY;
+        let mut p_max_u = f32::NEG_INFINITY;
+        for v in range {
+            assert!(suvs[v].is_finite());
+            p_min_u = p_min_u.min(suvs[v].x);
+            p_max_u = p_max_u.max(suvs[v].x);
+            s_min_v = s_min_v.min(suvs[v].y);
+            s_max_v = s_max_v.max(suvs[v].y);
+        }
+        assert!(
+            p_max_u - p_min_u < 0.45,
+            "spherical triangle {pi} wrapped backwards across seam (u span = {})",
+            p_max_u - p_min_u
+        );
+    }
+    assert!(s_min_v < 0.1 && s_max_v > 0.9);
+
+    // 3. Zero axis must be rejected for Cylindrical and Spherical.
+    for mode in [UvProjectMode::Cylindrical, UvProjectMode::Spherical] {
+        assert!(
+            eval_uv_project(
+                &cyl,
+                &UvProjectParams {
+                    mode,
+                    axis: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn clip_grazing_thin_tube_stays_watertight_manifold_zero_degenerate() {
+    // Swept thin vine tubes grazing the Y = 0 clip plane at shallow angles & near-tangent offsets.
+    for (idx, y_mid) in [0.015_f32, 0.0149, 0.01505, 0.010, 0.002]
+        .iter()
+        .enumerate()
+    {
+        let curve = eval_curve(&CurveParams {
+            mode: CurveMode::CatmullRom,
+            points: vec![
+                [-0.6, 0.18, 0.0],
+                [-0.2, *y_mid, 0.04],
+                [0.2, *y_mid - 0.003, -0.04],
+                [0.6, 0.22, 0.0],
+            ],
+            samples: 18,
+            ..Default::default()
+        })
+        .unwrap();
+        let tube = eval_sweep(
+            &curve,
+            None,
+            &SweepParams {
+                radius: 0.015,
+                sides: 7,
+                twist_deg: 160.0,
+                caps: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let clipped = eval_clip(
+            &tube,
+            &ClipParams {
+                origin: [0.0, 0.0, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                keep: ClipKeep::Front,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(clipped.prim_count() > 0);
+        assert_strictly_clean_manifold(&clipped, &format!("grazing_tube_{idx}"));
+    }
+
+    // Horizontal thin cylinder grazing Y = 0 at exact tangent radius.
+    let horiz_cyl = eval_transform(
+        &eval_cylinder(&CylinderParams {
+            radius: 0.02,
+            height: 1.0,
+            center: [0.0, 0.0, 0.0],
+            segments: 12,
+            height_segments: 3,
+            caps: true,
+            radius_top: None,
+        })
+        .unwrap(),
+        &TransformParams {
+            rotate_deg: [0.0, 0.0, 90.0],
+            translate: [0.0, 0.01995, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let clipped_cyl = eval_clip(
+        &horiz_cyl,
+        &ClipParams {
+            origin: [0.0, 0.0, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            keep: ClipKeep::Front,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_strictly_clean_manifold(&clipped_cyl, "grazing_horiz_cyl");
+}

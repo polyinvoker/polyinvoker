@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use glam::{Quat, Vec3, Vec4};
+use glam::{Quat, Vec2, Vec3, Vec4};
 use polyinvoker_geo::{
     AttributeColumn, AttributeDomain, Geometry, PrimKind, orient_from_normal_and_up,
 };
@@ -217,6 +217,18 @@ fn write_usd_mesh_subset(
     let pt_n = geo
         .get_attrib(AttributeDomain::Point, "N")
         .and_then(AttributeColumn::as_vec3);
+    let vtx_uv = geo
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .and_then(AttributeColumn::as_vec2);
+    let pt_uv = geo
+        .get_attrib(AttributeDomain::Point, "uv")
+        .and_then(AttributeColumn::as_vec2);
+    let vtx_uv2 = geo
+        .get_attrib(AttributeDomain::Vertex, "uv2")
+        .and_then(AttributeColumn::as_vec2);
+    let pt_uv2 = geo
+        .get_attrib(AttributeDomain::Point, "uv2")
+        .and_then(AttributeColumn::as_vec2);
     let pt_cd4 = geo
         .get_attrib(AttributeDomain::Point, "Cd")
         .and_then(AttributeColumn::as_vec4);
@@ -231,6 +243,8 @@ fn write_usd_mesh_subset(
     let mut face_counts: Vec<usize> = Vec::with_capacity(prim_indices.len());
     let mut face_indices: Vec<u32> = Vec::new();
     let mut face_varying_normals: Vec<Vec3> = Vec::new();
+    let mut face_varying_uv: Vec<Vec2> = Vec::new();
+    let mut face_varying_uv2: Vec<Vec2> = Vec::new();
 
     for &pi in prim_indices {
         let range = geo.topology.prim_vertex_range(pi);
@@ -249,6 +263,16 @@ fn write_usd_mesh_subset(
             face_indices.push(lpt);
             if let Some(vn) = vtx_n {
                 face_varying_normals.push(vn[v]);
+            }
+            if let Some(vuv) = vtx_uv {
+                face_varying_uv.push(vuv[v]);
+            } else if let Some(puv) = pt_uv {
+                face_varying_uv.push(puv[gpt as usize]);
+            }
+            if let Some(vuv2) = vtx_uv2 {
+                face_varying_uv2.push(vuv2[v]);
+            } else if let Some(puv2) = pt_uv2 {
+                face_varying_uv2.push(puv2[gpt as usize]);
             }
         }
     }
@@ -349,6 +373,34 @@ fn write_usd_mesh_subset(
             .collect();
         let _ = writeln!(out, "{inner}normal3f[] normals = [{}] (", n_csv.join(", "));
         let _ = writeln!(out, "{inner}    interpolation = \"vertex\"");
+        let _ = writeln!(out, "{inner})");
+    }
+
+    // UV channels (`primvars:st` for @uv, `primvars:st1` for @uv2)
+    if !face_varying_uv.is_empty() {
+        let st_csv: Vec<String> = face_varying_uv
+            .iter()
+            .map(|uv| format!("({:.5}, {:.5})", uv.x, uv.y))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{inner}texCoord2f[] primvars:st = [{}] (",
+            st_csv.join(", ")
+        );
+        let _ = writeln!(out, "{inner}    interpolation = \"faceVarying\"");
+        let _ = writeln!(out, "{inner})");
+    }
+    if !face_varying_uv2.is_empty() {
+        let st1_csv: Vec<String> = face_varying_uv2
+            .iter()
+            .map(|uv| format!("({:.5}, {:.5})", uv.x, uv.y))
+            .collect();
+        let _ = writeln!(
+            out,
+            "{inner}texCoord2f[] primvars:st1 = [{}] (",
+            st1_csv.join(", ")
+        );
+        let _ = writeln!(out, "{inner}    interpolation = \"faceVarying\"");
         let _ = writeln!(out, "{inner})");
     }
 

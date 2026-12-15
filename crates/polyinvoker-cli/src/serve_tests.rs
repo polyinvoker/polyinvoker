@@ -86,6 +86,8 @@ assertions = ["is_watertight == true", "is_manifold == true"]
     let html = std::str::from_utf8(&html_bytes).unwrap();
     assert!(html.contains("PolyInvoker Studio"));
     assert!(html.contains("Offline WebGL2"));
+    assert!(html.contains("data-shade=\"uv_checker\""));
+    assert!(html.contains("getUvCheckerCanvas"));
 
     // 2. Initial /api/state + /api/model.glb + /api/model.usda
     let (st, state_bytes) = http_request(srv.port, "GET", "/api/state", None);
@@ -94,6 +96,7 @@ assertions = ["is_watertight == true", "is_manifold == true"]
     assert_eq!(state_json["revision"], 1);
     assert_eq!(state_json["params"]["width"], 2.0);
     assert_eq!(state_json["report"]["assertions_passed"], true);
+    assert_eq!(state_json["report"]["uv_stats"]["has_uv"], true);
 
     let (st, glb_bytes) = http_request(srv.port, "GET", "/api/model.glb", None);
     assert_eq!(st, 200);

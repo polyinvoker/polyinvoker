@@ -7,11 +7,11 @@
 [![Rust](https://img.shields.io/badge/rust-1.90%2B-informational)](#30-second-quickstart)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#license)
 [![Pure Rust](https://img.shields.io/badge/FFI-Zero%20C%2FC%2B%2B%20Deps-orange)](docs/architecture.md)
-[![WASM](https://img.shields.io/badge/wasm32-791%20KiB%20gzip-blue)](examples/threejs/README.md)
+[![WASM](https://img.shields.io/badge/wasm32-821%20KiB%20gzip-blue)](examples/threejs/README.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
-PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kernel** (42 operators, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology checks, `attribute_stats` field distributions, `craft_hints`, progressive MCP schema discovery, and zero-GPU 4-view renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
+PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kernel** (43 operators — including pure-Rust `uv_unwrap` & `TEXCOORD_1` lightmap UVs, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology checks, `UvStats` / `uv.*` assertions, `attribute_stats` field distributions, `craft_hints`, progressive MCP schema discovery, and zero-GPU 4-view + `uv-checker` renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
 
 ---
 
@@ -34,6 +34,12 @@ PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kerne
 ![Before vs after: the same silhouette driven by AO, curvature and height masks](docs/images/smart_mask.webp)
 
 <sub>**Left:** raw blockout. **Right:** the same silhouette after occlusion, curvature, and height masks drive `extrude`, `bevel`, `sweep`, and instanced moss — no textures ([`smart_mask_shrine.toml`](examples/showcases/smart_mask_shrine.toml)).</sub>
+
+### Zero-Texture Sculpted Heroes
+
+![Zero-texture sculpted hero pair: weathered shrine lantern and overgrown astrolabe](docs/images/craft_heroes.webp)
+
+<sub>Pure-geometry, zero-texture hero assets built with PolyInvoker's 6-stage craft pipeline (watertight & manifold, `0` degenerate faces, `0` craft hints, `--target web`): **Left:** [`weathered_shrine_lantern.toml`](examples/showcases/weathered_shrine_lantern.toml) (`32,466` pts / `45,032` prims, `366` GPU instances across `5` prototypes, `9.35 ms` eval, `1.03 MiB` `.glb`, `11/11` assertions). **Right:** [`overgrown_astrolabe.toml`](examples/showcases/overgrown_astrolabe.toml) (`34,543` pts / `40,887` prims, `367` GPU instances across `4` prototypes, `10.55 ms` eval, `1.55 MiB` `.glb`, `10/10` assertions).</sub>
 
 ### Sim-Ready Colliders
 
@@ -81,9 +87,9 @@ Export any recipe or multi-variant scene pack with `--target web | godot | unity
 
 | Target | CLI / Pack Preset | Out-of-the-Box Capabilities | Thin Integration Package |
 | :--- | :--- | :--- | :--- |
-| **Web** *(Three.js, Babylon, R3F, PlayCanvas)* | `--target web` | Full `KHR_mesh_quantization` + binary `EXT_mesh_gpu_instancing` (`_COLOR_0`); **default static delivery** via `691 KiB` gz (`~14 ms`) shared `.glb` pack (`1.5×` smaller than 20 unique `.glb`s), **plus** zero-COOP/COEP 4-Worker WASM (`791 KiB` gz) for live `25–42 ms` parameter customizers & multi-layout worlds | [`examples/threejs/`](examples/threejs/README.md) (`polyinvoker-three.js` + `.d.ts` + Worker pool) |
-| **Godot 4** | `--target godot` | Native `.glb` + `KHR_mesh_quantization` + automatic **`-convcolonly`** convex physics colliders (zero-script `StaticBody3D` + `ConvexPolygonShape3D`) + `COLOR_0` & `MASK` foliage | [`integrations/godot/`](integrations/godot/README.md) (`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + Editor `.toml` tool) |
-| **Unity** *(URP / `glTFast`)* | `--target unity` | Native `glTFast` quantized meshes & `EXT_mesh_gpu_instancing` + **`UCX_`** convex collider convention + linear `COLOR_0` vertex colors | [`integrations/unity/`](integrations/unity/README.md) (`com.polyinvoker.unity` UPM: URP vertex-color/alpha-clip shader + auto `MeshCollider` + `.polyi`/`.toml` importer) |
+| **Web** *(Three.js, Babylon, R3F, PlayCanvas)* | `--target web` | Full `KHR_mesh_quantization` + `TEXCOORD_0`/`TEXCOORD_1` (`@uv2`) + binary `EXT_mesh_gpu_instancing` (`_COLOR_0`); **default static delivery** via `691 KiB` gz (`~14 ms`) shared `.glb` pack (`1.5×` smaller than 20 unique `.glb`s), **plus** zero-COOP/COEP 4-Worker WASM (`821 KiB` gz) for live `25–42 ms` parameter customizers & multi-layout worlds | [`examples/threejs/`](examples/threejs/README.md) (`polyinvoker-three.js` + `.d.ts` + Worker pool) |
+| **Godot 4** | `--target godot` | Native `.glb` + `KHR_mesh_quantization` + non-overlapping `TEXCOORD_1` (`@uv2`) lightmaps + automatic **`-convcolonly`** convex physics colliders (zero-script `StaticBody3D` + `ConvexPolygonShape3D`) + `COLOR_0` & `MASK` foliage | [`integrations/godot/`](integrations/godot/README.md) (`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + Editor `.toml` tool) |
+| **Unity** *(URP / `glTFast`)* | `--target unity` | Native `glTFast` quantized meshes, `TEXCOORD_1` (`@uv2`) lightmaps & `EXT_mesh_gpu_instancing` + **`UCX_`** convex collider convention + linear `COLOR_0` vertex colors | [`integrations/unity/`](integrations/unity/README.md) (`com.polyinvoker.unity` UPM: URP vertex-color/alpha-clip shader + auto `MeshCollider` + `.polyi`/`.toml` importer) |
 
 *(OpenUSD `.usda` with `PointInstancer` & `UsdPhysics.CollisionAPI` and `.obj` remain supported as standard interchange formats.)*
 
@@ -95,7 +101,7 @@ Export any recipe or multi-variant scene pack with `--target web | godot | unity
 | :--- | :--- | :--- |
 | **Author Once, Scale Variants Without `.glb` Bloat** | Declarative `[params]` + `$eval(...)` expressions + `polyi pack` `ContentHash` cross-variant deduplication + full `KHR_mesh_quantization` & `EXT_mesh_gpu_instancing` | Compile 20 archetypes (96 placed objects / 1,741 GPU instances) from 8 `.toml` recipes (`32.8 KiB`) into one `1.20 MiB` (`691 KiB` gz, `46` Draw Calls) `.glb` — **`1.5×` smaller** than 20 unique `.glb` exports (`1.79 MiB`) and **`6.1×` smaller** than 96 naive per-placement `.glb`s (`7.26 MiB`) — or run live in-browser edits (`25–42 ms`) via 4-Worker WASM. |
 | **Smart Geometric Masks** | Combine `attrib_occlusion` (`@ao`), `measure` (`@curvature`), ground proximity, and 3D noise to drive **`extrude` (`distance_attrib`/`inset_attrib`)**, **`bevel` (`width_attrib`)**, **`sweep` (`radius_attrib`/`twist_attrib`)**, **`copy_to_points` (`scale_attrib`/`color_attrib` → `_COLOR_0`)**, and `revolve` (`lathe`) | Turn sterile blockouts into weathered stone, fluted columns, hollow pottery, and instanced crevice moss — zero external textures required. |
-| **Quantitative AI-Agent Verification Loop** | `GeoReport` topology health (`is_watertight`, `is_manifold`, `floating_components`), **`attribute_stats`** (`min/max/mean/std_dev/zero_ratio`), quantitative `attrib.*` assertions, **`craft_hints`** (`degenerate_field`, `micro_floating_gap`, `unbeveled_sharp_box`), and 4-view PNGs | Agents calibrate field frequencies, mask thresholds, grounding, and topology quantitatively instead of guessing blindly from screenshots. |
+| **Quantitative AI-Agent Verification Loop** | `GeoReport` topology health (`is_watertight`, `is_manifold`, `floating_components`), **`UvStats` / `uv.*` assertions** (`coverage`, `out_of_bounds_ratio`, `flipped_faces`, `island_count`), **`attribute_stats`**, **`craft_hints`** (`degenerate_field`, `micro_floating_gap`, `unbeveled_sharp_box`), and 4-view + `uv-checker` PNGs | Agents calibrate field frequencies, UV packing quality, mask thresholds, grounding, and topology quantitatively instead of guessing blindly from screenshots. |
 | **100% Pure Rust & Native == WASM Parity** | `manifold-rust`, `parry3d`, `meshopt-pure` (desktop), `glam` (`libm` + `scalar-math`), `libm`, `sha2` | Zero C/C++ compiler, CMake, Blender, or Python setup; compiles cleanly to native binaries and `wasm32-unknown-unknown` with **`20/20` bit-exact `ContentHash` parity** across native CLI and WebAssembly. |
 | **4-Domain SoA CoW Geometry + Incremental DAG** | `Point`, `Vertex`, `Primitive`, `Detail` columns in `Arc<Vec<T>>` + bounded LRU SHA-256 cache (`512 MiB` / `1024` entries) | O(1) structural clones; tweaking downstream params or materials in `mcp` / `serve` / WASM skips unchanged upstream nodes in milliseconds. |
 
@@ -128,8 +134,8 @@ polyi pack examples/threejs/courtyard/ruined_courtyard.pack.toml --target web --
 
 # Inspect quantitative attribute_stats, craft_hints, and progressive operator schemas
 polyi inspect examples/showcases/smart_mask_shrine.toml --sample 4
-polyi schema list                        # Compact directory of all 42 operators
-polyi schema operators --op revolve      # Focused JSON Schema for a single operator or alias
+polyi schema list                        # Compact directory of all 43 operators
+polyi schema operators --op uv_unwrap    # Focused JSON Schema for a single operator or alias
 ```
 
 ---
@@ -138,7 +144,7 @@ polyi schema operators --op revolve      # Focused JSON Schema for a single oper
 
 PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio (`polyinvoker mcp --root <DIR>`) and an official Agent Skill in [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md):
 
-- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 42 operators and aliases.
+- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 43 operators and aliases.
 - `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions).
 - `inspect_node` / `render_sheet` / `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — Structured `GeoReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), 4-view PNGs, and sandboxed exports.
 
@@ -158,16 +164,16 @@ PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio 
 ## Repository Structure
 
 - [`crates/polyinvoker-geo`](crates/polyinvoker-geo) — 4-domain SoA CoW `Geometry` kernel & CSR topology.
-- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 42 procedural operators (including `revolve` & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
+- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 43 procedural operators (including pure-Rust `uv_unwrap`, `revolve`, & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
 - [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR parser, `[params]` + `$eval(...)` expressions, `subgraph` expansion, & LRU cache ([spec](docs/graph-ir.md)).
-- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — Manifold/watertight checks, `attribute_stats`, `craft_hints`, `attrib.*` assertions, & 4-view software renderer.
-- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF importer, quantized/GPU-instanced `.glb` + `polyi pack` compiler, `--target web|godot|unity` presets, `.obj`, & `.usda`.
-- [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — Zero-glue pure-Rust `wasm32-unknown-unknown` runtime (`791 KiB` gzip-9, bit-exact `ContentHash` parity with native CLI).
+- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — Manifold/watertight checks, `UvStats` (`uv.*` assertions), `attribute_stats`, `craft_hints`, `attrib.*` assertions, & 4-view + `uv-checker` software renderer.
+- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF importer, quantized/GPU-instanced `.glb` (`TEXCOORD_0` + `TEXCOORD_1` `@uv2`) + `polyi pack` compiler, `--target web|godot|unity` presets, `.obj`, & `.usda` (`primvars:st` / `primvars:st1`).
+- [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — Zero-glue pure-Rust `wasm32-unknown-unknown` runtime (`821 KiB` gzip-9, bit-exact `ContentHash` parity with native CLI).
 - [`crates/polyinvoker-cli`](crates/polyinvoker-cli) — Native `polyinvoker` / `polyi` CLI, `pack` compiler, local `serve` studio, and sandboxed MCP server.
 - [`examples/threejs`](examples/threejs/README.md) — Reusable ES Module + `.d.ts` Three.js library, 4-Worker streaming WASM pool, and 96-object Courtyard demo.
 - [`integrations/godot`](integrations/godot/README.md) — Godot 4 addon (`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + `.toml` editor compiler).
 - [`integrations/unity`](integrations/unity/README.md) — Unity UPM package (`com.polyinvoker.unity`: URP vertex-color/alpha-clip shader, `UCX_` convex `MeshCollider` postprocessor, `.polyi`/`.toml` importer).
-- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — Starter kits, revolved ruins kit, smart-mask shrine showcase, and overgrown ruins.
+- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — Starter kits, zero-texture sculpted heroes (`overgrown_astrolabe.toml`, `weathered_shrine_lantern.toml`), revolved ruins kit, smart-mask shrine showcase, and overgrown ruins.
 - [`skills/polyinvoker`](skills/polyinvoker/SKILL.md) · [`docs/architecture.md`](docs/architecture.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
 ---
@@ -184,4 +190,4 @@ PolyInvoker stands on the shoulders of several trailblazing ecosystems:
 
 Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-*Houdini, Blender, and Sculta are trademarks or product names of their respective owners. PolyInvoker is an independent open-source project and is not affiliated with or endorsed by SideFX, Blender Foundation, or Sculta.*
+*Houdini, Blender, Sculta, Unity, Godot, Three.js, Babylon.js, OpenUSD, and all other product names mentioned are trademarks or product names of their respective owners. PolyInvoker is an independent open-source project and is not affiliated with or endorsed by any of them.*

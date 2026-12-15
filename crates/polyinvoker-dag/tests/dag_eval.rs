@@ -652,3 +652,50 @@ target = "b"
 "#;
     assert!(GraphIr::from_toml_str(bad_attr).is_err());
 }
+
+#[test]
+fn param_eval_int_truncates_toward_zero_for_integer_and_scalar_fields() {
+    let toml_src = r#"
+[params]
+span = 2.9
+neg_offset = -2.7
+
+[nodes.unit]
+op = "box"
+size = [1.0, 1.0, 1.0]
+center = ["$eval(int(neg_offset))", 0.5, 0.0]
+
+[nodes.copies]
+op = "duplicate"
+inputs = ["unit"]
+count = "$eval(int(span * 2.0))"
+translate = [2.0, 0.0, 0.0]
+
+[output]
+target = "copies"
+"#;
+    let mut ir = GraphIr::from_toml_str(toml_src).unwrap();
+    let engine = DagEngine::new();
+    let out1 = engine.eval_graph(&ir).unwrap();
+    // int(2.9 * 2.0) = int(5.8) = 5 boxes -> 5 * 6 = 30 quads
+    assert_eq!(out1.report.counts.primitives, 30);
+    // int(-2.7) = -2.0 (truncated toward zero, NOT -3.0); first box spans [-2.5, -1.5]
+    let b1 = out1.report.bounds.unwrap();
+    assert!((b1.min[0] - (-2.5)).abs() < 1e-4, "min.x={}", b1.min[0]);
+
+    let mut overrides = BTreeMap::new();
+    overrides.insert("span".to_string(), serde_json::json!(1.6));
+    overrides.insert("neg_offset".to_string(), serde_json::json!(-0.9));
+    ir.set_params(&overrides).unwrap();
+    let out2 = engine.eval_graph(&ir).unwrap();
+    // int(1.6 * 2.0) = int(3.2) = 3 boxes -> 18 quads; int(-0.9) = 0.0 -> min.x = -0.5
+    assert_eq!(out2.report.counts.primitives, 18);
+    let b2 = out2.report.bounds.unwrap();
+    assert!((b2.min[0] - (-0.5)).abs() < 1e-4, "min.x={}", b2.min[0]);
+
+    // GeoReport always serializes `craft_hints` (even when empty) to avoid JSON ambiguity
+    let mut empty_hints_rep = out2.report.clone();
+    empty_hints_rep.craft_hints.clear();
+    let rep_json = serde_json::to_value(&empty_hints_rep).unwrap();
+    assert_eq!(rep_json.get("craft_hints"), Some(&serde_json::json!([])));
+}

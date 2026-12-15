@@ -1,0 +1,1571 @@
+# ==============================================================================
+# Showcase: Weathered Stone Shrine Lantern & Brazier
+#
+# Pure-geometry multi-stage pipeline for zero-texture @Cd rendering:
+#   1. Primary -> Secondary -> Tertiary silhouette hierarchy
+#      - Stepped ashlar plinth with staggered relief blocks & rugged corner chip
+#      - Carved 8-petal lotus base collar & upper platform (revolve + radial relief)
+#      - Recessed waist pedestal with framed relief panels, belt molding & corner ribs
+#      - Pierced 4-way arched firebox with corner pilasters, projecting sills/lintels,
+#        lattice mullions with diamond medallions, bronze brazier & @emissive flame
+#      - Stepped under-eave corbel brackets, sweeping tiered octagonal pagoda canopy
+#        with fluted tile courses, upturned hip scrolls, eave chip & lotus-jewel finial
+#   2. Individual-face masonry/panel split (extrude) + field-driven 2-segment bevel
+#   3. Non-destructive stone chipping (clip with roughness_style="ridge") & erosion
+#   4. Subdivide-before-color 3-frequency @Cd (ground-context @ao, waterline dampness,
+#      soot & rain streaks, granite block variation, moss/lichen, @curvature highlights)
+#   5. Ground-contact & crevice GPU-instanced moss cushions + perimeter pebbles
+#      (copy_to_points with pack_instances=true, color_attrib)
+#
+# Usage:
+#   polyi eval examples/showcases/weathered_shrine_lantern.toml --target web \
+#     --out out/weathered_shrine_lantern.glb --render out/weathered_shrine_lantern.png
+# ==============================================================================
+
+[params]
+seed = 42
+height = 2.65
+base_radius = 0.68
+window_ratio = 0.62
+moss_amount = 0.72
+eave_flare = 1.0
+damage_amount = 0.55
+
+# ==============================================================================
+# STAGE 1 & 2: PRIMARY -> SECONDARY -> TERTIARY SILHOUETTE + MASONRY SPLIT
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1A. Stepped Ashlar Plinth (Y = 0.00 -> 0.172 * height)
+# ------------------------------------------------------------------------------
+
+[nodes.plinth_lower_raw]
+op = "box"
+size = ["$eval(base_radius * 2.0)", "$eval(height * 0.095)", "$eval(base_radius * 2.0)"]
+center = [0.0, "$eval(height * 0.0475)", 0.0]
+divisions = [8, 2, 8]
+
+[nodes.plinth_lower_sides]
+op = "group_by_expr"
+inputs = ["plinth_lower_raw"]
+domain = "primitive"
+group_name = "plinth_masonry"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.plinth_lower_relief]
+op = "attrib_expr"
+inputs = ["plinth_lower_sides"]
+domain = "primitive"
+expr = """
+  float row = floor(@P.y * 8.0);
+  float stagger = 0.5 + 0.5 * sin((@P.x + @P.z) * 5.6 + row * 1.57);
+  float n = 0.5 + 0.5 * fbm(@P * 3.4 + vec3(1.7, 2.3, 4.9), 3, ${seed});
+  @relief_mask = clamp((0.30 + 0.70 * n) * (0.56 + 0.44 * stagger), 0.14, 1.0);
+"""
+
+[nodes.plinth_lower_blocks]
+op = "extrude"
+inputs = ["plinth_lower_relief"]
+group = "plinth_masonry"
+mode = "face_normal"
+distance = 0.028
+distance_attrib = "relief_mask"
+inset = 0.012
+inset_attrib = "relief_mask"
+divisions = 1
+individual_faces = true
+
+[nodes.plinth_lower_wear]
+op = "attrib_expr"
+inputs = ["plinth_lower_blocks"]
+domain = "point"
+expr = """
+  float rim = smoothstep(0.06, 0.22, @P.y);
+  float corner = smoothstep(0.45, 0.96, length(vec2(@P.x, @P.z)));
+  float n = 0.5 + 0.5 * fbm(@P * 3.1 + vec3(4.2, 1.3, 2.8), 3, ${seed});
+  @edge_wear = clamp((0.18 + 0.82 * rim) * (0.35 + 0.65 * corner) * (0.50 + 0.75 * n), 0.08, 1.0);
+"""
+
+[nodes.plinth_lower_bevel]
+op = "bevel"
+inputs = ["plinth_lower_wear"]
+width = 0.015
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 36.0
+
+# Rugged crystalline fracture chip on front-right upper plinth shoulder (keeps ground base intact!)
+[nodes.plinth_lower_chipped]
+op = "clip"
+inputs = ["plinth_lower_bevel"]
+origin = [
+  "$eval(base_radius * (1.02 - 0.14 * damage_amount))",
+  "$eval(height * (0.088 - 0.012 * damage_amount))",
+  "$eval(base_radius * (1.02 - 0.14 * damage_amount))"
+]
+normal = [0.56, 0.62, 0.55]
+keep = "back"
+roughness_amplitude = "$eval(0.028 + 0.028 * damage_amount)"
+roughness_frequency = 13.0
+roughness_style = "ridge"
+roughness_detail = 3
+seed = "$eval(seed + 11)"
+cut_material = "stone_fracture"
+
+# Upper stepped plinth tier
+[nodes.plinth_upper_raw]
+op = "box"
+size = ["$eval(base_radius * 1.54)", "$eval(height * 0.086)", "$eval(base_radius * 1.54)"]
+center = [0.0, "$eval(height * 0.131)", 0.0]
+divisions = [6, 2, 6]
+
+[nodes.plinth_upper_sides]
+op = "group_by_expr"
+inputs = ["plinth_upper_raw"]
+domain = "primitive"
+group_name = "upper_masonry"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.plinth_upper_relief]
+op = "attrib_expr"
+inputs = ["plinth_upper_sides"]
+domain = "primitive"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 4.2 + vec3(6.1, 1.8, 3.3), 3, ${seed});
+  @relief_mask = clamp(0.26 + 0.74 * n, 0.15, 1.0);
+"""
+
+[nodes.plinth_upper_blocks]
+op = "extrude"
+inputs = ["plinth_upper_relief"]
+group = "upper_masonry"
+mode = "face_normal"
+distance = 0.022
+distance_attrib = "relief_mask"
+inset = 0.010
+inset_attrib = "relief_mask"
+divisions = 1
+individual_faces = true
+
+[nodes.plinth_upper_wear]
+op = "attrib_expr"
+inputs = ["plinth_upper_blocks"]
+domain = "point"
+expr = """
+  float rim = smoothstep(0.28, 0.44, @P.y);
+  float n = 0.5 + 0.5 * fbm(@P * 3.5 + vec3(2.9, 5.1, 1.7), 3, ${seed});
+  @edge_wear = clamp((0.25 + 0.75 * rim) * (0.45 + 0.75 * n), 0.12, 1.0);
+"""
+
+[nodes.plinth_upper_bevel]
+op = "bevel"
+inputs = ["plinth_upper_wear"]
+width = 0.014
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 36.0
+
+# Deeply carved 8-petal lotus base collar (revolve + crisp radial lotus-petal relief!)
+[nodes.base_lotus_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 22
+points = [
+  [0.0, "$eval(height * 0.166)", 0.0],
+  ["$eval(base_radius * 0.66)", "$eval(height * 0.166)", 0.0],
+  ["$eval(base_radius * 0.71)", "$eval(height * 0.184)", 0.0],
+  ["$eval(base_radius * 0.63)", "$eval(height * 0.208)", 0.0],
+  ["$eval(base_radius * 0.52)", "$eval(height * 0.232)", 0.0],
+  ["$eval(base_radius * 0.45)", "$eval(height * 0.244)", 0.0],
+  [0.0, "$eval(height * 0.244)", 0.0],
+]
+
+[nodes.base_lotus_rev]
+op = "revolve"
+inputs = ["base_lotus_profile"]
+segments = 40
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 40.0
+material = "weathered_stone"
+
+[nodes.base_lotus_norm]
+op = "attrib_promote"
+inputs = ["base_lotus_rev"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+[nodes.base_lotus]
+op = "attrib_expr"
+inputs = ["base_lotus_norm"]
+domain = "point"
+expr = """
+  float r = length(vec2(@P.x, @P.z));
+  float ang = atan2(@P.z, @P.x);
+  float band = smoothstep(${height} * 0.170, ${height} * 0.192, @P.y)
+             * (1.0 - smoothstep(${height} * 0.224, ${height} * 0.242, @P.y));
+  float petal_a = pow(abs(sin(ang * 4.0 + 0.3927)), 0.55);
+  float petal_b = pow(abs(sin(ang * 4.0 + 1.9635)), 0.55) * 0.58;
+  float lobe = max(petal_a, petal_b) - 0.36;
+  float radial = smoothstep(0.08, 0.28, r);
+  @P = @P + vec3(@N.x, @N.y * 0.35, @N.z) * (lobe * 0.036 * band * radial);
+"""
+
+# ------------------------------------------------------------------------------
+# 1B. Recessed Waist Pedestal / Shaft (Y = 0.236 * height -> 0.495 * height)
+# ------------------------------------------------------------------------------
+
+[nodes.shaft_raw]
+op = "box"
+size = ["$eval(base_radius * 0.76)", "$eval(height * 0.264)", "$eval(base_radius * 0.76)"]
+center = [0.0, "$eval(height * 0.366)", 0.0]
+divisions = [3, 5, 3]
+
+[nodes.shaft_side_grp]
+op = "group_by_expr"
+inputs = ["shaft_raw"]
+domain = "primitive"
+group_name = "shaft_sides"
+expr = "abs(@N.y) < 0.5"
+
+# Outer frame stiles & top/bottom rails extrude proud; central waist panels stay deeply recessed
+[nodes.shaft_panel_field]
+op = "attrib_expr"
+inputs = ["shaft_side_grp"]
+domain = "primitive"
+expr = """
+  float y_rel = (@P.y - ${height} * 0.366) / (${height} * 0.132);
+  float tang = min(abs(@P.x), abs(@P.z)) / (${base_radius} * 0.38);
+  float is_center_y = 1.0 - smoothstep(0.55, 0.72, abs(y_rel));
+  float is_center_x = 1.0 - smoothstep(0.30, 0.48, tang);
+  float is_recess = is_center_y * is_center_x;
+  float n = 0.5 + 0.5 * fbm(@P * 4.5 + vec3(3.1, 7.2, 2.4), 3, ${seed});
+  @panel_dist = clamp(mix(0.92 + 0.16 * n, 0.10 + 0.10 * n, is_recess), 0.08, 1.0);
+  @panel_inset = clamp(mix(0.30, 0.94, is_recess), 0.20, 1.0);
+"""
+
+[nodes.shaft_panels]
+op = "extrude"
+inputs = ["shaft_panel_field"]
+group = "shaft_sides"
+mode = "face_normal"
+distance = 0.042
+distance_attrib = "panel_dist"
+inset = 0.017
+inset_attrib = "panel_inset"
+divisions = 1
+individual_faces = true
+
+[nodes.shaft_wear]
+op = "attrib_expr"
+inputs = ["shaft_panels"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 4.0 + vec3(1.1, 4.4, 7.7), 3, ${seed});
+  @edge_wear = clamp(0.40 + 0.60 * n, 0.18, 1.0);
+"""
+
+[nodes.shaft_bevel]
+op = "bevel"
+inputs = ["shaft_wear"]
+width = 0.013
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 36.0
+
+# Subdivide shaft cleanly (0 booleans, pure quad/bevel) for crisp @Cd on waist panels
+[nodes.shaft_subdiv]
+op = "subdivide"
+inputs = ["shaft_bevel"]
+mode = "linear"
+iterations = 1
+
+# Secondary waist belt molding ring
+[nodes.shaft_belt_raw]
+op = "box"
+size = ["$eval(base_radius * 0.98)", "$eval(height * 0.032)", "$eval(base_radius * 0.98)"]
+center = [0.0, "$eval(height * 0.366)", 0.0]
+divisions = [6, 1, 6]
+
+[nodes.shaft_belt]
+op = "bevel"
+inputs = ["shaft_belt_raw"]
+width = 0.015
+segments = 2
+angle_threshold_deg = 35.0
+
+# Secondary carved corner colonnette ribs on the 4 corners of the waist shaft
+[nodes.shaft_rib_raw]
+op = "cylinder"
+radius = 0.034
+radius_top = 0.029
+height = "$eval(height * 0.244)"
+segments = 12
+
+[nodes.shaft_rib_placed]
+op = "transform"
+inputs = ["shaft_rib_raw"]
+translate = ["$eval(base_radius * 0.41)", "$eval(height * 0.366)", "$eval(base_radius * 0.41)"]
+
+[nodes.shaft_ribs]
+op = "duplicate"
+inputs = ["shaft_rib_placed"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+
+# ------------------------------------------------------------------------------
+# 1C. Deeply Carved 8-Petal Lotus Platform (Chudai) & Hearth Slab
+# ------------------------------------------------------------------------------
+
+[nodes.chudai_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 24
+points = [
+  [0.0, "$eval(height * 0.484)", 0.0],
+  ["$eval(base_radius * 0.44)", "$eval(height * 0.484)", 0.0],
+  ["$eval(base_radius * 0.49)", "$eval(height * 0.502)", 0.0],
+  ["$eval(base_radius * 0.66)", "$eval(height * 0.526)", 0.0],
+  ["$eval(base_radius * 0.85)", "$eval(height * 0.550)", 0.0],
+  ["$eval(base_radius * 0.89)", "$eval(height * 0.566)", 0.0],
+  ["$eval(base_radius * 0.80)", "$eval(height * 0.578)", 0.0],
+  [0.0, "$eval(height * 0.578)", 0.0],
+]
+
+[nodes.chudai_rev]
+op = "revolve"
+inputs = ["chudai_profile"]
+segments = 40
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 40.0
+material = "weathered_stone"
+
+[nodes.chudai_norm]
+op = "attrib_promote"
+inputs = ["chudai_rev"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+[nodes.chudai_revolve]
+op = "attrib_expr"
+inputs = ["chudai_norm"]
+domain = "point"
+expr = """
+  float r = length(vec2(@P.x, @P.z));
+  float ang = atan2(@P.z, @P.x);
+  float band = smoothstep(${height} * 0.492, ${height} * 0.514, @P.y)
+             * (1.0 - smoothstep(${height} * 0.556, ${height} * 0.574, @P.y));
+  float petal_a = pow(abs(sin(ang * 4.0 + 0.3927)), 0.52);
+  float petal_b = pow(abs(sin(ang * 4.0 + 1.9635)), 0.52) * 0.58;
+  float lobe = max(petal_a, petal_b) - 0.35;
+  float radial = smoothstep(0.12, 0.36, r);
+  @P = @P + vec3(@N.x, @N.y * 0.35, @N.z) * (lobe * 0.042 * band * radial);
+"""
+
+# Beveled hearth platform slab sitting atop the lotus chudai
+[nodes.hearth_slab_raw]
+op = "box"
+size = ["$eval(base_radius * 1.48)", "$eval(height * 0.044)", "$eval(base_radius * 1.48)"]
+center = [0.0, "$eval(height * 0.574)", 0.0]
+divisions = [6, 2, 6]
+
+[nodes.hearth_slab_sides]
+op = "group_by_expr"
+inputs = ["hearth_slab_raw"]
+domain = "primitive"
+group_name = "hearth_sides"
+expr = "abs(@N.y) < 0.5"
+
+[nodes.hearth_slab_relief]
+op = "attrib_expr"
+inputs = ["hearth_slab_sides"]
+domain = "primitive"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 5.0 + vec3(8.2, 2.1, 3.9), 3, ${seed});
+  @relief_mask = clamp(0.35 + 0.65 * n, 0.2, 1.0);
+"""
+
+[nodes.hearth_slab_ext]
+op = "extrude"
+inputs = ["hearth_slab_relief"]
+group = "hearth_sides"
+mode = "face_normal"
+distance = 0.015
+distance_attrib = "relief_mask"
+inset = 0.008
+inset_attrib = "relief_mask"
+divisions = 1
+individual_faces = true
+
+[nodes.hearth_slab_wear]
+op = "attrib_expr"
+inputs = ["hearth_slab_ext"]
+domain = "point"
+expr = """
+  float corner = smoothstep(0.40, 0.88, length(vec2(@P.x, @P.z)));
+  float n = 0.5 + 0.5 * fbm(@P * 4.2 + vec3(5.3, 1.4, 6.2), 3, ${seed});
+  @edge_wear = clamp((0.30 + 0.70 * corner) * (0.45 + 0.75 * n), 0.14, 1.0);
+"""
+
+[nodes.hearth_slab_bevel]
+op = "bevel"
+inputs = ["hearth_slab_wear"]
+width = 0.016
+width_attrib = "edge_wear"
+segments = 2
+angle_threshold_deg = 36.0
+
+# Subtle asymmetric weathered chip on front-left hearth corner
+[nodes.hearth_slab_chipped]
+op = "clip"
+inputs = ["hearth_slab_bevel"]
+origin = [
+  "$eval(-base_radius * (0.76 - 0.11 * damage_amount))",
+  "$eval(height * 0.580)",
+  "$eval(base_radius * (0.76 - 0.11 * damage_amount))"
+]
+normal = [-0.62, 0.48, 0.62]
+keep = "back"
+roughness_amplitude = "$eval(0.018 + 0.020 * damage_amount)"
+roughness_frequency = 12.0
+roughness_style = "ridge"
+roughness_detail = 3
+seed = "$eval(seed + 17)"
+cut_material = "stone_fracture"
+
+# ------------------------------------------------------------------------------
+# 1D. Pierced Lantern Firebox (Hibukuro) + Pilasters + Mullions + Medallions
+#     (Y = 0.588 * height -> 0.778 * height)
+# ------------------------------------------------------------------------------
+
+[nodes.firebox_outer_raw]
+op = "box"
+size = ["$eval(base_radius * 1.04)", "$eval(height * 0.194)", "$eval(base_radius * 1.04)"]
+center = [0.0, "$eval(height * 0.684)", 0.0]
+divisions = [6, 6, 6]
+
+[nodes.firebox_outer_bevel]
+op = "bevel"
+inputs = ["firebox_outer_raw"]
+width = 0.020
+segments = 2
+angle_threshold_deg = 35.0
+
+# Arched window cutters along X and Z axes (driven by window_ratio)
+[nodes.win_box_x]
+op = "box"
+size = ["$eval(base_radius * 1.40)", "$eval(height * 0.128 * window_ratio)", "$eval(base_radius * 0.68 * window_ratio)"]
+center = [0.0, "$eval(height * (0.674 - 0.008 * window_ratio))", 0.0]
+divisions = [1, 1, 1]
+
+[nodes.win_arch_x_raw]
+op = "cylinder"
+radius = "$eval(base_radius * 0.34 * window_ratio)"
+radius_top = "$eval(base_radius * 0.34 * window_ratio)"
+height = "$eval(base_radius * 1.40)"
+segments = 20
+
+[nodes.win_arch_x]
+op = "transform"
+inputs = ["win_arch_x_raw"]
+rotate_deg = [0.0, 0.0, 90.0]
+translate = [0.0, "$eval(height * (0.674 + 0.054 * window_ratio))", 0.0]
+
+[nodes.win_cutter_x]
+op = "boolean"
+inputs = ["win_box_x", "win_arch_x"]
+mode = "union"
+
+[nodes.win_cutter_z]
+op = "transform"
+inputs = ["win_cutter_x"]
+rotate_deg = [0.0, 90.0, 0.0]
+
+[nodes.firebox_cavity]
+op = "cylinder"
+radius = "$eval(base_radius * 0.39)"
+radius_top = "$eval(base_radius * 0.39)"
+height = "$eval(height * 0.168)"
+segments = 20
+
+[nodes.firebox_cavity_pos]
+op = "transform"
+inputs = ["firebox_cavity"]
+translate = [0.0, "$eval(height * 0.684)", 0.0]
+
+[nodes.firebox_cutters]
+op = "boolean"
+inputs = ["win_cutter_x", "win_cutter_z", "firebox_cavity_pos"]
+mode = "union"
+
+[nodes.firebox_pierced]
+op = "boolean"
+inputs = ["firebox_outer_bevel", "firebox_cutters"]
+mode = "subtract"
+crease_angle_deg = 38.0
+cut_material = "weathered_stone"
+
+# Secondary Framing: Firebox corner pilasters
+[nodes.fb_pilaster_raw]
+op = "box"
+size = [0.072, "$eval(height * 0.184)", 0.072]
+center = ["$eval(base_radius * 0.505)", "$eval(height * 0.684)", "$eval(base_radius * 0.505)"]
+divisions = [2, 5, 2]
+
+[nodes.fb_pilaster_bev]
+op = "bevel"
+inputs = ["fb_pilaster_raw"]
+width = 0.011
+segments = 2
+
+[nodes.fb_pilasters]
+op = "duplicate"
+inputs = ["fb_pilaster_bev"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+
+# Secondary Framing: Stone Window Mullions + Central Carved Diamond Medallion + Sills & Lintels
+[nodes.mullion_v_raw]
+op = "box"
+size = [0.024, "$eval(height * 0.162)", 0.026]
+center = [0.0, "$eval(height * 0.682)", "$eval(base_radius * 0.482)"]
+divisions = [1, 4, 1]
+
+[nodes.mullion_v]
+op = "bevel"
+inputs = ["mullion_v_raw"]
+width = 0.005
+segments = 1
+
+[nodes.mullion_h_raw]
+op = "box"
+size = ["$eval(base_radius * 0.72 * window_ratio + 0.05)", 0.022, 0.026]
+center = [0.0, "$eval(height * 0.678)", "$eval(base_radius * 0.482)"]
+divisions = [4, 1, 1]
+
+[nodes.mullion_h]
+op = "bevel"
+inputs = ["mullion_h_raw"]
+width = 0.005
+segments = 1
+
+# Carved diamond-ring stone boss at the mullion intersection
+[nodes.mullion_boss_raw]
+op = "box"
+size = [0.070, 0.070, 0.032]
+center = [0.0, 0.0, 0.0]
+divisions = [1, 1, 1]
+
+[nodes.mullion_boss_hole]
+op = "box"
+size = [0.038, 0.038, 0.06]
+center = [0.0, 0.0, 0.0]
+divisions = [1, 1, 1]
+
+[nodes.mullion_boss_ring]
+op = "boolean"
+inputs = ["mullion_boss_raw", "mullion_boss_hole"]
+mode = "subtract"
+
+[nodes.mullion_boss_bev]
+op = "bevel"
+inputs = ["mullion_boss_ring"]
+width = 0.004
+segments = 1
+
+[nodes.mullion_boss]
+op = "transform"
+inputs = ["mullion_boss_bev"]
+rotate_deg = [0.0, 0.0, 45.0]
+translate = [0.0, "$eval(height * 0.678)", "$eval(base_radius * 0.484)"]
+
+# Projecting carved stone sill & lintel trims on each firebox face
+[nodes.win_sill_raw]
+op = "box"
+size = ["$eval(base_radius * 0.84 * window_ratio + 0.10)", 0.030, 0.062]
+center = [0.0, "$eval(height * 0.602)", "$eval(base_radius * 0.520)"]
+divisions = [4, 1, 1]
+
+[nodes.win_sill]
+op = "bevel"
+inputs = ["win_sill_raw"]
+width = 0.008
+segments = 2
+
+[nodes.win_lintel_raw]
+op = "box"
+size = ["$eval(base_radius * 0.88 * window_ratio + 0.12)", 0.032, 0.066]
+center = [0.0, "$eval(height * 0.766)", "$eval(base_radius * 0.520)"]
+divisions = [4, 1, 1]
+
+[nodes.win_lintel]
+op = "bevel"
+inputs = ["win_lintel_raw"]
+width = 0.008
+segments = 2
+
+[nodes.mullion_unit]
+op = "merge"
+inputs = ["mullion_v", "mullion_h", "mullion_boss", "win_sill", "win_lintel"]
+
+[nodes.mullions_all]
+op = "duplicate"
+inputs = ["mullion_unit"]
+count = 4
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+
+# ------------------------------------------------------------------------------
+# 1E. Carved Corbel Brackets (Tokyo) + Sweeping Tiered Octagonal Pagoda Eaves
+#     (Beveled independently before merge -> 100% strictly manifold!)
+#     (Y = 0.758 * height -> 1.00 * height)
+# ------------------------------------------------------------------------------
+
+[nodes.corbel_lower_raw]
+op = "box"
+size = [0.088, 0.044, 0.18]
+center = [0.0, "$eval(height * 0.766)", "$eval(base_radius * 0.56)"]
+divisions = [2, 1, 2]
+
+[nodes.corbel_lower_bev]
+op = "bevel"
+inputs = ["corbel_lower_raw"]
+width = 0.008
+segments = 2
+
+[nodes.corbel_upper_raw]
+op = "box"
+size = [0.115, 0.042, 0.28]
+center = [0.0, "$eval(height * 0.782)", "$eval(base_radius * 0.66)"]
+divisions = [2, 1, 3]
+
+[nodes.corbel_upper_bev]
+op = "bevel"
+inputs = ["corbel_upper_raw"]
+width = 0.008
+segments = 2
+
+[nodes.corbel_unit]
+op = "merge"
+inputs = ["corbel_lower_bev", "corbel_upper_bev"]
+
+[nodes.corbels_ring]
+op = "duplicate"
+inputs = ["corbel_unit"]
+count = 8
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+
+# Lower eave soffit collar under pagoda roof (rotated 22.5 deg)
+[nodes.eave_collar_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 14
+points = [
+  [0.0, "$eval(height * 0.770)", 0.0],
+  ["$eval(base_radius * 0.66)", "$eval(height * 0.770)", 0.0],
+  ["$eval(base_radius * 0.78)", "$eval(height * 0.784)", 0.0],
+  ["$eval(base_radius * 0.92)", "$eval(height * 0.796)", 0.0],
+  [0.0, "$eval(height * 0.796)", 0.0],
+]
+
+[nodes.eave_collar_raw]
+op = "revolve"
+inputs = ["eave_collar_profile"]
+segments = 8
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 32.0
+material = "weathered_stone"
+
+[nodes.eave_collar_rot]
+op = "transform"
+inputs = ["eave_collar_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.eave_collar]
+op = "subdivide"
+inputs = ["eave_collar_rot"]
+mode = "linear"
+iterations = 1
+
+# Primary Sweeping Octagonal Pagoda Canopy (kasa) with upturned eaves + stepped tile courses
+[nodes.roof_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 30
+points = [
+  [0.0, "$eval(height * 0.790)", 0.0],
+  ["$eval(base_radius * 0.88 * eave_flare)", "$eval(height * 0.790)", 0.0],
+  ["$eval(base_radius * 1.24 * eave_flare)", "$eval(height * 0.788)", 0.0],
+  ["$eval(base_radius * 1.48 * eave_flare)", "$eval(height * 0.808)", 0.0],
+  ["$eval(base_radius * 1.44 * eave_flare)", "$eval(height * 0.826)", 0.0],
+  ["$eval(base_radius * 1.12 * eave_flare)", "$eval(height * 0.846)", 0.0],
+  ["$eval(base_radius * 0.78 * eave_flare)", "$eval(height * 0.870)", 0.0],
+  ["$eval(base_radius * 0.44)", "$eval(height * 0.892)", 0.0],
+  [0.0, "$eval(height * 0.896)", 0.0],
+]
+
+[nodes.roof_rev_raw]
+op = "revolve"
+inputs = ["roof_profile"]
+segments = 8
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 34.0
+material = "weathered_stone"
+
+[nodes.roof_rot]
+op = "transform"
+inputs = ["roof_rev_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+# Subdivide-before-color (2x linear) on the wide pagoda facets for crisp tile flutes & moss patches
+[nodes.roof_subdiv]
+op = "subdivide"
+inputs = ["roof_rot"]
+mode = "linear"
+iterations = 2
+
+[nodes.roof_norm]
+op = "attrib_promote"
+inputs = ["roof_subdiv"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+[nodes.roof_tiled]
+op = "attrib_expr"
+inputs = ["roof_norm"]
+domain = "point"
+expr = """
+  float r = length(vec2(@P.x, @P.z));
+  float ang = atan2(@P.z, @P.x);
+  float top_mask = smoothstep(0.35, 0.72, @N.y)
+                 * smoothstep(${base_radius} * 0.40, ${base_radius} * 0.56, r)
+                 * (1.0 - smoothstep(${base_radius} * 1.36 * ${eave_flare}, ${base_radius} * 1.46 * ${eave_flare}, r));
+  float courses = sin(r * 26.0) * 0.0052;
+  float flutes  = cos((ang - 0.3927) * 24.0) * 0.0065 * smoothstep(0.35, 0.95, r);
+  @P = @P + vec3(0.0, (courses + flutes) * top_mask, 0.0);
+"""
+
+# Secondary Upper Tiered Pagoda Cap (Roban collar + upper steep eave cap)
+[nodes.upper_cap_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 18
+points = [
+  [0.0, "$eval(height * 0.884)", 0.0],
+  ["$eval(base_radius * 0.44)", "$eval(height * 0.884)", 0.0],
+  ["$eval(base_radius * 0.46)", "$eval(height * 0.894)", 0.0],
+  ["$eval(base_radius * 0.56 * eave_flare)", "$eval(height * 0.900)", 0.0],
+  ["$eval(base_radius * 0.52 * eave_flare)", "$eval(height * 0.910)", 0.0],
+  ["$eval(base_radius * 0.30)", "$eval(height * 0.922)", 0.0],
+  [0.0, "$eval(height * 0.924)", 0.0],
+]
+
+[nodes.upper_cap_raw]
+op = "revolve"
+inputs = ["upper_cap_profile"]
+segments = 8
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 34.0
+material = "weathered_stone"
+
+[nodes.upper_cap_rot]
+op = "transform"
+inputs = ["upper_cap_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.upper_cap]
+op = "subdivide"
+inputs = ["upper_cap_rot"]
+mode = "linear"
+iterations = 1
+
+# Visible weathered eave tip chip on front-right pagoda wing (+X, +Z corner)
+[nodes.roof_chipped]
+op = "clip"
+inputs = ["roof_tiled"]
+origin = [
+  "$eval(base_radius * (1.58 - 0.62 * damage_amount) * eave_flare)",
+  "$eval(height * (0.855 - 0.075 * damage_amount))",
+  "$eval(base_radius * (0.65 - 0.254 * damage_amount) * eave_flare)"
+]
+normal = [0.58, 0.76, 0.26]
+keep = "back"
+roughness_amplitude = "$eval(0.055 * damage_amount)"
+roughness_frequency = 9.0
+roughness_style = "ridge"
+roughness_detail = 3
+seed = "$eval(seed + 29)"
+cut_material = "stone_fracture"
+
+# Secondary Architecture: 8 Curved Corner Hip Ridge Ribs + Upturned Scroll Tips (warabite)
+[nodes.hip_rib_path]
+op = "curve"
+mode = "catmull_rom"
+samples = 22
+points = [
+  ["$eval(base_radius * 0.44)", "$eval(height * 0.892)", 0.0],
+  ["$eval(base_radius * 0.78 * eave_flare)", "$eval(height * 0.872)", 0.0],
+  ["$eval(base_radius * 1.12 * eave_flare)", "$eval(height * 0.848)", 0.0],
+  ["$eval(base_radius * 1.43 * eave_flare)", "$eval(height * 0.830)", 0.0],
+  ["$eval(base_radius * 1.52 * eave_flare)", "$eval(height * 0.842)", 0.0],
+  ["$eval(base_radius * 1.45 * eave_flare)", "$eval(height * 0.862)", 0.0],
+]
+
+[nodes.hip_rib_taper]
+op = "attrib_expr"
+inputs = ["hip_rib_path"]
+domain = "point"
+expr = """
+  @rib_r = clamp(0.72 + 0.50 * sin(@curveu * 3.14159) + 0.42 * smoothstep(0.72, 1.0, @curveu), 0.58, 1.55);
+"""
+
+[nodes.hip_rib_swept]
+op = "sweep"
+inputs = ["hip_rib_taper"]
+radius = 0.025
+radius_attrib = "rib_r"
+sides = 8
+caps = true
+material = "weathered_stone"
+
+[nodes.hip_ribs_raw]
+op = "duplicate"
+inputs = ["hip_rib_swept"]
+count = 8
+radial_total_deg = 360.0
+radial_axis = [0.0, 1.0, 0.0]
+
+[nodes.hip_ribs_rot]
+op = "transform"
+inputs = ["hip_ribs_raw"]
+rotate_deg = [0.0, 22.5, 0.0]
+
+[nodes.hip_ribs_chipped]
+op = "clip"
+inputs = ["hip_ribs_rot"]
+origin = [
+  "$eval(base_radius * (1.58 - 0.62 * damage_amount) * eave_flare)",
+  "$eval(height * (0.855 - 0.075 * damage_amount))",
+  "$eval(base_radius * (0.65 - 0.254 * damage_amount) * eave_flare)"
+]
+normal = [0.58, 0.76, 0.26]
+keep = "back"
+roughness_amplitude = "$eval(0.049 * damage_amount)"
+roughness_frequency = 9.0
+roughness_style = "ridge"
+roughness_detail = 3
+seed = "$eval(seed + 29)"
+cut_material = "stone_fracture"
+
+# Tall Graceful 3-Part Sacred Lotus-Jewel Roof Finial (Hoju) (Y = 0.918 * H -> 1.00 * H)
+[nodes.finial_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 30
+points = [
+  [0.0, "$eval(height * 0.918)", 0.0],
+  ["$eval(base_radius * 0.30)", "$eval(height * 0.918)", 0.0],
+  ["$eval(base_radius * 0.35)", "$eval(height * 0.928)", 0.0],
+  ["$eval(base_radius * 0.21)", "$eval(height * 0.937)", 0.0],
+  ["$eval(base_radius * 0.11)", "$eval(height * 0.945)", 0.0],
+  ["$eval(base_radius * 0.19)", "$eval(height * 0.958)", 0.0],
+  ["$eval(base_radius * 0.17)", "$eval(height * 0.970)", 0.0],
+  ["$eval(base_radius * 0.095)", "$eval(height * 0.982)", 0.0],
+  ["$eval(base_radius * 0.032)", "$eval(height * 0.993)", 0.0],
+  [0.0, "$eval(height * 1.000)", 0.0],
+]
+
+[nodes.finial_rev]
+op = "revolve"
+inputs = ["finial_profile"]
+segments = 24
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 40.0
+material = "weathered_stone"
+
+[nodes.finial_norm]
+op = "attrib_promote"
+inputs = ["finial_rev"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+[nodes.finial_revolve]
+op = "attrib_expr"
+inputs = ["finial_norm"]
+domain = "point"
+expr = """
+  float ang = atan2(@P.z, @P.x);
+  float saucer = smoothstep(${height} * 0.920, ${height} * 0.928, @P.y)
+               * (1.0 - smoothstep(${height} * 0.936, ${height} * 0.944, @P.y));
+  float flute = abs(sin(ang * 4.0)) - 0.45;
+  @P = @P + vec3(@N.x, 0.0, @N.z) * (flute * 0.015 * saucer);
+"""
+
+# ------------------------------------------------------------------------------
+# STAGE 3: ASSEMBLE STRICTLY MANIFOLD STONE + ORGANIC WEATHERING
+# ------------------------------------------------------------------------------
+
+[nodes.stone_parts_all]
+op = "merge"
+inputs = [
+  "plinth_lower_chipped",
+  "plinth_upper_bevel",
+  "base_lotus",
+  "shaft_subdiv",
+  "shaft_belt",
+  "shaft_ribs",
+  "chudai_revolve",
+  "hearth_slab_chipped",
+  "firebox_pierced",
+  "fb_pilasters",
+  "mullions_all",
+  "corbels_ring",
+  "eave_collar",
+  "roof_chipped",
+  "upper_cap",
+  "hip_ribs_chipped",
+  "finial_revolve"
+]
+
+# Preserve fracture face mask before assigning unified stone material
+[nodes.stone_frac_grp]
+op = "group_by_expr"
+inputs = ["stone_parts_all"]
+domain = "primitive"
+group_name = "fracture_faces"
+expr = "@material == \"stone_fracture\""
+
+[nodes.stone_tag_frac0]
+op = "attrib_create"
+inputs = ["stone_frac_grp"]
+domain = "primitive"
+name = "is_fracture"
+value = 0.0
+
+[nodes.stone_tag_frac1]
+op = "attrib_create"
+inputs = ["stone_tag_frac0"]
+domain = "primitive"
+group = "fracture_faces"
+name = "is_fracture"
+value = 1.0
+
+[nodes.stone_frac_pt]
+op = "attrib_promote"
+inputs = ["stone_tag_frac1"]
+name = "is_fracture"
+from_domain = "primitive"
+to_domain = "point"
+method = "max"
+
+[nodes.stone_pt_normals]
+op = "attrib_promote"
+inputs = ["stone_frac_pt"]
+name = "N"
+from_domain = "vertex"
+to_domain = "point"
+method = "average"
+
+# Subtle ground-locked organic stone weathering (keeps Y=0 strictly planar)
+[nodes.stone_eroded]
+op = "attrib_expr"
+inputs = ["stone_pt_normals"]
+domain = "point"
+expr = """
+  float ground_lock = smoothstep(0.015, 0.09, @P.y);
+  float n_macro = fbm(@P * 2.9 + vec3(2.1, 4.7, 1.3), 3, ${seed});
+  float n_micro = fbm(@P * 9.2 + vec3(5.9, 1.2, 6.8), 2, ${seed});
+  float disp = (n_macro * 0.0050 + n_micro * 0.0018) * (0.55 + 0.65 * ${damage_amount}) * ground_lock;
+  @P = @P + @N * disp;
+"""
+
+[nodes.stone_mat]
+op = "attrib_create"
+inputs = ["stone_eroded"]
+domain = "primitive"
+name = "material"
+value = "weathered_stone"
+
+[nodes.stone_rough]
+op = "attrib_create"
+inputs = ["stone_mat"]
+domain = "primitive"
+name = "roughness"
+value = 0.88
+
+# ==============================================================================
+# STAGE 4: 3-FREQUENCY ZERO-TEXTURE @Cd BAKING (AO + CURVATURE + WATERLINE)
+# ==============================================================================
+
+[nodes.ground_ctx]
+op = "grid"
+size = [5.0, 5.0]
+rows = 2
+cols = 2
+center = [0.0, 0.0, 0.0]
+
+[nodes.stone_ao]
+op = "attrib_occlusion"
+inputs = ["stone_rough", "ground_ctx"]
+samples = 24
+max_distance = 1.65
+compute_sky_occlusion = true
+compute_contact_dist = true
+seed = "$eval(seed + 3)"
+
+[nodes.stone_curv]
+op = "measure"
+inputs = ["stone_ao"]
+compute_area = false
+compute_perimeter = false
+compute_curvature = true
+curvature_scale = 1.25
+
+[nodes.stone_ao_blur]
+op = "attrib_blur"
+inputs = ["stone_curv"]
+domain = "point"
+name = "ao"
+iterations = 2
+weight = 0.40
+
+[nodes.stone_shaded]
+op = "attrib_expr"
+inputs = ["stone_ao_blur"]
+domain = "point"
+expr = """
+  // Three spatial noise frequencies
+  float macro_n = 0.5 + 0.5 * fbm(@P * 1.45 + vec3(1.9, 3.7, 5.2), 3, ${seed});
+  float meso_n  = 0.5 + 0.5 * fbm(@P * 4.10 + vec3(7.1, 2.3, 4.4), 3, ${seed});
+  float micro_n = 0.5 + 0.5 * fbm(@P * 12.5 + vec3(3.4, 8.1, 2.6), 2, ${seed});
+
+  float sky_open = clamp(1.0 - @sky_occlusion, 0.0, 1.0);
+  float h_norm   = clamp(@P.y / ${height}, 0.0, 1.0);
+  float ang      = atan2(@P.z, @P.x);
+  float rad      = length(vec2(@P.x, @P.z));
+
+  // 1. MACRO: Deep contact AO + under-eave shadow + capillary waterline dampness + radial rain streaks
+  float ao_lit = clamp(1.0 - 0.72 * @ao, 0.18, 1.0);
+  float wet_h  = 1.0 - smoothstep(0.0, 0.58, @P.y + 0.16 * (macro_n - 0.5));
+  float wet_ao = @ao * 0.42 * (1.0 - smoothstep(0.0, 1.35, @P.y));
+  @wet_mask = clamp(wet_h * 0.94 + wet_ao, 0.0, 1.0);
+
+  // Subtle radial weathering rain-streaks running down pagoda roof slopes
+  float streak_n = 0.5 + 0.5 * fbm(vec3(cos(ang) * 4.2, @P.y * 0.8, sin(ang) * 4.2) + vec3(2.3, 1.1, 4.7), 3, ${seed});
+  float roof_zone = smoothstep(0.77, 0.81, h_norm) * (1.0 - smoothstep(0.91, 0.94, h_norm)) * smoothstep(0.20, 0.65, @N.y);
+  float rain_streak = roof_zone * smoothstep(0.42, 0.82, streak_n) * smoothstep(0.28, 0.85, rad);
+
+  // Candle/incense soot staining on firebox inner arches & under-eave soffit
+  float soot_zone = smoothstep(0.67, 0.77, h_norm) * (1.0 - smoothstep(0.79, 0.84, h_norm))
+                  * (1.0 - smoothstep(0.26, 0.58, rad)) * smoothstep(0.15, -0.45, @N.y);
+  float soot = clamp(soot_zone * (0.55 + 0.45 * meso_n), 0.0, 1.0);
+
+  // 2. MESO: Per-block granite variation + warm/cool strata + lush clumped moss + roof lichen
+  float bx = floor(@P.x * 4.5 + 0.5);
+  float by = floor(@P.y * 6.5);
+  float bz = floor(@P.z * 4.5 + 0.5);
+  float block_var = 0.5 + 0.5 * sin(bx * 12.9898 + by * 78.233 + bz * 37.719 + ${seed});
+  float strata = 0.5 + 0.5 * sin(@P.y * 10.5 + macro_n * 3.1);
+
+  vec3 granite_cool  = vec3(0.165, 0.172, 0.175);
+  vec3 granite_warm  = vec3(0.385, 0.348, 0.295);
+  vec3 granite_buff  = vec3(0.455, 0.410, 0.340);
+  vec3 granite_fresh = vec3(0.44, 0.415, 0.370);
+
+  float tone_t = clamp(macro_n * 0.42 + block_var * 0.24 + strata * 0.14 + meso_n * 0.20, 0.0, 1.0);
+  vec3 stone_base = mix(granite_cool, granite_warm, tone_t);
+  stone_base = mix(stone_base, granite_buff, clamp(sky_open * h_norm * 0.42 * meso_n, 0.0, 1.0));
+  // Freshly fractured stone: slightly lighter mineral interior WITH crisp micro-crevice shading
+  float frac_shade = 0.62 + 0.55 * micro_n + 0.35 * clamp(@curvature, -0.5, 0.8);
+  stone_base = mix(stone_base, granite_fresh * clamp(frac_shade, 0.45, 1.15), @is_fracture * 0.78);
+  stone_base = stone_base * (0.88 + 0.24 * micro_n);
+
+  // Lush asymmetric organic moss colonization on shaded ledges, roof valleys & damp stone
+  float crevice = clamp(@ao * 1.10 + smoothstep(-0.02, -0.46, @curvature) * 0.62, 0.0, 1.0);
+  float upward  = smoothstep(0.16, 0.70, @N.y + 0.18 * (meso_n - 0.5));
+  // Asymmetric north-west moss bias (+Z/-X damp shade side) plus organic medium-scale fbm clumps
+  float shade_bias = 0.5 + 0.5 * sin(ang * 1.5 + 1.2);
+  float clump_n = 0.5 + 0.5 * fbm(@P * 2.20 + vec3(4.3, 1.9, 6.7), 3, ${seed} + 7);
+  float roof_moss = roof_zone * smoothstep(0.44, 0.78, clump_n * 0.72 + shade_bias * 0.22 + crevice * 0.32);
+  float ledge_moss = (crevice * 0.82 + 0.24) * upward * smoothstep(0.36, 0.74, clump_n * 0.65 + meso_n * 0.35 + crevice * 0.25);
+  float damp_boost = 0.32 + 0.68 * clamp(@wet_mask + smoothstep(0.76, 0.91, h_norm) * 0.72, 0.0, 1.0);
+  @moss_mask = clamp(max(ledge_moss * damp_boost, roof_moss * 0.95) * (0.25 + 1.25 * ${moss_amount}) * (1.0 - @is_fracture * 0.88), 0.0, 1.0);
+
+  // 3. MICRO: Crisp convex @curvature arris highlights + concave mortar dirt
+  float convex = smoothstep(0.08, 0.64, @curvature);
+  @wear_mask = clamp(convex * (0.42 + 0.58 * sky_open) * (0.55 + 0.65 * micro_n), 0.0, 1.0);
+
+  // Crustose pale sage-gold lichen flecks on dry sun-baked upper roof slopes
+  float lichen = clamp(roof_zone * sky_open * smoothstep(0.58, 0.82, meso_n) * (1.0 - @moss_mask * 1.5), 0.0, 1.0);
+
+  // Compose final linear RGB @Cd (direct RGB mode, alpha = 1.0)
+  vec3 col = stone_base * ao_lit;
+  // Deep recessed mortar & under-eave humus grime
+  col = mix(col, vec3(0.048, 0.055, 0.045), crevice * 0.52);
+  // Radial rain darkening streaks on pagoda roof
+  col = mix(col, col * vec3(0.62, 0.65, 0.60), rain_streak * 0.58);
+  // Capillary waterline damp darkening near ground
+  col = mix(col, col * vec3(0.32, 0.37, 0.36), @wet_mask * 0.78);
+  // Candle/incense soot under firebox lintel
+  col = mix(col, vec3(0.038, 0.034, 0.030), soot * 0.75);
+  // Sun-bleached convex arris edge highlights (makes every bevel, petal & hip rib pop!)
+  col = mix(col, vec3(0.56, 0.52, 0.44), @wear_mask * 0.54);
+  // Subtle crustose lichen flecks on pagoda canopy
+  col = mix(col, vec3(0.38, 0.40, 0.25), lichen * 0.64);
+  // Rich mossy velvet greens (deep forest emerald in crevices, sunlit olive on open roof patches)
+  vec3 moss_col = mix(vec3(0.028, 0.098, 0.020), vec3(0.165, 0.285, 0.052), sky_open * 0.58 + 0.42 * micro_n);
+  col = mix(col, moss_col, smoothstep(0.16, 0.56, @moss_mask) * 0.92);
+
+  @Cd = vec4(
+    clamp(col.x, 0.02, 0.88),
+    clamp(col.y, 0.02, 0.88),
+    clamp(col.z, 0.02, 0.88),
+    1.0
+  );
+"""
+
+# ------------------------------------------------------------------------------
+# 1F. Cast-Bronze Brazier Dish & Glowing @emissive Flame Core
+# ------------------------------------------------------------------------------
+
+[nodes.brazier_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 16
+points = [
+  [0.0, "$eval(height * 0.592)", 0.0],
+  [0.12, "$eval(height * 0.592)", 0.0],
+  [0.17, "$eval(height * 0.614)", 0.0],
+  [0.23, "$eval(height * 0.644)", 0.0],
+  [0.21, "$eval(height * 0.652)", 0.0],
+  [0.14, "$eval(height * 0.626)", 0.0],
+  [0.0, "$eval(height * 0.620)", 0.0],
+]
+
+[nodes.brazier_revolve]
+op = "revolve"
+inputs = ["brazier_profile"]
+segments = 18
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 38.0
+material = "bronze"
+
+[nodes.brazier_rough]
+op = "attrib_create"
+inputs = ["brazier_revolve"]
+domain = "primitive"
+name = "roughness"
+value = 0.36
+
+[nodes.brazier_metal]
+op = "attrib_create"
+inputs = ["brazier_rough"]
+domain = "primitive"
+name = "metallic"
+value = 0.86
+
+[nodes.brazier_cd]
+op = "attrib_expr"
+inputs = ["brazier_metal"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 14.0 + vec3(2.2, 1.3, 4.1), 2, ${seed});
+  vec3 patina = mix(vec3(0.09, 0.068, 0.044), vec3(0.14, 0.24, 0.18), smoothstep(0.52, 0.84, n) * 0.50);
+  @Cd = vec4(patina.x, patina.y, patina.z, 1.0);
+"""
+
+# Sculpted glowing teardrop flame core physically seated inside the bronze dish
+[nodes.flame_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 16
+points = [
+  [0.0, "$eval(height * 0.616)", 0.0],
+  [0.095, "$eval(height * 0.622)", 0.0],
+  [0.118, "$eval(height * 0.648)", 0.0],
+  [0.092, "$eval(height * 0.682)", 0.0],
+  [0.048, "$eval(height * 0.716)", 0.0],
+  [0.015, "$eval(height * 0.738)", 0.0],
+  [0.0, "$eval(height * 0.746)", 0.0],
+]
+
+[nodes.flame_revolve]
+op = "revolve"
+inputs = ["flame_profile"]
+segments = 16
+angle_deg = 360.0
+caps = true
+crease_angle_deg = 60.0
+material = "lantern_glow"
+
+[nodes.flame_sculpted]
+op = "attrib_expr"
+inputs = ["flame_revolve"]
+domain = "point"
+expr = """
+  float t = clamp((@P.y - ${height} * 0.616) / (${height} * 0.130), 0.0, 1.0);
+  float sway_x = sin(t * 4.5 + ${seed}) * 0.020 * t * t;
+  float sway_z = cos(t * 3.8 + ${seed} * 0.7) * 0.016 * t * t;
+  float lick = 1.0 + 0.16 * sin(atan2(@P.z, @P.x) * 3.0 + t * 5.2) * t;
+  @P = vec3(@P.x * lick + sway_x, @P.y, @P.z * lick + sway_z);
+  vec3 core_col = mix(vec3(1.0, 0.90, 0.46), vec3(1.0, 0.36, 0.04), smoothstep(0.10, 0.88, t));
+  @Cd = vec4(core_col.x, core_col.y, core_col.z, 1.0);
+"""
+
+[nodes.flame_emissive]
+op = "attrib_create"
+inputs = ["flame_sculpted"]
+domain = "primitive"
+name = "emissive"
+value = [1.0, 0.52, 0.10]
+
+[nodes.flame_rough]
+op = "attrib_create"
+inputs = ["flame_emissive"]
+domain = "primitive"
+name = "roughness"
+value = 0.20
+
+# ==============================================================================
+# STAGE 5: GPU-INSTANCED MOSS CUSHIONS & GROUND-CONTACT PERIMETER RUBBLE/PEBBLES
+# ==============================================================================
+
+[nodes.moss_a_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.068
+subdivisions = 2
+
+[nodes.moss_a_shape]
+op = "attrib_expr"
+inputs = ["moss_a_raw"]
+domain = "point"
+expr = """
+  float bump = 0.74 + 0.48 * fbm(@P * 24.0 + vec3(1.4, 3.2, 2.7), 3, ${seed});
+  @P = vec3(@P.x * 1.65 * bump, max(@P.y * 0.26 * bump - 0.004, -0.010), @P.z * 1.32 * bump);
+  vec3 c = vec3(0.76, 0.88, 0.62) * (0.56 + 0.44 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0));
+  @Cd = vec4(c.x, c.y, c.z, 1.0);
+"""
+
+[nodes.moss_a_mat0]
+op = "attrib_create"
+inputs = ["moss_a_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_a_mat]
+op = "attrib_create"
+inputs = ["moss_a_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.96
+
+[nodes.moss_b_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.048
+subdivisions = 2
+
+[nodes.moss_b_shape]
+op = "attrib_expr"
+inputs = ["moss_b_raw"]
+domain = "point"
+expr = """
+  float bump = 0.72 + 0.52 * fbm(@P * 28.0 + vec3(5.3, 1.1, 4.2), 3, ${seed});
+  @P = vec3(@P.x * 1.75 * bump, max(@P.y * 0.24 * bump - 0.003, -0.008), @P.z * 1.05 * bump);
+  vec3 c = vec3(0.68, 0.84, 0.54) * (0.54 + 0.46 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0));
+  @Cd = vec4(c.x, c.y, c.z, 1.0);
+"""
+
+[nodes.moss_b_mat0]
+op = "attrib_create"
+inputs = ["moss_b_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.moss_b_mat]
+op = "attrib_create"
+inputs = ["moss_b_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.96
+
+# Scatter moss cushions strictly in shaded mossy crevices & stepped ledges
+[nodes.moss_scatter_raw]
+op = "scatter"
+inputs = ["stone_shaded"]
+count = "$eval(floor(160 + 260 * moss_amount))"
+density_attrib = "moss_mask"
+relax_iterations = 3
+seed = "$eval(seed + 19)"
+
+[nodes.moss_scatter_filt]
+op = "blast"
+inputs = ["moss_scatter_raw"]
+domain = "point"
+expr = "@moss_mask > 0.34 && (@ao > 0.24 || @curvature < -0.02) && @N.y > 0.40 && @P.y > 0.14 && @P.y < ${height} * 0.93"
+keep_selected = true
+
+[nodes.moss_scatter_fields]
+op = "attrib_expr"
+inputs = ["moss_scatter_filt"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 6.8 + vec3(2.4, 4.1, 1.7), 3, ${seed});
+  float shelter = clamp(@ao * 0.85 + smoothstep(0.0, -0.45, @curvature) * 0.55, 0.0, 1.0);
+  @moss_size = clamp(0.42 + 1.00 * shelter * @moss_mask + 0.28 * (n - 0.35), 0.38, 1.42);
+  @moss_tint = mix(vec3(0.042, 0.135, 0.028), vec3(0.205, 0.335, 0.065), clamp((1.0 - @sky_occlusion) * 0.58 + 0.42 * n, 0.0, 1.0));
+"""
+
+[nodes.moss_ledge_instances]
+op = "copy_to_points"
+inputs = ["moss_a_mat", "moss_b_mat", "moss_scatter_fields"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "moss_size"
+color_attrib = "moss_tint"
+scale_range = [0.68, 1.32]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 14.0
+seed = "$eval(seed + 37)"
+
+# Dedicated flat-bottomed ground-contact moss cushion (min.y == 0.0 strictly!)
+[nodes.gmoss_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.066
+subdivisions = 2
+
+[nodes.gmoss_shape]
+op = "attrib_expr"
+inputs = ["gmoss_raw"]
+domain = "point"
+expr = """
+  float bump = 0.74 + 0.46 * fbm(@P * 22.0 + vec3(2.8, 1.7, 4.1), 3, ${seed});
+  float y_val = max((@P.y + 0.022) * 0.44 * bump, 0.0);
+  @P = vec3(@P.x * 1.55 * bump, y_val, @P.z * 1.25 * bump);
+  vec3 c = vec3(0.74, 0.88, 0.60) * (0.50 + 0.50 * clamp(@N.y * 0.5 + 0.5, 0.0, 1.0));
+  @Cd = vec4(c.x, c.y, c.z, 1.0);
+"""
+
+[nodes.gmoss_mat0]
+op = "attrib_create"
+inputs = ["gmoss_shape"]
+domain = "primitive"
+name = "material"
+value = "moss_tuft"
+
+[nodes.gmoss_mat]
+op = "attrib_create"
+inputs = ["gmoss_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.96
+
+[nodes.ground_ring_grid]
+op = "grid"
+size = ["$eval(base_radius * 2.40)", "$eval(base_radius * 2.40)"]
+rows = 16
+cols = 16
+center = [0.0, 0.0, 0.0]
+
+[nodes.ground_ring_band]
+op = "blast"
+inputs = ["ground_ring_grid"]
+domain = "primitive"
+expr = "max(abs(@P.x), abs(@P.z)) >= ${base_radius} * 0.96 && max(abs(@P.x), abs(@P.z)) <= ${base_radius} * 1.18"
+keep_selected = true
+
+[nodes.ground_moss_pts_raw]
+op = "scatter"
+inputs = ["ground_ring_band"]
+count = "$eval(floor(32 + 48 * moss_amount))"
+relax_iterations = 3
+seed = "$eval(seed + 51)"
+
+[nodes.ground_moss_pts]
+op = "attrib_expr"
+inputs = ["ground_moss_pts_raw"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 5.2 + vec3(3.3, 0.9, 6.1), 3, ${seed});
+  float edge_d = max(abs(@P.x), abs(@P.z)) - ${base_radius};
+  @P = vec3(@P.x, 0.0, @P.z);
+  @g_moss_size = clamp(1.30 - edge_d * 3.2 + 0.35 * (n - 0.5), 0.50, 1.45);
+  @g_moss_tint = mix(vec3(0.036, 0.125, 0.024), vec3(0.165, 0.280, 0.052), n);
+"""
+
+[nodes.ground_moss_instances]
+op = "copy_to_points"
+inputs = ["gmoss_mat", "ground_moss_pts"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "g_moss_size"
+color_attrib = "g_moss_tint"
+scale_range = [0.75, 1.25]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 2.0
+seed = "$eval(seed + 61)"
+
+# Angular weathered stone rubble / pebble prototypes (flat-bottomed strictly at Y=0)
+[nodes.pebble_a_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.044
+subdivisions = 2
+
+[nodes.pebble_a_shape]
+op = "attrib_expr"
+inputs = ["pebble_a_raw"]
+domain = "point"
+expr = """
+  float n = 0.72 + 0.44 * abs(fbm(@P * 20.0 + vec3(2.1, 4.3, 1.7), 3, ${seed}));
+  float y_val = max((@P.y + 0.015) * 0.54 * n, 0.0);
+  @P = vec3(@P.x * 1.38 * n, y_val, @P.z * 0.92 * n);
+  float top = clamp(@N.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 c = mix(vec3(0.40, 0.40, 0.38), vec3(0.86, 0.83, 0.76), top);
+  @Cd = vec4(c.x, c.y, c.z, 1.0);
+"""
+
+[nodes.pebble_a_mat0]
+op = "attrib_create"
+inputs = ["pebble_a_shape"]
+domain = "primitive"
+name = "material"
+value = "weathered_stone"
+
+[nodes.pebble_a_mat]
+op = "attrib_create"
+inputs = ["pebble_a_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.89
+
+[nodes.pebble_b_raw]
+op = "sphere"
+kind = "icosphere"
+radius = 0.028
+subdivisions = 2
+
+[nodes.pebble_b_shape]
+op = "attrib_expr"
+inputs = ["pebble_b_raw"]
+domain = "point"
+expr = """
+  float n = 0.70 + 0.48 * abs(fbm(@P * 26.0 + vec3(6.4, 1.9, 5.2), 3, ${seed}));
+  float y_val = max((@P.y + 0.010) * 0.58 * n, 0.0);
+  @P = vec3(@P.x * 1.15 * n, y_val, @P.z * 1.48 * n);
+  float top = clamp(@N.y * 0.5 + 0.5, 0.0, 1.0);
+  vec3 c = mix(vec3(0.38, 0.38, 0.36), vec3(0.84, 0.80, 0.74), top);
+  @Cd = vec4(c.x, c.y, c.z, 1.0);
+"""
+
+[nodes.pebble_b_mat0]
+op = "attrib_create"
+inputs = ["pebble_b_shape"]
+domain = "primitive"
+name = "material"
+value = "weathered_stone"
+
+[nodes.pebble_b_mat]
+op = "attrib_create"
+inputs = ["pebble_b_mat0"]
+domain = "primitive"
+name = "roughness"
+value = 0.89
+
+# Weight pebble density higher near the chipped front-right corner (fallen rubble!)
+[nodes.pebble_ring_density]
+op = "attrib_expr"
+inputs = ["ground_ring_band"]
+domain = "primitive"
+expr = """
+  float chip_d = length(vec2(@P.x - ${base_radius}, @P.z - ${base_radius}));
+  float chip_boost = smoothstep(0.55, 0.05, chip_d) * 2.4 * ${damage_amount};
+  @peb_density = 0.45 + chip_boost;
+"""
+
+[nodes.pebble_pts_raw]
+op = "scatter"
+inputs = ["pebble_ring_density"]
+count = 44
+density_attrib = "peb_density"
+relax_iterations = 3
+seed = "$eval(seed + 73)"
+
+[nodes.pebble_pts]
+op = "attrib_expr"
+inputs = ["pebble_pts_raw"]
+domain = "point"
+expr = """
+  float n = 0.5 + 0.5 * fbm(@P * 5.2 + vec3(1.5, 2.2, 8.1), 3, ${seed});
+  float chip_d = length(vec2(@P.x - ${base_radius}, @P.z - ${base_radius}));
+  float near_chip = smoothstep(0.45, 0.05, chip_d);
+  @P = vec3(@P.x, 0.0, @P.z);
+  @peb_size = clamp(0.55 + 0.90 * n + 0.30 * near_chip, 0.48, 1.45);
+  vec3 dark_peb = vec3(0.15, 0.16, 0.155);
+  vec3 warm_peb = vec3(0.36, 0.34, 0.30);
+  @peb_tint = mix(dark_peb, warm_peb, clamp(n * 0.72 + near_chip * 0.45, 0.0, 1.0));
+"""
+
+[nodes.pebble_instances]
+op = "copy_to_points"
+inputs = ["pebble_a_mat", "pebble_b_mat", "pebble_pts"]
+align_to_normal = true
+pack_instances = true
+scale_attrib = "peb_size"
+color_attrib = "peb_tint"
+scale_range = [0.65, 1.30]
+yaw_jitter_deg = 180.0
+tilt_jitter_deg = 2.5
+seed = "$eval(seed + 83)"
+
+# ==============================================================================
+# FINAL ASSEMBLY & QUANTITATIVE ASSERTIONS
+# ==============================================================================
+
+[nodes.lantern_hero]
+op = "merge"
+inputs = [
+  "stone_shaded",
+  "brazier_cd",
+  "flame_rough",
+  "moss_ledge_instances",
+  "ground_moss_instances",
+  "pebble_instances"
+]
+
+[output]
+target = "lantern_hero"
+assertions = [
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.01 && bbox.min.y <= 0.01",
+  "instances >= 40",
+  "attrib.moss_mask.std_dev > 0.02",
+  "attrib.wear_mask.std_dev > 0.05",
+  "attrib.wet_mask.max > 0.55",
+  "attrib.Cd.std_dev > 0.05",
+]

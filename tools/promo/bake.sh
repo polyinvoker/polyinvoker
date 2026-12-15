@@ -35,6 +35,10 @@ bake kit_crate        examples/kits/wooden_crate.toml
 bake kit_tree         examples/kits/stylized_tree.toml
 bake kit_boulder      examples/kits/stylized_boulder.toml
 
+echo "== sculpted zero-texture showcases"
+bake hero_astrolabe   examples/showcases/overgrown_astrolabe.toml
+bake hero_lantern     examples/showcases/weathered_shrine_lantern.toml
+
 echo "== smart masks + colliders"
 "$POLYI" eval examples/showcases/smart_mask_shrine.toml --node before_after_comparison --gpu-instancing --out "$OUT/smart_mask_compare.glb" --compact > /dev/null
 bake pillar_visual    examples/core/fractured_pillar_colliders.toml

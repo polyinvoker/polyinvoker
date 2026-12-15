@@ -288,6 +288,11 @@ pub enum GridOrientation {
     Yz,
 }
 
+/// Parameters for `grid`: creates an open planar quad sheet on the `zx` (`xz`), `xy`, or `yz` plane.
+///
+/// Note: `rows` and `cols` are **vertex counts** (`>= 2`), NOT segment counts (unlike `box.divisions`).
+/// For example, `rows = 2, cols = 2` produces `1x1 = 1` quad (`4` vertices), while `rows = 5, cols = 5`
+/// produces `4x4 = 16` quads (`25` vertices).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct GridParams {
@@ -295,8 +300,10 @@ pub struct GridParams {
     pub size: [f32; 2],
     #[serde(default = "default_origin")]
     pub center: [f32; 3],
+    /// Vertex count along the second grid axis (`>= 2`; produces `rows - 1` quad spans, unlike `box.divisions` segment counts).
     #[serde(default = "default_grid_res")]
     pub rows: u32,
+    /// Vertex count along the first grid axis (`>= 2`; produces `cols - 1` quad spans, unlike `box.divisions` segment counts).
     #[serde(default = "default_grid_res")]
     pub cols: u32,
     #[serde(default)]

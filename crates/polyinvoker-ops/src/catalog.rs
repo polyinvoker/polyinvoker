@@ -44,7 +44,7 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "grid", [], "primitives", "0", [],
-            "Create a subdivided open planar grid sheet on the XZ, XY, or YZ plane.",
+            "Create a subdivided open planar grid sheet on the XZ, XY, or YZ plane (`rows`/`cols` are vertex counts >= 2; e.g. 2x2 = 1 quad, unlike `box.divisions`).",
             { "op": "grid", "size": [4.0, 4.0], "rows": 8, "cols": 8 }
         ),
         entry!(
@@ -163,7 +163,7 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         // ---- curves ----
         entry!(
             "curve", ["line", "path"], "curves", "0 or 1", ["optional_point_source"],
-            "Create straight polylines, Catmull-Rom/Bezier splines, or hanging catenary curves.",
+            "Create straight polylines, Catmull-Rom/Bezier splines, XZ-plane arcs (`mode=\"arc\"`), helices, or hanging catenary curves.",
             { "op": "curve", "mode": "catenary", "start": [-1.5, 1.2, 0.0], "end": [1.5, 1.2, 0.0], "sag": 0.25, "samples": 16 }
         ),
         entry!(
@@ -173,12 +173,12 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "sweep", [], "curves", "1 or 2", ["backbone_curves", "optional_profile_curve"],
-            "Sweep a procedural circle/profile along backbone curves with optional `radius_attrib` and `twist_attrib` fields.",
+            "Sweep a procedural circle/profile along backbone curves with optional `radius_attrib`/`twist_attrib` (2-input profile `+X` maps inward on CCW closed paths, outward on CW; chamfer + `resample` sharp closed corners for clean mitering).",
             { "op": "sweep", "radius": 0.06, "sides": 10, "caps": true }
         ),
         entry!(
             "revolve", ["lathe"], "curves", "1", ["profile_curve"],
-            "Revolve (lathe) a 2D/3D profile curve around an axis into a watertight column, vessel, dome, or hollow shell.",
+            "Revolve (lathe) a 2D/3D profile curve around an axis (partial `angle_deg` sweeps from `+X` around `+Y` into `-Z`) into a watertight column, vessel, dome, or hollow shell.",
             { "op": "revolve", "segments": 24, "angle_deg": 360.0, "caps": true, "thickness": 0.0 }
         ),
         entry!(
@@ -210,8 +210,13 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "uv_project", [], "hard_surface", "1", ["mesh"],
-            "Project box, triplanar, or planar UV texture coordinates onto vertices.",
+            "Project box, triplanar, planar, cylindrical, or spherical UV texture coordinates onto vertices.",
             { "op": "uv_project", "mode": "box", "scale": 1.0 }
+        ),
+        entry!(
+            "uv_unwrap", ["unwrap_uv", "auto_uv", "uv_atlas", "lightmap_uv"], "hard_surface", "1", ["mesh"],
+            "Automatically segment, unfold (`smart_project` or `conformal`), and MaxRects-pack non-overlapping `[0, 1]^2` `@uv` or `@uv2` lightmap atlases.",
+            { "op": "uv_unwrap", "method": "smart_project", "angle_limit_deg": 45.0, "margin": 0.008, "target_attrib": "uv" }
         ),
         entry!(
             "boolean", [], "hard_surface", "2+", ["target_a", "cutter_b", "..."],

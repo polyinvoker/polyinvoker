@@ -81,8 +81,9 @@ Subgraphs enable modular parameterized kits and utility channels without touchin
 ### 4. `[output]` & Verification Assertions
 
 - `target`: Default node name evaluated by `eval`, `inspect`, `render`, and `serve`.
-- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`).
+- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`, `attrib.<name>.<stat>`, and UV quality metrics `uv.has_uv`, `uv.has_uv2`, `uv.island_count`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.texel_density_cv`).
   - Note: `is_manifold` requires a non-empty polygon surface (`polygon_count > 0`) free of degenerate faces, non-manifold edges, pinch vertices, and NaNs; point clouds and polylines report `is_manifold = false`.
+  - UV assertions evaluate against `GeoReport.uv_stats` (alias `uv_stats.*`): e.g. `"uv.has_uv == true"`, `"uv.has_uv2 == true"`, `"uv.out_of_bounds_ratio == 0"`, `"uv.flipped_faces == 0"`, `"uv.coverage > 0.35"`, `"uv.island_count >= 1"`.
   - Failing assertions exit with status `2` on CLI (unless `--allow-failed-assertions` is set) and return `"isError": true` alongside the full `GeoReport` JSON payload in MCP `eval_graph` / `patch_node` / `inspect_node` (unless `allow_failed_assertions: true` is set).
 
 ## Standard Attributes & Generic Engine Pass-Through
@@ -90,7 +91,7 @@ Subgraphs enable modular parameterized kits and utility channels without touchin
 `polyinvoker-io` stays strictly engine-agnostic while preserving explicit structural, shading, and custom metadata across `.glb` / `.gltf` and `.usda`:
 
 - `Point` `@P`, `@N`, `@Cd`, `@pscale`, `@orient`, `@marker` (exported as glTF empty nodes / OpenUSD `Xform` anchors).
-- `Vertex` `@uv`, `@N`.
-- `Primitive` `@material`, `@node_name`, `@piece_id`.
+- `Vertex` `@uv` (exported to glTF `TEXCOORD_0` and OpenUSD `texCoord2f[] primvars:st`), `@uv2` (exported to glTF `TEXCOORD_1` and OpenUSD `texCoord2f[] primvars:st1`, round-tripped cleanly via `import_glb` with seam splits preserved), `@N`.
+- `Primitive` `@material`, `@node_name`, `@piece_id`, `@uv_island`.
 - Physics colliders: `convex_decomposition` tags `@collider` and `@collider_part`, exported to glTF `node.extras` and OpenUSD `PhysicsCollisionAPI` + `PhysicsMeshCollisionAPI`.
 - Generic custom metadata: any Primitive attribute prefixed with `extra_`, `extras_`, `extra:`, or `extras:` passes through generically as `<key>` in glTF `node.extras` and `custom ... polyinvoker:<key>` in OpenUSD `.usda` (round-tripped cleanly via `import_glb`).

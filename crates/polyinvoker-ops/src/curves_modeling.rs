@@ -54,6 +54,10 @@ fn default_360() -> f32 {
     360.0
 }
 
+/// Parameters for `curve`: creates polylines, splines, arcs, helices, or hanging catenaries.
+///
+/// Orientation convention: `mode = "arc"` defaults to the horizontal `XZ` plane centered at `center`
+/// (`[center.x + radius * cos(a), center.y, center.z + radius * sin(a)]`); apply `transform` to tilt into `XY`/`YZ`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CurveParams {
@@ -70,7 +74,7 @@ pub struct CurveParams {
     pub samples: u32,
     #[serde(default)]
     pub closed: bool,
-    // Arc / Helix parameters
+    /// Arc / Helix center point. Note: `mode = "arc"` generates points in the horizontal `XZ` plane by default.
     #[serde(default = "default_zero_3")]
     pub center: [f32; 3],
     #[serde(default = "default_half")]
@@ -1452,6 +1456,11 @@ fn default_true() -> bool {
     true
 }
 
+/// Parameters for `sweep`: sweeps either a circular tube (1 input) or custom 2D cross-section profile (2 inputs) along backbone curves.
+///
+/// Frame convention for 2-input `sweep`: profile `+X` maps **inward** on counter-clockwise (CCW) closed horizontal paths
+/// and **outward** on clockwise (CW) closed paths (with profile `+Y` aligned with `+Y`/frame up). For sharp closed corners,
+/// chamfer corner points and `resample` the backbone for clean mitering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SweepParams {
@@ -2731,6 +2740,10 @@ fn default_revolve_crease() -> f32 {
     40.0
 }
 
+/// Parameters for `revolve` (lathe): revolves a profile curve around `axis` through `origin`.
+///
+/// Sweep direction convention: around the default `+Y` axis, positive `angle_deg` sweeps right-handedly
+/// from `+X` around `+Y` into `-Z` (counter-clockwise when viewed from `+Y` looking down).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RevolveParams {
@@ -2743,7 +2756,7 @@ pub struct RevolveParams {
     /// Radial subdivisions around the revolution sweep (`3..=256`, default `24`).
     #[serde(default = "default_revolve_segments")]
     pub segments: u32,
-    /// Total revolution angle in degrees (`1.0..=360.0`, default `360.0`).
+    /// Total revolution angle in degrees (`1.0..=360.0`, default `360.0`). Partial angles sweep from `+X` around `+Y` into `-Z`.
     #[serde(default = "default_revolve_angle")]
     pub angle_deg: f32,
     /// Automatically cap open profile ends (for full 360° solids) or start/end radial planes (for partial `< 360°` sweeps) to produce a watertight solid.

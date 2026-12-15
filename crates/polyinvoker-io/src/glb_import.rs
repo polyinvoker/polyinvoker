@@ -1188,6 +1188,7 @@ fn import_gltf_or_glb_bytes(
     let mut all_tris: Vec<[u32; 3]> = Vec::new();
     let mut all_vtx_normals: Vec<Vec3> = Vec::new();
     let mut all_vtx_uvs: Vec<Vec2> = Vec::new();
+    let mut all_vtx_uv2s: Vec<Vec2> = Vec::new();
     let mut all_vtx_colors: Vec<Vec4> = Vec::new();
     let mut all_prim_materials: Vec<String> = Vec::new();
     let mut all_prim_names: Vec<String> = Vec::new();
@@ -1195,6 +1196,7 @@ fn import_gltf_or_glb_bytes(
     let mut all_prim_extra_ids: Vec<u32> = Vec::new();
 
     let mut saw_any_uv = false;
+    let mut saw_any_uv2 = false;
     let mut saw_any_color = false;
     let mut imported_markers: Vec<(String, Vec3, Quat, Vec3, Option<Value>)> = Vec::new();
 
@@ -1547,6 +1549,22 @@ fn import_gltf_or_glb_bytes(
                     }
                     None => None,
                 };
+                let raw_uv2 = match prim.attributes.get("TEXCOORD_1") {
+                    Some(&acc) => {
+                        let v = read_accessor_floats::<2>(&root, &mut bv_cache, acc)?;
+                        if v.len() < raw_pos.len() {
+                            return Err(IoError::GlbImport(format!(
+                                "TEXCOORD_1 accessor ({}) has fewer elements ({}) than POSITION ({})",
+                                acc,
+                                v.len(),
+                                raw_pos.len()
+                            )));
+                        }
+                        saw_any_uv2 = true;
+                        Some(v)
+                    }
+                    None => None,
+                };
                 let raw_col = match prim.attributes.get("COLOR_0") {
                     Some(&acc) => {
                         let v = read_accessor_colors(&root, &mut bv_cache, acc)?;
@@ -1734,6 +1752,12 @@ fn import_gltf_or_glb_bytes(
                         };
                         all_vtx_uvs.push(uv);
 
+                        let uv2 = match &raw_uv2 {
+                            Some(uvs) => Vec2::new(uvs[rv][0], 1.0 - uvs[rv][1]),
+                            None => Vec2::ZERO,
+                        };
+                        all_vtx_uv2s.push(uv2);
+
                         let col = match &raw_col {
                             Some(cols) => cols[rv],
                             None => Vec4::ZERO,
@@ -1812,6 +1836,13 @@ fn import_gltf_or_glb_bytes(
             AttributeDomain::Vertex,
             "uv",
             AttributeColumn::from_vec2(all_vtx_uvs),
+        )?;
+    }
+    if saw_any_uv2 {
+        geo.insert_attrib(
+            AttributeDomain::Vertex,
+            "uv2",
+            AttributeColumn::from_vec2(all_vtx_uv2s),
         )?;
     }
     if saw_any_color {

@@ -95,6 +95,8 @@ enum ColorModeArg {
     #[value(alias = "cd_a")]
     CdA,
     Normal,
+    #[value(alias = "uv_checker")]
+    UvChecker,
 }
 
 impl From<ColorModeArg> for RenderColorMode {
@@ -104,6 +106,7 @@ impl From<ColorModeArg> for RenderColorMode {
             ColorModeArg::CdRgb => RenderColorMode::CdRgb,
             ColorModeArg::CdA => RenderColorMode::CdA,
             ColorModeArg::Normal => RenderColorMode::Normal,
+            ColorModeArg::UvChecker => RenderColorMode::UvChecker,
         }
     }
 }
@@ -151,8 +154,8 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
 
-        /// Square pixel resolution for '--render' snapshot
-        #[arg(long, default_value_t = 768)]
+        /// Square pixel resolution for '--render' snapshot (alias: '--size')
+        #[arg(long, alias = "size", default_value_t = 768)]
         render_size: u32,
 
         /// Focus 3D section-box on a specific named group for close-up rendering
@@ -189,12 +192,12 @@ enum Commands {
         #[arg(short, long)]
         node: Option<String>,
 
-        /// Shading color mode (`material`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`)
+        /// Shading color mode (`material`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`, `uv-checker` / `uv_checker`)
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
 
-        /// Output square image size in pixels
-        #[arg(long, default_value_t = 768)]
+        /// Output square image size in pixels (alias: '--render-size')
+        #[arg(long, alias = "render-size", default_value_t = 768)]
         size: u32,
 
         /// Focus 3D section-box on a specific named group for close-up rendering
@@ -762,5 +765,108 @@ mod cli_tests {
 
         assert!(Cli::try_parse_from(["polyinvoker", "serve"]).is_err());
         assert!(Cli::try_parse_from(["polyinvoker", "serve", "foo.toml", "--demo"]).is_err());
+    }
+
+    #[test]
+    fn eval_and_render_accept_both_size_and_render_size_flags() {
+        let eval_alias = Cli::try_parse_from([
+            "polyinvoker",
+            "eval",
+            "a.toml",
+            "--render",
+            "a.png",
+            "--size",
+            "512",
+        ])
+        .expect("eval --size alias should parse");
+        match eval_alias.command {
+            Commands::Eval { render_size, .. } => assert_eq!(render_size, 512),
+            _ => panic!("expected Eval"),
+        }
+
+        let eval_canon = Cli::try_parse_from([
+            "polyinvoker",
+            "eval",
+            "a.toml",
+            "--render",
+            "a.png",
+            "--render-size",
+            "1024",
+        ])
+        .expect("eval --render-size should parse");
+        match eval_canon.command {
+            Commands::Eval { render_size, .. } => assert_eq!(render_size, 1024),
+            _ => panic!("expected Eval"),
+        }
+
+        let render_alias = Cli::try_parse_from([
+            "polyinvoker",
+            "render",
+            "a.toml",
+            "--out",
+            "a.png",
+            "--render-size",
+            "512",
+        ])
+        .expect("render --render-size alias should parse");
+        match render_alias.command {
+            Commands::Render { size, .. } => assert_eq!(size, 512),
+            _ => panic!("expected Render"),
+        }
+
+        let render_canon = Cli::try_parse_from([
+            "polyinvoker",
+            "render",
+            "a.toml",
+            "--out",
+            "a.png",
+            "--size",
+            "1024",
+        ])
+        .expect("render --size should parse");
+        match render_canon.command {
+            Commands::Render { size, .. } => assert_eq!(size, 1024),
+            _ => panic!("expected Render"),
+        }
+
+        let uv_kebab = Cli::try_parse_from([
+            "polyinvoker",
+            "render",
+            "a.toml",
+            "--out",
+            "a.png",
+            "--color-mode",
+            "uv-checker",
+        ])
+        .expect("render --color-mode uv-checker should parse");
+        match uv_kebab.command {
+            Commands::Render { color_mode, .. } => {
+                assert_eq!(
+                    RenderColorMode::from(color_mode),
+                    RenderColorMode::UvChecker
+                );
+            }
+            _ => panic!("expected Render"),
+        }
+
+        let uv_snake = Cli::try_parse_from([
+            "polyinvoker",
+            "eval",
+            "a.toml",
+            "--render",
+            "a.png",
+            "--color-mode",
+            "uv_checker",
+        ])
+        .expect("eval --color-mode uv_checker should parse");
+        match uv_snake.command {
+            Commands::Eval { color_mode, .. } => {
+                assert_eq!(
+                    RenderColorMode::from(color_mode),
+                    RenderColorMode::UvChecker
+                );
+            }
+            _ => panic!("expected Eval"),
+        }
     }
 }

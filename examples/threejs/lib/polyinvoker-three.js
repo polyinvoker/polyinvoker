@@ -210,8 +210,7 @@ export function enhancePolyInvokerScene(root, THREE, { leafAlphaTex = null, wind
     const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
     for (const m of mats) {
       if (!m) continue;
-      const isFoliageCard =
-        leafAlphaTex && (m.name === "foliage_cards" || (m.alphaTest > 0 && m.side === THREE.DoubleSide));
+      const isFoliageCard = Boolean(leafAlphaTex && m.alphaTest > 0);
       if (isFoliageCard) {
         // Cast dappled leaf shadows onto trunks/ground, while letting smooth spherical normals + _COLOR_0 crown AO
         // govern canopy volume without jagged shadow-map self-acne slicing across intersecting cards.

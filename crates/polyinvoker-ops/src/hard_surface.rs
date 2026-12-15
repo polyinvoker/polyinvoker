@@ -860,7 +860,7 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
 }
 
 // ============================================================================
-// 2. UV_PROJECT (Box / Triplanar / Planar Texture Coordinates `@uv`)
+// 2. UV_PROJECT (Box / Triplanar / Planar / Cylindrical / Spherical `@uv`)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -870,6 +870,8 @@ pub enum UvProjectMode {
     Box,
     Triplanar,
     Planar,
+    Cylindrical,
+    Spherical,
 }
 
 fn default_uv_scale() -> f32 {
@@ -892,7 +894,7 @@ pub struct UvProjectParams {
     /// UV tile scale factor in inverse meters (`1.0` = 1 UV unit per 1 meter).
     #[serde(default = "default_uv_scale")]
     pub scale: f32,
-    /// Projection normal axis for `planar` mode (`[0, 1, 0]` default).
+    /// Projection normal / polar axis for `planar`, `cylindrical`, and `spherical` modes (`[0, 1, 0]` default).
     #[serde(default = "default_up_3")]
     pub axis: [f32; 3],
     /// Constant UV offset added after scaling.
@@ -932,11 +934,15 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
         });
     }
     let planar_n = axis_v.normalize_or_zero();
-    if params.mode == UvProjectMode::Planar && planar_n == Vec3::ZERO {
+    if matches!(
+        params.mode,
+        UvProjectMode::Planar | UvProjectMode::Cylindrical | UvProjectMode::Spherical
+    ) && planar_n == Vec3::ZERO
+    {
         return Err(OpError::InvalidParam {
             op: "uv_project",
             param: "axis",
-            reason: "planar axis must be non-zero".to_string(),
+            reason: "projection axis must be non-zero".to_string(),
         });
     }
     let prim_filter: Option<Vec<bool>> = match &params.group {
@@ -988,6 +994,49 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
         .and_then(AttributeColumn::as_vec3);
     let offset = Vec2::from_array(params.offset);
 
+    // Compute selected-geometry AABB center & axial height bounds for cylindrical / spherical projection.
+    let (proj_center, h_min, h_span) = if matches!(
+        params.mode,
+        UvProjectMode::Cylindrical | UvProjectMode::Spherical
+    ) {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut has_any = false;
+        for prim_idx in 0..input.prim_count() {
+            let selected = prim_filter.as_ref().is_none_or(|m| m[prim_idx]);
+            if !selected || input.topology.prim_kind(prim_idx) != PrimKind::Polygon {
+                continue;
+            }
+            for &pt in input.topology.prim_points(prim_idx) {
+                let p = positions[pt as usize];
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+                has_any = true;
+            }
+        }
+        if has_any {
+            let center = (bmin + bmax) * 0.5;
+            let mut mn_h = f32::INFINITY;
+            let mut mx_h = f32::NEG_INFINITY;
+            for prim_idx in 0..input.prim_count() {
+                let selected = prim_filter.as_ref().is_none_or(|m| m[prim_idx]);
+                if !selected || input.topology.prim_kind(prim_idx) != PrimKind::Polygon {
+                    continue;
+                }
+                for &pt in input.topology.prim_points(prim_idx) {
+                    let h = (positions[pt as usize] - center).dot(planar_n);
+                    mn_h = mn_h.min(h);
+                    mx_h = mx_h.max(h);
+                }
+            }
+            (center, mn_h, (mx_h - mn_h).max(1e-6))
+        } else {
+            (Vec3::ZERO, 0.0, 1.0)
+        }
+    } else {
+        (Vec3::ZERO, 0.0, 1.0)
+    };
+
     let mut out_uv = vec![Vec2::ZERO; input.vertex_count()];
     for prim_idx in 0..input.prim_count() {
         let range = input.topology.prim_vertex_range(prim_idx);
@@ -997,6 +1046,78 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
                 for v in range {
                     out_uv[v] = prev[v];
                 }
+            }
+            continue;
+        }
+
+        if matches!(
+            params.mode,
+            UvProjectMode::Cylindrical | UvProjectMode::Spherical
+        ) {
+            let n = range.len();
+            let mut raw_uv: Vec<Vec2> = Vec::with_capacity(n);
+            let mut is_pole: Vec<bool> = Vec::with_capacity(n);
+            for v in range.clone() {
+                let p = positions[input.topology.vertex_to_point[v] as usize];
+                let rel = p - proj_center;
+                let rx = rel.dot(planar_u);
+                let ry = rel.dot(planar_v);
+                let rh = rel.dot(planar_n);
+                let r2 = rx * rx + ry * ry;
+                let pole = r2 <= 1e-10;
+                is_pole.push(pole);
+                let u = if pole {
+                    0.5
+                } else {
+                    libm::atan2f(ry, rx) / std::f32::consts::TAU + 0.5
+                };
+                let vv = match params.mode {
+                    UvProjectMode::Cylindrical => (rh - h_min) / h_span,
+                    UvProjectMode::Spherical => {
+                        let len = rel.length();
+                        if len > 1e-8 {
+                            libm::asinf((rh / len).clamp(-1.0, 1.0)) / std::f32::consts::PI + 0.5
+                        } else {
+                            0.5
+                        }
+                    }
+                    _ => 0.0,
+                };
+                raw_uv.push(Vec2::new(u, vv));
+            }
+
+            // Per-polygon seam unwrap across u = 0 <-> 1 so straddling triangles never wrap backwards.
+            if let Some(first_non_pole) = is_pole.iter().position(|&p| !p) {
+                let u_ref = raw_uv[first_non_pole].x;
+                let mut u_min = u_ref;
+                let mut u_sum = 0.0f32;
+                let mut non_pole_cnt = 0usize;
+                for i in 0..n {
+                    if !is_pole[i] {
+                        let du = raw_uv[i].x - u_ref;
+                        if du > 0.5 {
+                            raw_uv[i].x -= 1.0;
+                        } else if du < -0.5 {
+                            raw_uv[i].x += 1.0;
+                        }
+                        u_min = u_min.min(raw_uv[i].x);
+                        u_sum += raw_uv[i].x;
+                        non_pole_cnt += 1;
+                    }
+                }
+                let shift = if u_min < 0.0 { 1.0 } else { 0.0 };
+                let u_avg = (u_sum / non_pole_cnt as f32) + shift;
+                for i in 0..n {
+                    if is_pole[i] {
+                        raw_uv[i].x = u_avg;
+                    } else {
+                        raw_uv[i].x += shift;
+                    }
+                }
+            }
+
+            for (i, v) in range.enumerate() {
+                out_uv[v] = raw_uv[i] * params.scale + offset;
             }
             continue;
         }
@@ -1042,6 +1163,7 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
                     let uz = Vec2::new(p.x * vn.z.signum(), p.y);
                     (ux * wx + uy * wy + uz * wz) / wsum
                 }
+                UvProjectMode::Cylindrical | UvProjectMode::Spherical => unreachable!(),
             };
             out_uv[v] = uv * params.scale + offset;
         }

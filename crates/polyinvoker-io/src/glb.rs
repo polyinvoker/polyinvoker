@@ -296,6 +296,7 @@ struct RenderVertexKey {
     pos: [u32; 3],
     norm: [u32; 3],
     uv: [u32; 2],
+    uv2: [u32; 2],
     color: [u32; 4],
 }
 
@@ -604,6 +605,15 @@ impl GltfBuilder {
             .get_attrib(AttributeDomain::Point, "uv")
             .and_then(|c| c.as_vec2());
         let has_uv_attr = vtx_uvs.is_some() || pt_uvs.is_some();
+
+        let vtx_uv2s = geo
+            .get_attrib(AttributeDomain::Vertex, "uv2")
+            .and_then(|c| c.as_vec2());
+        let pt_uv2s = geo
+            .get_attrib(AttributeDomain::Point, "uv2")
+            .and_then(|c| c.as_vec2());
+        let has_uv2_attr = vtx_uv2s.is_some() || pt_uv2s.is_some();
+
         let emit_colors = has_any_color(geo);
 
         let mat_col = geo
@@ -662,9 +672,11 @@ impl GltfBuilder {
             let mut out_pos: Vec<Vec3> = Vec::new();
             let mut out_norm: Vec<Vec3> = Vec::new();
             let mut out_raw_uv: Vec<Vec2> = Vec::new();
+            let mut out_raw_uv2: Vec<Vec2> = Vec::new();
             let mut out_color: Vec<Vec4> = Vec::new();
             let mut indices: Vec<u32> = Vec::new();
             let mut saw_nonzero_uv = false;
+            let mut saw_nonzero_uv2 = false;
 
             for prim_idx in bucket_prims {
                 let range = geo.topology.prim_vertex_range(prim_idx);
@@ -699,6 +711,17 @@ impl GltfBuilder {
                         saw_nonzero_uv = true;
                     }
 
+                    let raw_uv2 = if let Some(vuv2) = vtx_uv2s {
+                        vuv2[v_idx]
+                    } else if let Some(puv2) = pt_uv2s {
+                        puv2[pt_idx]
+                    } else {
+                        Vec2::ZERO
+                    };
+                    if raw_uv2.x.abs() > 1e-7 || raw_uv2.y.abs() > 1e-7 {
+                        saw_nonzero_uv2 = true;
+                    }
+
                     let col = if emit_colors {
                         color_lookup(geo, v_idx, pt_idx, prim_idx).unwrap_or(Vec4::ZERO)
                     } else {
@@ -730,6 +753,7 @@ impl GltfBuilder {
                         pos: pos_key,
                         norm: norm_key,
                         uv: raw_uv.to_array().map(f32::to_bits),
+                        uv2: raw_uv2.to_array().map(f32::to_bits),
                         color: col_key,
                     };
 
@@ -739,6 +763,9 @@ impl GltfBuilder {
                         out_norm.push(n);
                         if has_uv_attr {
                             out_raw_uv.push(raw_uv);
+                        }
+                        if has_uv2_attr {
+                            out_raw_uv2.push(raw_uv2);
                         }
                         if emit_colors {
                             out_color.push(col);
@@ -760,6 +787,7 @@ impl GltfBuilder {
             }
 
             let emit_uvs = has_uv_attr && (!self.options.prune_zero_uvs || saw_nonzero_uv);
+            let emit_uv2s = has_uv2_attr && (!self.options.prune_zero_uvs || saw_nonzero_uv2);
             let mut attributes: BTreeMap<String, usize> = BTreeMap::new();
 
             // 1. INDICES (auto-downgrade to UNSIGNED_SHORT 5123 when vertex count <= 65535!)
@@ -927,14 +955,20 @@ impl GltfBuilder {
                 });
             }
 
-            // 4. TEXCOORD_0 (compact UNSIGNED_SHORT/SHORT normalized when in [0,1]/[-1,1], FLOAT for tiled UVs)
-            if emit_uvs {
+            // 4. TEXCOORD_0 & optional TEXCOORD_1 (compact UNSIGNED_SHORT/SHORT normalized when in [0,1]/[-1,1], FLOAT for tiled UVs)
+            for (attr_name, emit_chan, raw_uv_slice) in [
+                ("TEXCOORD_0", emit_uvs, &out_raw_uv),
+                ("TEXCOORD_1", emit_uv2s, &out_raw_uv2),
+            ] {
+                if !emit_chan {
+                    continue;
+                }
                 self.align4();
                 let uv_offset = self.bin.len();
                 let mut all_in_01 = self.options.quantize_mesh;
                 let mut all_in_m11 = self.options.quantize_mesh;
                 if self.options.quantize_mesh {
-                    for &raw in &out_raw_uv {
+                    for &raw in raw_uv_slice {
                         let u = raw.x;
                         let v = 1.0 - raw.y;
                         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
@@ -947,7 +981,7 @@ impl GltfBuilder {
                     }
                 }
                 let (uv_comp_type, uv_normalized) = if all_in_01 {
-                    for &raw in &out_raw_uv {
+                    for &raw in raw_uv_slice {
                         let qu = (raw.x.clamp(0.0, 1.0) * 65535.0).round() as u16;
                         let qv = ((1.0 - raw.y).clamp(0.0, 1.0) * 65535.0).round() as u16;
                         self.bin.extend_from_slice(&qu.to_le_bytes());
@@ -956,7 +990,7 @@ impl GltfBuilder {
                     (5123u32, true)
                 } else if all_in_m11 {
                     self.used_quantization_ext = true;
-                    for &raw in &out_raw_uv {
+                    for &raw in raw_uv_slice {
                         let qu = (raw.x.clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         let qv = ((1.0 - raw.y).clamp(-1.0, 1.0) * 32767.0).round() as i16;
                         self.bin.extend_from_slice(&qu.to_le_bytes());
@@ -964,7 +998,7 @@ impl GltfBuilder {
                     }
                     (5122u32, true)
                 } else {
-                    for &raw in &out_raw_uv {
+                    for &raw in raw_uv_slice {
                         let gltf_uv = [raw.x, 1.0 - raw.y];
                         for c in gltf_uv {
                             self.bin.extend_from_slice(&c.to_le_bytes());
@@ -980,13 +1014,13 @@ impl GltfBuilder {
                     byte_stride: None,
                     target: Some(34962),
                 });
-                attributes.insert("TEXCOORD_0".to_string(), self.accessors.len());
+                attributes.insert(attr_name.to_string(), self.accessors.len());
                 self.accessors.push(GltfAccessor {
                     buffer_view: self.buffer_views.len() - 1,
                     byte_offset: 0,
                     component_type: uv_comp_type,
                     normalized: uv_normalized,
-                    count: out_raw_uv.len(),
+                    count: raw_uv_slice.len(),
                     accessor_type: "VEC2",
                     min: None,
                     max: None,
