@@ -1,0 +1,56 @@
+[
+  {
+    "id": "P1_lowpoly_forge",
+    "title": "Top-Down RTS Stylized Blacksmith Forge & Bellows",
+    "archetype": "low_poly",
+    "poly_budget": 1200,
+    "module_span": null,
+    "sweep_sets": [],
+    "turn1_prompt": "Build a pure white-model 3D asset for a top-down strategy game: a **Blacksmith Forge & Bellows Station** (~1.8m wide x 1.4m deep x 1.9m tall, grounded cleanly at Y = 0.0). Include: (1) a tapered stone/brick hearth base with a recessed arched firebox opening, (2) an angled/stepped chimney hood rising above the hearth, (3) a side-mounted double-paddle bellows feeding a nozzle into the hearth side, and (4) a horn anvil seated on a timber stump beside the hearth (connected via a shared stone base flagstone so floating_components == 0). **HARD CONSTRAINT**: Total visual triangle count MUST be <= 1,200 triangles (note: 1 quad = 2 triangles)! Maximize silhouette readability per triangle without wasteful high-subdivision meshes.",
+    "turn3_revision": "Client revision request: **Keeping total visual triangles strictly <= 1,200**, add (1) a wooden-stave quenching water barrel seated on the hearth base opposite the bellows, and (2) upgrade the top of the chimney stack with a sloped rain-cap cowl supported by corner struts. Ensure zero floating parts and crisp silhouette readability."
+  },
+  {
+    "id": "P2_modular_arcade",
+    "title": "2.0m Snap-Grid Classical Vaulted Arcade Bay Module",
+    "archetype": "modular",
+    "poly_budget": null,
+    "module_span": 2.0,
+    "sweep_sets": [],
+    "turn1_prompt": "Build a pure white-model **Modular Snap-Grid Classical Arcade Wall Bay** designed to tile seamlessly along the X axis at an exact **2.000m pitch** (X must span [-1.000, +1.000], height ~3.2m, depth ~0.72m, grounded at Y = 0.0). Include: (1) molded pier plinths and chamfered/fluted half-piers at the X = -1.000 and X = +1.000 ends so two adjacent bays form complete piers, (2) a central arched opening with raised archivolt molding and a projecting keystone, and (3) an upper frieze and stepped cornice running along the front/rear (+Z/-Z) facades. **HARD CONSTRAINT**: No geometry (no plinths, cornices, or bevels) may protrude outside X in [-1.000, +1.000], and placing two copies at X = 0 and X = +2.000 must mate flush with zero gap and zero coplanar Z-fighting!",
+    "turn3_revision": "Client revision request: **Preserving exact X in [-1.000, +1.000] seamless horizontal tileability** (zero overhang, zero gap, zero Z-fighting across adjacent bays), add a 0.96m-tall stone balustrade spanning the lower arch opening (molded bottom sill rail, rhythm of profiled balusters, and beveled top handrail, with a central 0.56m-wide framed entry gap)."
+  },
+  {
+    "id": "P3_watchmaker_scene",
+    "title": "Watchmaker Workbench Corner Diorama Scene",
+    "archetype": "scene",
+    "poly_budget": null,
+    "module_span": null,
+    "sweep_sets": [],
+    "turn1_prompt": "Build a pure white-model **Watchmaker's Corner Diorama Scene** resting on a 2.4m x 2.0m studio floor slab (Y = 0.00..0.05). Populate the scene with believable real-world human ergonomic proportions and zero floating or interpenetrating objects: (1) a 0.76m-tall horologist workbench (~1.55m wide x 0.72m deep) with side drawer bank, footrest stretcher, and raised rear tool-stop lip, (2) a ~0.52m-tall round-seat wooden drafting stool with splayed legs & footring tucked in front of the bench, (3) an articulated dual-arm magnifier/task lamp clamped to the bench corner, (4) a rear riser/shelf rack holding storage canisters, and (5) small precision gear wheels & hand-tool clusters arranged neatly on the benchtop.",
+    "turn3_revision": "Client revision request: Clear a clean ~0.46m-diameter central work zone on top of the workbench and place a focal **Precision Movement Display Stand** there (stepped circular plinth + arched bell-jar frame cradling a miniature gear wheel assembly), and add a cylindrical foot-pedal scrap bin resting on the floor slab beside the outer workbench leg. Maintain zero floating components and clean spatial balance."
+  },
+  {
+    "id": "P4_parametric_scissor_lift",
+    "title": "Parametric Sim-Ready Industrial Scissor-Lift Platform",
+    "archetype": "parametric",
+    "poly_budget": null,
+    "module_span": null,
+    "sweep_sets": [
+      "lift_height=0.68,platform_w=1.10,deck_ext=0.00",
+      "lift_height=1.92,platform_w=1.50,deck_ext=0.45",
+      "lift_height=1.25,platform_w=1.30,deck_ext=0.25"
+    ],
+    "turn1_prompt": "Build a parameterized, simulation-ready pure white-model **Industrial Scissor-Lift Work Platform** grounded at Y = 0.0, driven by adjustable parameters `lift_height` (default 1.35, tested across 0.68..1.95) and `platform_w` (default 1.25, tested across 1.10..1.50; also declare `deck_ext = 0.0` for future extension). Include: (1) a heavy base chassis (~1.85m long x `platform_w` wide) with 4 corner wheel housings/casters touching Y = 0.0, (2) dual-side X-crossed scissor linkage arms + central hydraulic cylinder pinned kinematically so the arms stay physically connected between base and upper deck as `lift_height` changes, (3) an upper work platform at `Y = lift_height` with ~1.0m-tall tubular safety guardrails & toe-boards, (4) distinct named part hierarchy (`node_name` / OBJ `o <name>`), at least 1 top payload attachment anchor/marker, and simplified convex collision hull(s).",
+    "turn3_revision": "Client revision request: Activate a parameterized **Slide-Out Cantilever Extension Deck** controlled by `deck_ext` (default 0.35m, tested across 0.00..0.45m) sliding out from one end of the upper platform complete with telescoping side guardrails, and ensure that across ALL parameter sweeps (`lift_height` in 0.68..1.92, `platform_w` in 1.10..1.50, `deck_ext` in 0.00..0.45) every linkage arm, deck rail, and collision hull updates cleanly with zero floating/disconnected parts."
+  },
+  {
+    "id": "P5_hero_submersible",
+    "title": "Deep-Sea Dual-Ducted Vector Recon Submersible",
+    "archetype": "hero",
+    "poly_budget": null,
+    "module_span": null,
+    "sweep_sets": [],
+    "turn1_prompt": "Build a close-up pure white-model sculptural showcase of a **Deep-Sea Dual-Ducted Vector Recon Submersible** (~2.4m long, grounded cleanly on twin landing skids + struts at Y = 0.0). Achieve rich Primary -> Secondary -> Tertiary hard-surface form hierarchy: (1) streamlined pressure hull with a stepped multi-ring hemispherical bow viewport bezel & protective upper brow cowling, (2) bilateral tiltable shrouded/ducted thruster pods with multi-blade rotors, hub cones, and stator struts mounted on mid-hull outrigger sponsons, (3) dorsal sonar/hydrophone spine fairing & recessed equipment bay louvers, (4) tapered aft tailcone with control stabilizer, and (5) crisp chamfers and recessed armor inspection seams.",
+    "turn3_revision": "Client revision request: Upgrade the aft tail stabilizer into a **Twin-Cant V-Tail Rudder Assembly** with endplate tip winglets, and add an articulated **Twin-Jaw Scientific Sampling Claw & Belly Cradle** mounted under the forward hull behind the bow viewport without breaking skid ground contact or introducing floating parts."
+  }
+]

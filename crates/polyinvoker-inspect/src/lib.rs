@@ -2,6 +2,7 @@
 
 pub mod assertions;
 pub mod error;
+pub mod expressiveness;
 pub mod render;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,6 +17,11 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::assertions::eval_single_assertion;
 pub use crate::error::InspectError;
+pub use crate::expressiveness::{
+    CoreDimensionsReport, ExpressivenessArchetype, ExpressivenessDiagnostics,
+    ExpressivenessOptions, VisualExpressivenessReport, evaluate_visual_expressiveness,
+    normalize_for_double_blind_clay,
+};
 pub use crate::render::{
     RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
     render_quad_sheet_to_file,
@@ -1647,7 +1653,7 @@ fn polygon_intersection_area_2d(poly_a: &[Vec2], poly_b: &[Vec2]) -> f32 {
     total
 }
 
-fn detect_coplanar_z_fighting_faces(geo: &Geometry) -> Option<usize> {
+pub(crate) fn detect_coplanar_z_fighting_faces(geo: &Geometry) -> Option<usize> {
     struct PlaneFace<'a> {
         comp_root: usize,
         pts: &'a [u32],

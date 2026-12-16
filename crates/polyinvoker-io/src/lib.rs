@@ -24,11 +24,29 @@ pub use crate::glb_import::{
     GlbImportOptions, import_glb_bytes, import_glb_bytes_with_options, import_glb_file,
     import_glb_file_with_options,
 };
-pub use crate::obj::{to_obj_string, try_to_obj_string};
+pub use crate::obj::{
+    import_obj_file, import_obj_str, import_obj_str_with_weld, to_obj_string, try_to_obj_string,
+};
 pub use crate::pack::{
     PackedAssetEntry, ScenePlacement, SharedPackStats, compile_shared_scene_glb,
 };
 pub use crate::usda::to_usda_string;
+
+/// Imports a mesh file (`.glb`, `.gltf`, or `.obj`) from `path` into a [`Geometry`].
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_mesh_file(path: impl AsRef<Path>) -> Result<Geometry, IoError> {
+    let p = path.as_ref();
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "glb" | "gltf" => import_glb_file(p, 1e-5),
+        "obj" => import_obj_file(p),
+        _ => Err(IoError::UnsupportedFormat(p.to_path_buf())),
+    }
+}
 
 /// Supported export formats inferred from file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

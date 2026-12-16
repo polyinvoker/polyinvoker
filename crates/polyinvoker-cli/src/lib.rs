@@ -15,9 +15,13 @@ use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr};
 use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_to_file,
+    ExpressivenessArchetype, ExpressivenessOptions, GeoReport, RenderColorMode, RenderOptions,
+    RenderViewPreset, VisualExpressivenessReport, evaluate_visual_expressiveness, inspect_geometry,
+    normalize_for_double_blind_clay, render_quad_sheet_to_file,
 };
-use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
+use polyinvoker_io::{
+    EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
+};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered};
 use schemars::schema_for;
 use serde::Serialize;
@@ -85,6 +89,27 @@ impl From<PreviewRendererArg> for serve::PreviewRenderer {
         match value {
             PreviewRendererArg::Offline => Self::Offline,
             PreviewRendererArg::Threejs => Self::ThreeJs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ArchetypeArg {
+    Hero,
+    LowPoly,
+    Modular,
+    Scene,
+    Parametric,
+}
+
+impl From<ArchetypeArg> for ExpressivenessArchetype {
+    fn from(value: ArchetypeArg) -> Self {
+        match value {
+            ArchetypeArg::Hero => Self::Hero,
+            ArchetypeArg::LowPoly => Self::LowPoly,
+            ArchetypeArg::Modular => Self::Modular,
+            ArchetypeArg::Scene => Self::Scene,
+            ArchetypeArg::Parametric => Self::Parametric,
         }
     }
 }
@@ -367,6 +392,60 @@ enum Commands {
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
     },
+
+    /// Compute archetype-adaptive Quantitative Visual Expressiveness (`VEI-2.0`) and optional double-blind normalized Clay sheets for .toml/.json/.glb/.gltf/.obj
+    Score {
+        /// Path to Graph IR (.toml/.json) or mesh file (.glb/.gltf/.obj)
+        input: PathBuf,
+
+        /// Target asset archetype governing VEI-2.0 weights and automated engineering probes
+        #[arg(long, value_enum, default_value_t = ArchetypeArg::Hero)]
+        archetype: ArchetypeArg,
+
+        /// Override top-level `[params]` entries when scoring a Graph IR (`-p width=2.4`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Specific node to score when input is a Graph IR
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Maximum triangle budget for `--archetype low-poly` (default: 1200)
+        #[arg(long)]
+        poly_budget: Option<usize>,
+
+        /// Expected X snap-grid span in meters for `--archetype modular` (default: 2.0)
+        #[arg(long)]
+        module_span: Option<f32>,
+
+        /// Parameter-sweep override sets (`"k1=v1,k2=v2"`) for `--archetype parametric` on Graph IR inputs
+        #[arg(long = "sweep-set", value_name = "K=V,...")]
+        sweep_sets: Vec<String>,
+
+        /// Pre-generated variant mesh files (`.obj`/`.glb`) for `--archetype parametric` on external scripts
+        #[arg(long = "sweep-mesh", value_name = "PATH")]
+        sweep_meshes: Vec<PathBuf>,
+
+        /// Render double-blind stripped white-model `orbit6` (`3x2`) Clay PNG to this path
+        #[arg(long, value_name = "PNG_PATH")]
+        render_orbit6: Option<PathBuf>,
+
+        /// Render double-blind stripped white-model `diagnostic` (`2x2` Clay + Rear + Normals) PNG to this path
+        #[arg(long, value_name = "PNG_PATH")]
+        render_diagnostic: Option<PathBuf>,
+
+        /// Resolution for rendered double-blind sheets (default: 1200)
+        #[arg(long, default_value_t = 1200)]
+        render_size: u32,
+
+        /// Overlay wireframe outlines on rendered double-blind sheets
+        #[arg(long)]
+        outlines: bool,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -390,6 +469,12 @@ struct InspectSinglePayload {
     report: GeoReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     spreadsheet_sample: Option<SpreadsheetSample>,
+}
+
+#[derive(Serialize)]
+struct ScorePayload {
+    expressiveness: VisualExpressivenessReport,
+    report: GeoReport,
 }
 
 fn parse_focus_bounds_csv(raw: &str) -> Result<Aabb> {
@@ -746,6 +831,203 @@ fn run() -> Result<ExitCode> {
                 open,
                 root,
             })?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Score {
+            input,
+            archetype,
+            params,
+            node,
+            poly_budget,
+            module_span,
+            sweep_sets,
+            sweep_meshes,
+            render_orbit6,
+            render_diagnostic,
+            render_size,
+            outlines,
+            compact,
+        } => {
+            let ext = input
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_mesh_file = matches!(ext.as_str(), "glb" | "gltf" | "obj");
+
+            let (raw_geo, base_report, graph_opt) = if is_mesh_file {
+                let g = import_mesh_file(&input)
+                    .with_context(|| format!("failed to import mesh '{}'", input.display()))?;
+                let rep = inspect_geometry("imported_mesh", &g, 0.0, false, &[])?;
+                (g, rep, None)
+            } else {
+                let mut ir = load_graph_ir(&input)?;
+                let overrides = parse_param_overrides(&params, &ir)?;
+                ir.set_params(&overrides)?;
+                let engine = DagEngine::new();
+                let out = if let Some(ref target_node) = node {
+                    engine.eval_node(&ir, target_node, &[])?
+                } else {
+                    engine.eval_graph(&ir)?
+                };
+                ((*out.geometry).clone(), out.report, Some(ir))
+            };
+
+            let base_core = evaluate_visual_expressiveness(
+                &raw_geo,
+                &ExpressivenessOptions {
+                    archetype: ExpressivenessArchetype::Hero,
+                    ..Default::default()
+                },
+            )?
+            .vei_core;
+
+            let (sweep_pass_ratio, sweep_vei_ret) = if !sweep_sets.is_empty()
+                || !sweep_meshes.is_empty()
+            {
+                let mut total_variants = 0usize;
+                let mut passed_variants = 0usize;
+                let mut retained_sum = 0.0f64;
+
+                if let Some(base_ir) = &graph_opt {
+                    let engine = DagEngine::new();
+                    for set_str in &sweep_sets {
+                        total_variants += 1;
+                        let kv_list: Vec<String> = set_str
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        let mut var_ir = base_ir.clone();
+                        if let Ok(ovr) = parse_param_overrides(&kv_list, &var_ir)
+                            && var_ir.set_params(&ovr).is_ok()
+                        {
+                            let v_res = if let Some(ref target_node) = node {
+                                let asserts = var_ir
+                                    .output
+                                    .as_ref()
+                                    .map_or(&[][..], |o| o.assertions.as_slice());
+                                engine.eval_node(&var_ir, target_node, asserts)
+                            } else {
+                                engine.eval_graph(&var_ir)
+                            };
+                            if let Ok(v_out) = v_res {
+                                let th = &v_out.report.topology_health;
+                                if !th.has_nan
+                                    && th.degenerate_faces == 0
+                                    && th.floating_components == 0
+                                    && v_out.report.assertions_passed
+                                {
+                                    passed_variants += 1;
+                                }
+                                if let Ok(v_exp) = evaluate_visual_expressiveness(
+                                    &v_out.geometry,
+                                    &ExpressivenessOptions::default(),
+                                ) {
+                                    let ratio = if base_core > 1e-3 {
+                                        (v_exp.vei_core / base_core).clamp(0.0, 1.0)
+                                    } else {
+                                        1.0
+                                    };
+                                    retained_sum += ratio;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for mp in &sweep_meshes {
+                    total_variants += 1;
+                    if let Ok(mg) = import_mesh_file(mp)
+                        && let Ok(mrep) = inspect_geometry("sweep_variant", &mg, 0.0, false, &[])
+                    {
+                        let th = &mrep.topology_health;
+                        if !th.has_nan
+                            && mrep.counts.primitives > 0
+                            && th.degenerate_faces == 0
+                            && th.floating_components == 0
+                        {
+                            passed_variants += 1;
+                        }
+                        if let Ok(v_exp) =
+                            evaluate_visual_expressiveness(&mg, &ExpressivenessOptions::default())
+                        {
+                            let ratio = if base_core > 1e-3 {
+                                (v_exp.vei_core / base_core).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            retained_sum += ratio;
+                        }
+                    }
+                }
+
+                if total_variants > 0 {
+                    (
+                        Some(passed_variants as f64 / total_variants as f64),
+                        Some(retained_sum / total_variants as f64),
+                    )
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
+            let expressiveness = evaluate_visual_expressiveness(
+                &raw_geo,
+                &ExpressivenessOptions {
+                    archetype: archetype.into(),
+                    poly_budget,
+                    module_span,
+                    parametric_sweep_pass_ratio: sweep_pass_ratio,
+                    parametric_sweep_vei_retention: sweep_vei_ret,
+                },
+            )?;
+
+            if render_orbit6.is_some() || render_diagnostic.is_some() {
+                let blind_geo = normalize_for_double_blind_clay(&raw_geo)?;
+                if let Some(p_orb) = render_orbit6 {
+                    render_quad_sheet_to_file(
+                        &blind_geo,
+                        &p_orb,
+                        &RenderOptions {
+                            size: render_size,
+                            color_mode: RenderColorMode::Clay,
+                            view_preset: RenderViewPreset::Orbit6,
+                            outlines,
+                            show_grid: true,
+                            focus_bounds: None,
+                            focus_group: None,
+                        },
+                    )?;
+                }
+                if let Some(p_diag) = render_diagnostic {
+                    render_quad_sheet_to_file(
+                        &blind_geo,
+                        &p_diag,
+                        &RenderOptions {
+                            size: render_size,
+                            color_mode: RenderColorMode::Clay,
+                            view_preset: RenderViewPreset::Diagnostic,
+                            outlines,
+                            show_grid: true,
+                            focus_bounds: None,
+                            focus_group: None,
+                        },
+                    )?;
+                }
+            }
+
+            print_json(
+                &ScorePayload {
+                    expressiveness,
+                    report: base_report,
+                },
+                compact,
+            )?;
             Ok(ExitCode::SUCCESS)
         }
     }
