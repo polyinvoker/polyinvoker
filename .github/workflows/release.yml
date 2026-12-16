@@ -79,26 +79,31 @@ jobs:
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             ext: ""
+            zigbuild: false
           - platform: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             ext: ""
+            zigbuild: false
           - platform: darwin-arm64
-            os: macos-15-intel
+            os: ubuntu-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             ext: ""
+            zigbuild: true
           - platform: darwin-x64
-            os: macos-15-intel
+            os: ubuntu-latest
             target: x86_64-apple-darwin
             archive: tar.gz
             ext: ""
+            zigbuild: true
           - platform: win32-x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
             ext: ".exe"
+            zigbuild: false
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -107,7 +112,26 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.platform }}
-      - name: Build release binaries (polyinvoker & polyi)
+      - name: Set up Zig toolchain for macOS cross-compilation
+        if: matrix.zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+          cache-key: release-${{ matrix.platform }}
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Cross-compile macOS release binaries (polyinvoker & polyi)
+        if: matrix.zigbuild
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo zigbuild --release --locked --target ${{ matrix.target }} -p polyinvoker-cli --bins
+          file "target/${{ matrix.target }}/release/polyinvoker" | grep -q "Mach-O 64-bit"
+      - name: Build native release binaries (polyinvoker & polyi)
+        if: ${{ !matrix.zigbuild }}
         run: cargo build --release --locked --target ${{ matrix.target }} -p polyinvoker-cli --bins
       - name: Package Unix archive and npm raw binary
         if: matrix.archive == 'tar.gz'
@@ -136,12 +160,12 @@ jobs:
           Copy-Item "target/${{ matrix.target }}/release/polyinvoker.exe" "dist/npm-bins/${{ matrix.platform }}/polyinvoker.exe"
           Compress-Archive -Path $stage -DestinationPath "dist/release/polyinvoker-$tag-${{ matrix.platform }}.zip"
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}
           path: dist/release/*
       - name: Upload raw binary artifact for npm staging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: npm-bin-${{ matrix.platform }}
           path: dist/npm-bins/${{ matrix.platform }}/*
@@ -179,7 +203,7 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE "$STAGE/"
           tar -C dist -czf "dist/release/polyinvoker-${TAG}-wasm32.tar.gz" "polyinvoker-${TAG}-wasm32"
       - name: Upload WebAssembly release archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-wasm32
           path: dist/release/*
@@ -187,14 +211,14 @@ jobs:
   github-release:
     name: Create GitHub Release
     needs: [verify, build-binaries, build-wasm]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Download all release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true
@@ -227,12 +251,12 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: "https://registry.npmjs.org"
       - name: Download platform binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: npm-bin-*
           path: dist/npm-bins-raw

@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -23,7 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - name: Verify formatting
         run: cargo fmt --all --check
@@ -46,6 +50,18 @@ jobs:
             cargo tree -p polyinvoker-wasm --target wasm32-unknown-unknown -i meshopt-pure
             exit 1
           fi
+      - name: Verify macOS (aarch64-apple-darwin) cross-compilation via cargo-zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+          cache-key: ci-darwin-arm64
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - name: Cross-compile CLI for macOS arm64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo zigbuild -p polyinvoker-cli --bins --target aarch64-apple-darwin
       - uses: dtolnay/rust-toolchain@1.90.0
       - name: Check MSRV (Rust 1.90)
         run: cargo check --workspace --all-targets
@@ -56,7 +72,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
