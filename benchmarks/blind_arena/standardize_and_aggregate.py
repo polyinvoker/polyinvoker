@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Standardizes all (task, arm, turn) meshes into anonymized double-blind Clay PNGs,
-computes deterministic VEI-2.0 scorecards (including P4 parameter sweeps), and
+collects deterministic geometry & topology telemetry (`polyi inspect --blind-clay`), and
 aggregates position-swapped pairwise + chronology-blinded progression judge results
-into Bradley-Terry Elo ratings, bootstrap CIs, and Spearman correlation metrics.
+into Bradley-Terry Elo ratings and bootstrap CIs.
 """
 
 import argparse
@@ -21,29 +21,6 @@ def find_turn_deliverable(sdir: Path, turn: int):
         if p.exists() and p.stat().st_size > 0:
             return p
     return None
-
-
-def generate_free_modeling_sweep_meshes(sdir: Path, turn: int, sweep_sets):
-    """If Arm C created `build_turn_{turn}.py` or `model.py` supporting `--lift_height ...`, run sweeps."""
-    script_candidates = [
-        sdir / f"model_turn_{turn}.py",
-        sdir / "model.py",
-        sdir / "generate.py",
-    ]
-    script = next((p for p in script_candidates if p.exists()), None)
-    if script is None:
-        return []
-    out_meshes = []
-    for idx, sset in enumerate(sweep_sets):
-        out_obj = sdir / f"_sweep_t{turn}_{idx}.obj"
-        cli_args = [sys.executable, str(script), "--out", str(out_obj)]
-        for kv in sset.split(","):
-            k, v = kv.split("=")
-            cli_args.extend([f"--{k.strip()}", v.strip()])
-        p = subprocess.run(cli_args, cwd=str(sdir), capture_output=True, text=True, timeout=20)
-        if p.returncode == 0 and out_obj.exists() and out_obj.stat().st_size > 0:
-            out_meshes.append(out_obj)
-    return out_meshes
 
 
 def parse_sandbox_telemetry(sdir: Path):
@@ -76,7 +53,6 @@ def standardize_all(repo_root: Path, run_dir: Path, seed: int = 20261216):
 
     for task in tasks:
         tid = task["id"]
-        arch = task["archetype"].replace("_", "-")
         for arm in arms:
             sdir = run_dir / "sandboxes" / tid / arm
             # Shut down persistent MCP daemon if active
@@ -106,70 +82,65 @@ def standardize_all(repo_root: Path, run_dir: Path, seed: int = 20261216):
 
                 if deliv is None:
                     rec["valid"] = False
-                    rec["vei_final"] = 0.0
-                    rec["vei_core"] = 0.0
-                    rec["poly_efficiency"] = 0.0
-                    rec["archetype_fitness"] = 0.0
                     quant_records.append(rec)
                     secret_map[anon_id] = rec
                     continue
 
-                cmd = [
-                    polyi_bin,
-                    "score",
-                    str(deliv),
-                    "--archetype",
-                    arch,
-                    "--render-orbit6",
-                    str(orbit6_png),
-                    "--render-diagnostic",
-                    str(diag_png),
-                    "--render-size",
-                    "1200",
-                    "--compact",
-                ]
-                if task.get("poly_budget"):
-                    cmd.extend(["--poly-budget", str(task["poly_budget"])])
-                if task.get("module_span"):
-                    cmd.extend(["--module-span", str(task["module_span"])])
-                if task.get("sweep_sets"):
-                    # If a corresponding turn_{turn}.toml exists in arm_a/arm_b, run Graph IR parameter sweeps on it!
-                    toml_path = sdir / f"turn_{turn}.toml"
-                    if toml_path.exists():
-                        cmd[2] = str(toml_path)
-                        for sset in task["sweep_sets"]:
-                            cmd.extend(["--sweep-set", sset])
-                    elif arm == "arm_c_free_python":
-                        smeshes = generate_free_modeling_sweep_meshes(sdir, turn, task["sweep_sets"])
-                        for sm in smeshes:
-                            cmd.extend(["--sweep-mesh", str(sm)])
-                        if not smeshes:
-                            # Script did not support CLI parametric sweeps -> create 1 empty marker so sweep ratio = 0
-                            bad_obj = sdir / f"_missing_sweep_t{turn}.obj"
-                            bad_obj.write_text("# no parametric CLI support\n", encoding="utf-8")
-                            cmd.extend(["--sweep-mesh", str(bad_obj)])
-
-                # For low-poly archetype, overlay crisp wireframe outlines on diagnostic sheet? Keep orbit6 100% identical across all arms!
-                p = subprocess.run(cmd, capture_output=True, text=True)
-                if p.returncode != 0:
+                pi = subprocess.run(
+                    [polyi_bin, "inspect", str(deliv), "--blind-clay", "--compact"],
+                    capture_output=True,
+                    text=True,
+                )
+                pr_orb = subprocess.run(
+                    [
+                        polyi_bin,
+                        "render",
+                        str(deliv),
+                        "--out",
+                        str(orbit6_png),
+                        "--views",
+                        "orbit6",
+                        "--blind-clay",
+                        "--no-outlines",
+                        "--size",
+                        "1200",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                pr_diag = subprocess.run(
+                    [
+                        polyi_bin,
+                        "render",
+                        str(deliv),
+                        "--out",
+                        str(diag_png),
+                        "--views",
+                        "diagnostic",
+                        "--blind-clay",
+                        "--no-outlines",
+                        "--size",
+                        "1200",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if pi.returncode != 0 or pr_orb.returncode != 0 or pr_diag.returncode != 0:
                     rec["valid"] = False
-                    rec["error"] = p.stderr.strip()
-                    rec["vei_final"] = 0.0
-                    rec["vei_core"] = 0.0
-                    rec["poly_efficiency"] = 0.0
-                    rec["archetype_fitness"] = 0.0
+                    rec["error"] = (pi.stderr or pr_orb.stderr or pr_diag.stderr).strip()
                 else:
-                    payload = json.loads(p.stdout)
-                    exp = payload["expressiveness"]
-                    rep = payload["report"]
+                    rep = json.loads(pi.stdout)
+                    visual_tris = max(0, rep["counts"]["vertices"] - 2 * rep["counts"]["primitives"])
+                    bounds = rep["bounds"]
+                    span_err = (
+                        abs(float(bounds["size"][0]) - float(task["module_span"]))
+                        if bounds and task.get("module_span")
+                        else None
+                    )
                     rec["valid"] = True
-                    rec["vei_final"] = exp["final_score"]
-                    rec["vei_core"] = exp["vei_core"]
-                    rec["poly_efficiency"] = exp["poly_efficiency"]
-                    rec["archetype_fitness"] = exp["archetype_fitness"]
-                    rec["health_multiplier"] = exp["health_multiplier"]
-                    rec["dimensions"] = exp["dimensions"]
-                    rec["diagnostics"] = exp["diagnostics"]
+                    rec["visual_triangles"] = visual_tris
+                    rec["modular_span_error_m"] = round(span_err, 4) if span_err is not None else None
+                    rec["bounds"] = bounds
                     rec["topology_health"] = rep["topology_health"]
                     rec["craft_hints"] = [h["code"] for h in rep.get("craft_hints", [])]
 
@@ -201,14 +172,14 @@ def standardize_all(repo_root: Path, run_dir: Path, seed: int = 20261216):
                     if task["archetype"] == "low_poly":
                         extra_meta = (
                             f"\nMeasured triangle counts (budget <= {task['poly_budget']} tris): "
-                            f"Candidate_1 = {c1['diagnostics']['visual_triangles']} tris, "
-                            f"Candidate_2 = {c2['diagnostics']['visual_triangles']} tris."
+                            f"Candidate_1 = {c1['visual_triangles']} tris, "
+                            f"Candidate_2 = {c2['visual_triangles']} tris."
                         )
                     elif task["archetype"] == "modular":
                         extra_meta = (
                             f"\nMeasured X bounding spans (target = {task['module_span']:.3f}m): "
-                            f"Candidate_1 span error = {c1['diagnostics']['modular_span_error_m']:.4f}m, "
-                            f"Candidate_2 span error = {c2['diagnostics']['modular_span_error_m']:.4f}m."
+                            f"Candidate_1 span error = {c1['modular_span_error_m']:.4f}m, "
+                            f"Candidate_2 span error = {c2['modular_span_error_m']:.4f}m."
                         )
                     pairwise_jobs.append({
                         "job_id": jid,
@@ -259,7 +230,7 @@ def standardize_all(repo_root: Path, run_dir: Path, seed: int = 20261216):
                 })
 
     (run_dir / "results" / "secret_key.json").write_text(json.dumps(secret_map, indent=2), encoding="utf-8")
-    (run_dir / "results" / "quantitative_vei.json").write_text(json.dumps(quant_records, indent=2), encoding="utf-8")
+    (run_dir / "results" / "geometry_telemetry.json").write_text(json.dumps(quant_records, indent=2), encoding="utf-8")
     (run_dir / "results" / "pairwise_jobs.json").write_text(json.dumps(pairwise_jobs, indent=2), encoding="utf-8")
     (run_dir / "results" / "progression_jobs.json").write_text(json.dumps(progression_jobs, indent=2), encoding="utf-8")
     print(f"Standardized {len(quant_records)} snapshots -> {len(pairwise_jobs)} blind pairwise jobs + {len(progression_jobs)} blind progression jobs.")
@@ -294,34 +265,6 @@ def fit_bradley_terry_elo(arms, matches, iters=200, base_elo=1000.0):
     return {k: round(base_elo + 400.0 * math.log10(max(v, 1e-12)), 1) for k, v in strengths.items()}
 
 
-def spearman_rho(xs, ys):
-    n = len(xs)
-    if n < 3:
-        return 0.0
-
-    def rankdata(arr):
-        indexed = sorted(enumerate(arr), key=lambda t: t[1])
-        ranks = [0.0] * n
-        i = 0
-        while i < n:
-            j = i
-            while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
-                j += 1
-            avg_r = 0.5 * (i + j) + 1.0
-            for k in range(i, j + 1):
-                ranks[indexed[k][0]] = avg_r
-            i = j + 1
-        return ranks
-
-    rx = rankdata(xs)
-    ry = rankdata(ys)
-    mx = sum(rx) / n
-    my = sum(ry) / n
-    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
-    den = math.sqrt(max(1e-12, sum((a - mx) ** 2 for a in rx) * sum((b - my) ** 2 for b in ry)))
-    return round(num / den, 4)
-
-
 def weighted_rubric_score(rubric_dict):
     weights = {
         "spec_compliance": 0.20,
@@ -335,7 +278,7 @@ def weighted_rubric_score(rubric_dict):
 
 def aggregate_results(run_dir: Path):
     res_dir = run_dir / "results"
-    quant = json.loads((res_dir / "quantitative_vei.json").read_text(encoding="utf-8"))
+    quant = json.loads((res_dir / "geometry_telemetry.json").read_text(encoding="utf-8"))
     pair_jobs = json.loads((res_dir / "pairwise_jobs.json").read_text(encoding="utf-8"))
     prog_jobs = json.loads((res_dir / "progression_jobs.json").read_text(encoding="utf-8"))
     pair_out = json.loads((res_dir / "pairwise_judgments.json").read_text(encoding="utf-8"))
@@ -437,36 +380,25 @@ def aggregate_results(run_dir: Path):
         else:
             prog_stats[arm][tr]["regressed"] += 1
 
-    # Spearman rank correlation between objective VEI-2.0 (`vei_final`) and blind judge rubric (`S_judge`)
-    paired_vei = []
-    paired_judge = []
     per_snapshot = []
     for r in quant:
         key = (r["task_id"], r["arm"], r["turn"])
         j_list = rubric_accum.get(key, [])
         j_mean = round(sum(j_list) / len(j_list), 2) if j_list else None
-        if r.get("valid") and j_mean is not None:
-            paired_vei.append(r["vei_final"])
-            paired_judge.append(j_mean)
         per_snapshot.append({
             "task_id": r["task_id"],
             "archetype": r["archetype"],
             "arm": r["arm"],
             "turn": r["turn"],
             "anon_id": r["anon_id"],
-            "vei_final": r.get("vei_final", 0.0),
-            "vei_core": r.get("vei_core", 0.0),
-            "poly_efficiency": r.get("poly_efficiency", 0.0),
-            "archetype_fitness": r.get("archetype_fitness", 0.0),
             "blind_judge_score": j_mean,
-            "visual_triangles": r.get("diagnostics", {}).get("visual_triangles", 0),
+            "visual_triangles": r.get("visual_triangles", 0),
+            "topology_health": r.get("topology_health"),
             "orbit6_png": r["orbit6_png"],
             "diag_png": r["diag_png"],
         })
 
-    rho = spearman_rho(paired_vei, paired_judge)
-
-    # Per-arm summary by turn and archetype
+    # Per-arm summary by turn
     arm_summaries = {}
     for a in arms:
         a_snaps = [s for s in per_snapshot if s["arm"] == a]
@@ -474,7 +406,6 @@ def aggregate_results(run_dir: Path):
         for t in (1, 2, 3):
             ts = [s for s in a_snaps if s["turn"] == t]
             t_scores[f"turn_{t}"] = {
-                "mean_vei_final": round(sum(s["vei_final"] for s in ts) / max(len(ts), 1), 2),
                 "mean_blind_judge": round(sum(s["blind_judge_score"] or 0.0 for s in ts) / max(len(ts), 1), 2),
                 "elo": elo_by_turn[t][a],
             }
@@ -496,7 +427,6 @@ def aggregate_results(run_dir: Path):
         "pairwise_judgments": len(pair_out),
         "progression_judgments": len(prog_out),
         "position_swap_consistency_rate": round(consistent_swaps / max(total_swaps, 1), 4),
-        "vei_vs_blind_judge_spearman_rho": rho,
         "head_to_head": head_to_head,
         "arm_summaries": arm_summaries,
         "per_snapshot": per_snapshot,
@@ -504,7 +434,6 @@ def aggregate_results(run_dir: Path):
     (res_dir / "final_benchmark_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps({
         "position_swap_consistency_rate": summary["position_swap_consistency_rate"],
-        "vei_vs_blind_judge_spearman_rho": summary["vei_vs_blind_judge_spearman_rho"],
         "head_to_head": summary["head_to_head"],
         "arm_summaries": summary["arm_summaries"],
     }, indent=2))

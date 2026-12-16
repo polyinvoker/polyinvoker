@@ -253,19 +253,30 @@ def main():
     out_png = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else (SANDBOX_DIR / "preview_orbit6.png")
 
     t0 = time.perf_counter()
-    cmd = [
+    cmd_render = [
         POLYI_BIN,
-        "score",
+        "render",
         str(mesh_path),
-        "--render-orbit6",
+        "--out",
         str(out_png),
-        "--render-size",
+        "--views",
+        "orbit6",
+        "--blind-clay",
+        "--no-outlines",
+        "--size",
         "1024",
+    ]
+    cmd_inspect = [
+        POLYI_BIN,
+        "inspect",
+        str(mesh_path),
+        "--blind-clay",
         "--compact",
     ]
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    pr = subprocess.run(cmd_render, capture_output=True, text=True)
+    pi = subprocess.run(cmd_inspect, capture_output=True, text=True)
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    is_err = p.returncode != 0
+    is_err = pr.returncode != 0 or pi.returncode != 0
 
     with open(TELEMETRY_PATH, "a", encoding="utf-8") as tf:
         tf.write(json.dumps({
@@ -276,17 +287,17 @@ def main():
         }) + "\n")
 
     if is_err:
-        print(f"Mesh preview failed: {p.stderr.strip()}", file=sys.stderr)
+        err_msg = (pr.stderr or pi.stderr).strip()
+        print(f"Mesh preview failed: {err_msg}", file=sys.stderr)
         sys.exit(1)
 
-    raw = json.loads(p.stdout)
-    rep = raw["report"]
-    diag = raw["expressiveness"]["diagnostics"]
+    rep = json.loads(pi.stdout)
+    visual_tris = max(0, rep["counts"]["vertices"] - 2 * rep["counts"]["primitives"])
     neutral_summary = {
         "ok": True,
         "mesh": str(mesh_path.name),
         "preview_orbit6_png": str(out_png),
-        "visual_triangles": diag["visual_triangles"],
+        "visual_triangles": visual_tris,
         "points": rep["counts"]["points"],
         "primitives": rep["counts"]["primitives"],
         "bounds": rep["bounds"],

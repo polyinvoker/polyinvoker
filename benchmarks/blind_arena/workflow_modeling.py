@@ -117,19 +117,36 @@ async def run_trajectory(task, arm):
     t1_feedback_png = sdir / "_feedback_turn_1_orbit6.png"
     t1_stats_msg = ""
     if t1_file.exists():
-        p = subprocess.run(
-            [polyi_bin, "score", str(t1_file), "--render-orbit6", str(t1_feedback_png), "--render-size", "1024", "--compact"],
+        pr = subprocess.run(
+            [
+                polyi_bin,
+                "render",
+                str(t1_file),
+                "--out",
+                str(t1_feedback_png),
+                "--views",
+                "orbit6",
+                "--blind-clay",
+                "--no-outlines",
+                "--size",
+                "1024",
+            ],
             capture_output=True,
             text=True,
         )
-        if p.returncode == 0:
-            jd = json.loads(p.stdout)
-            diag = jd["expressiveness"]["diagnostics"]
-            th = jd["report"]["topology_health"]
-            b = jd["report"]["bounds"]
+        pi = subprocess.run(
+            [polyi_bin, "inspect", str(t1_file), "--blind-clay", "--compact"],
+            capture_output=True,
+            text=True,
+        )
+        if pr.returncode == 0 and pi.returncode == 0:
+            rep = json.loads(pi.stdout)
+            visual_tris = max(0, rep["counts"]["vertices"] - 2 * rep["counts"]["primitives"])
+            th = rep["topology_health"]
+            b = rep["bounds"]
             t1_stats_msg = (
                 f"\nMeasured Turn 1 geometry telemetry:\n"
-                f"- Visual triangles: {diag['visual_triangles']}\n"
+                f"- Visual triangles: {visual_tris}\n"
                 f"- Bounds min={b['min']}, max={b['max']}, size={b['size']}\n"
                 f"- Topology: is_manifold={th['is_manifold']}, is_watertight={th['is_watertight']}, "
                 f"degenerate_faces={th['degenerate_faces']}, floating_components={th['floating_components']}\n"

@@ -1,8 +1,8 @@
 //! Deterministic geometry telemetry (`GeoReport`), topology diagnostics, assertions, and headless 4-view PNG snapshots.
 
 pub mod assertions;
+pub mod blind_clay;
 pub mod error;
-pub mod expressiveness;
 pub mod render;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -17,11 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::assertions::eval_single_assertion;
 pub use crate::error::InspectError;
-pub use crate::expressiveness::{
-    CoreDimensionsReport, ExpressivenessArchetype, ExpressivenessDiagnostics,
-    ExpressivenessOptions, VisualExpressivenessReport, evaluate_visual_expressiveness,
-    normalize_for_double_blind_clay,
-};
+pub use crate::blind_clay::normalize_for_double_blind_clay;
 pub use crate::render::{
     RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
     render_quad_sheet_to_file,

@@ -651,12 +651,12 @@ fn build_views_for_preset(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PixelSample {
-    pub(crate) rgb: [u8; 3],
-    pub(crate) depth: f32,
-    pub(crate) normal: Vec3,
-    pub(crate) view_normal: Vec3,
-    pub(crate) hit: bool,
+struct PixelSample {
+    rgb: [u8; 3],
+    depth: f32,
+    normal: Vec3,
+    view_normal: Vec3,
+    hit: bool,
 }
 
 const SHADOW_MAP_RES: usize = 512;
@@ -1915,17 +1915,11 @@ fn clip_segment_2d(a: Vec3, b: Vec3, w: f32, h: f32) -> Option<(Vec3, Vec3)> {
     Some((a + d * t0, a + d * t1))
 }
 
-pub(crate) struct RawTileGrid {
-    pub(crate) grid_cols: usize,
-    pub(crate) grid_rows: usize,
-    pub(crate) tile_size: usize,
-    pub(crate) tiles: Vec<Vec<PixelSample>>,
-}
-
-pub(crate) fn render_tiles_raw(
+/// Renders a multi-view (`quad` `2x2`, `turntable` `2x2`, `orbit6` `3x2`, or `diagnostic` `2x2`) Z-buffer snapshot of `geo` into PNG bytes.
+pub fn render_quad_sheet_png(
     geo: &Geometry,
     options: &RenderOptions,
-) -> Result<RawTileGrid, InspectError> {
+) -> Result<Vec<u8>, InspectError> {
     let total_size = options.size.clamp(128, 4096) as usize;
     let even_size = total_size & !1;
     let tile_size = even_size / 2;
@@ -2001,26 +1995,6 @@ pub(crate) fn render_tiles_raw(
             )
         })
         .collect();
-
-    Ok(RawTileGrid {
-        grid_cols,
-        grid_rows,
-        tile_size,
-        tiles,
-    })
-}
-
-/// Renders a multi-view (`quad` `2x2`, `turntable` `2x2`, `orbit6` `3x2`, or `diagnostic` `2x2`) Z-buffer snapshot of `geo` into PNG bytes.
-pub fn render_quad_sheet_png(
-    geo: &Geometry,
-    options: &RenderOptions,
-) -> Result<Vec<u8>, InspectError> {
-    let RawTileGrid {
-        grid_cols,
-        grid_rows,
-        tile_size,
-        tiles,
-    } = render_tiles_raw(geo, options)?;
 
     let out_w = grid_cols * tile_size;
     let out_h = grid_rows * tile_size;
