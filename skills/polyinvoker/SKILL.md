@@ -1,141 +1,115 @@
 ---
 name: polyinvoker
-description: Build, customize, inspect, and export verified, engine-ready procedural 3D assets (.glb, .gltf, .usda, .obj) via PolyInvoker's pure-Rust MCP server and CLI without desktop DCC overhead.
+description: Compile, inspect, and export verified procedural 3D assets, modular level kits, low-poly game props, multi-object scenes, parametric mechanisms, and sculptural white-models (.glb, .gltf, .usda, .obj) via PolyInvoker's pure-Rust MCP server and CLI.
 ---
 
-# PolyInvoker 3D Asset Compiler Skill
+# PolyInvoker Spatial Content Compiler Skill
 
-Use this skill whenever the user wants to create, modify, dimension-check, fracture, or export procedural 3D models (architectural props, furniture, boulders, stylized foliage, ruins, revolved vessels/columns, convex physics colliders, or deduplicated multi-variant scene packs) using **PolyInvoker** (`polyinvoker` / `polyi`).
+Use this skill whenever creating, editing, validating, or exporting procedural 3D geometry with **PolyInvoker** (`polyinvoker` / `polyi`). PolyInvoker compiles declarative DAGs into verified, engine-ready `.glb`, `.gltf`, `.usda`, and `.obj` deliverables.
 
 ## Core Principles
 
-1. **Right-handed Y-up meters**: Positive `+Y` is up, ground rests at `Y = 0.0`, dimensions are in meters.
-2. **Reuse parameterized starter kits & reference showcases first**: Before authoring a complex graph from scratch, check `examples/kits/` (`staircase.toml`, `stone_archway.toml`, `wooden_crate.toml`, `stylized_boulder.toml`, `stylized_tree.toml`) and `examples/showcases/` (`revolved_ruins_kit.toml`, `smart_mask_shrine.toml`, `weathered_shrine_lantern.toml`, `overgrown_astrolabe.toml`), overriding their top-level `[params]` via `eval_graph(params=...)` or `patch_node(action="set_params", params=...)`.
-3. **Progressive schema discovery (save tokens)**:
-   - Call `list_operators` (optionally filtered by `category`) first for concise operator summaries, aliases, input counts, ordered `input_roles`, and minimal examples.
-   - Only call `get_operator_schema(op="<name>")` for the specific operator you are configuring (always check `input_roles` on multi-input ops like `copy_to_points`, `space_colonization`, `voronoi_fracture`, `boolean`, and `ray_project`).
-4. **Never guess geometry or field quality — inspect `GeoReport` + `attribute_stats` + `craft_hints`**:
-   - Always check `topology_health`, `bounds`, `assertions_passed`, `attribute_stats` (`min`, `max`, `mean`, `std_dev`, `zero_ratio` for numeric fields & `@Cd` luminance), AND non-blocking `craft_hints` (`micro_floating_gap`, `unbeveled_sharp_box`, `flat_uniform_appearance`, `heavy_instance_prototype`, `collapsed_instance_prototype`, `degenerate_field`).
-   - Calibrate noise frequency, amplitude, and smart-mask thresholds quantitatively via `attribute_stats` and assertions like `attrib.point.moss_mask.std_dev > 0.05` or `attrib.primitive.moss_mask.mean >= 0.15` (4-part `attrib.<domain>.<name>.<stat>` selects an exact domain; 3-part shorthand `attrib.<name>.<stat>` auto-prefers the first non-zero domain).
-   - Use `render_sheet` (or CLI `polyi render graph.toml --node <intermediate_node> --size 1024 --color-mode material|cd-rgb|cd-a|normal|uv-checker`) to visually verify silhouettes, intermediate sculpting steps, UV layout/stretch, and color/material separation: `material` renders glTF-accurate `@Cd` (linear RGBA → sRGB vertex colors, multiplied by `@base_color` when both are set, or material palette when `@Cd` is absent) plus `@emissive` glow and `@metallic`/`@roughness` specular highlights; `cd-rgb`/`cd-a` inspect raw attribute channels; `normal` isolates subtle geometric relief; `uv-checker` renders a 16×16 UV checkerboard with per-island pastel tints and highlights out-of-bounds `[0,1]` faces in red/orange (or missing UVs in magenta).
-5. **Derived Parameter Expressions (`$eval(...)`)**:
-   - Declare clean user-facing `[params]`, reference them directly as `"$param"` or `"${param}"`, and compute derived dimensions, center offsets, curve profile coordinates, or integer counts inline using `"$eval(...)"` (supports `int()`, `floor()`, `ceil()`, `round()`, e.g. `center = [0.0, "$eval(height * 0.5)", 0.0]`, `count = "$eval(int(steps) + 2)"`, `size = "$eval(vec3(w, run / steps + 0.012, d))"`). Avoid boilerplate `box(1,1,1) + attrib_expr` scaling hacks.
-6. **Respect `--root` workspace confinement**: All file reads (`path`, `subgraph.path`, `import_glb.path`) and writes (`export_path`, `render_path`, `output_path`) are confined inside the MCP `--root` directory. Pass `overwrite: true` explicitly when replacing existing files.
+1. **Right-handed Y-up meters**: `+Y` is up, `+Z` is front (`-Z` rear), `+X` is right, ground plane is `Y = 0.0`, units are meters.
+2. **Progressive operator discovery (save tokens)**:
+   - Call `list_operators` (filtered by `category`) first for concise summaries, aliases, input counts, ordered `input_roles`, and minimal examples.
+   - Call `get_operator_schema(op="<name>")` only for operators whose exact fields you need to check (always verify `input_roles` port order on multi-input ops like `copy_to_points`, `boolean`, `sweep`, `deform`, `ray_project`, `voronoi_fracture`, `space_colonization`).
+3. **Closed-loop quantitative + multi-view visual verification**:
+   - Inspect `GeoReport`: `topology_health` (`is_manifold`, `is_watertight`, `degenerate_faces`, `floating_components`), `bounds`, `counts`, `total_eval_time_ms` + `hot_nodes`, `assertions_passed`, AND `craft_hints` (`micro_floating_gap`, `coplanar_overlapping_faces` Z-fighting, `unbeveled_sharp_box`, `heavy_instance_prototype`, `collapsed_instance_prototype`). Pass `compact_report = true` during intermediate MCP edits to cut JSON tokens by ~65%.
+   - Eliminate 3D blind spots with multi-angle contact sheets (`views = "orbit6" | "diagnostic" | "turntable" | "quad"` on MCP `eval_graph`/`patch_node`/`render_sheet` or `--views` on CLI): **`orbit6`** (`F/B/T/L/R/ISO` `3×2`) exposes rear `-Z`, left `-X`, and top-down `T` layout defects immediately; **`diagnostic`** (`ISO CLAY + REAR CLAY + ISO NORM + ISO MAT/UV`) verifies form, rear silhouette, and normal flatness in one image. Always check `--color-mode clay` first so colors never mask weak 3D geometry.
+4. **Parameterized `$eval(...)` expressions**:
+   - Declare clean top-level `[params]`, reference via `"$param"`, and compute derived dimensions, positions, counts, and safety clamps inline with `"$eval(...)"` (supports `int()`, `floor()`, `ceil()`, `round()`, `min()`, `max()`, `clamp()`, `sin()`, `cos()`, `vec3(...)`).
+5. **Genre & constraint fidelity**:
+   - Match the target archetype, poly budget, snap grid, and era strictly. Never add plinths, moss, cracks, or weathering to clean industrial, architectural-kit, furniture, functional, or stylized game assets. (For trees, vines, boulders, or fractured ruins, read `references/organic-and-ruins.md`.)
 
-## Visual Craft Playbook (6-Stage Pure-Geometry Pipeline)
+---
 
-> **Genre Fidelity Rule**: Match the requested style, era, and material language strictly. Never add stone plinths, moss, rubble, cracks, chips, or weathering to clean sci-fi, industrial, modern product, furniture, or stylized assets unless explicitly requested.
+## Step 0: Route Every Request to Its Target Asset Archetype
 
-Pure-geometry models look "boxy" or "low-poly" when they stop at single-pass primitives, raw boolean cutouts, and coarse vertex colors. Under zero-texture `@Cd` rendering, **silhouette breaks, crisp panel seams, physical micro-chamfers, and vertex-density-backed shading** carry the visual weight normally hidden by image textures. Apply this 6-stage pipeline so exported `.glb`/`.usda` assets hold up in Three.js, Godot, Unity, Unreal, and Blender across any genre without external texture maps:
+Do **not** treat every 3D task as a high-poly freestanding hero monument! Before authoring nodes, classify the request into one of the **5 Spatial Asset Archetypes** and follow its specific engineering contract:
 
-### 1. Primary → Secondary → Tertiary Silhouette Hierarchy
-Never ship a bare primitive (`box`, `cylinder`) or raw boolean cutout as a finished hero asset:
-- **Primary (Massing)**: Overall chassis, appliance/product housing, furniture carcass, vessel body, or architectural volume.
-- **Secondary (Trim, Framing & Rotational Profiles)**: Add physical framing around every opening, bay, and seam — recessed vents, screen bezels, port collars, mounting flanges, window/door frames, stepped moldings (`curve` + `sweep`), and lathe-turned silhouettes (`curve` in XY with `x >= 0` → `revolve` / `lathe` for rotary dials, camera lenses, rims, wheels, vessels, domes, and columns; pass `thickness = 0.02..0.05` on open profiles for watertight hollow shells).
-- **Tertiary (Functional & Micro-Detail)**: Layer reusable `subgraph` or instanced micro-assets (`copy_to_points` with `pack_instances = true` and `color_attrib` → `_COLOR_0`) along seams and mounting rails — bolts, rivets, cables/hoses (`curve` + `sweep`), knobs, handles, cooling fins, louvers, OR optional ruin micro-details (bent rebar, vines via `space_colonization`, rubble/moss tufts) only when authoring weathered/ruined subjects.
+| Archetype | Typical Use Case | Poly / Eval Target | Primary Engineering Contract |
+| :--- | :--- | :--- | :--- |
+| **A. Low-Poly / Budget Prop** | RTS / mobile / isometric game props, stylized items, LODs | `150 – 2,000` tris (`< 15 ms`) | Strict triangle ceiling; bold macro silhouette & 1-step chamfers; **zero `subdivide`**; delete hidden caps |
+| **B. Modular Snap-Grid Kit** | Corridor/wall/archway/pipe/stair/roof level tiles | `400 – 6,000` prims (`< 25 ms`) | **Sacred snap planes** (`±W/2`); zero protruding plinths/bevels across seams; mandatory 2-tile seam check |
+| **C. Multi-Prop Scene / Diorama** | Workbenches, rooms, courtyards, street corners, table layouts | `3k – 35k` prims + GPU instances | **Ergonomic human scale**; `60/30/10` focal-to-clutter budget; `attrib_falloff` clearing; zero floating/overlap |
+| **D. Parametric & Sim-Ready** | Adjustable mechanisms, robotics links, physics props, CAD families | `< 40 ms` across param sweeps | **`$eval(clamp/max)` sweep invariance** (`0.5×–2.5×`); `@node_name` links; `@marker` anchors; convex colliders |
+| **E. Close-Up Hero Showcase** | Key sculptural/hard-surface centerpieces, museum white-models | `8k – 45k` prims (`< 100 ms`) | 3-scale Primary→Secondary→Tertiary silhouette, multi-step `extrude.steps` moldings, semi-sharp SubD & FWN |
 
-### 2. Surface Paneling, Seams & Recesses (Eliminate Flat Giant Quads)
-Never leave a large hull plate, casing face, tabletop, or wall slab as a single flat quad:
-1. Subdivide target surfaces to believable panel, slat, or block scale (e.g., armor plates, console/appliance housing panels, slatted vents/grilles, wooden planks/slats, or ashlar masonry/flagstones).
-2. Isolate target faces (`group_by_expr`) and write a deterministic per-primitive variation attribute (`@relief_mask` via `attrib_expr` — uniform/stepped for precision hardware and slats, or `fbm` + row stagger for organic/masonry relief).
-3. Run `extrude(individual_faces = true, inset = ..., inset_attrib = ..., distance = ..., distance_attrib = ...)` to carve crisp panel gaps, recessed louvers, expansion grooves, or mortar joints.
-4. Follow with selective `bevel(width = 0.004..0.04, width_attrib = ..., segments = 2, angle_threshold_deg = 35..42)` so edges catch clean specular rim light.
+---
 
-### 3. CSG Topology Hygiene & Optional Surface Damage
-Keep precision cutouts, housings, and carved solids strictly watertight (`is_manifold == true`, `degenerate_faces == 0`):
-- **Bevel primitives BEFORE `boolean(union)`**: Beveling post-CSG triangles risks non-manifold edges. Always chamfer/bevel clean input solids (housings, recessed bays, ports, frames, or structural blocks) first, then union.
-- **Prefer 2–3 stage hierarchical `boolean(union)`** over flat 10-way unions to prevent sliver faces. Always union overlapping solids *before* running `boolean(subtract)`, `clip`, or `voronoi_fracture`.
-- **Never blindly run `fuse` after clean Manifold `clip` or `space_colonization`**: Welding adjacent micro-bevels, louvers, or branch tips can *introduce* non-manifold edges.
-- **Optional — Weathered / Organic / Ruin Assets Only**:
-  - **`blast` Voronoi pieces *before* ground `clip(Y = 0)`**: Newly capped `clip_cut` faces do not inherit `@piece_centroid`, so blasting pieces after ground-clipping leaves open shells. Chained `clip` also overwrites `clip_cut` and drops `fracture_interior`.
-  - **Crisp fracture roughness**: Pre-erode outer surfaces lightly with masked `attrib_noise`/`fbm` + `worley` (keeping `Y = 0` grounding planes flat via `smoothstep(0.03, 0.20, @P.y)`). For small-scale stone/masonry chips, `clip(roughness_style = "ridge")` needs **`amplitude >= 0.04, frequency >= 12, detail = 3`** (use `"stepped"` for brick/strata), and subdivide broad ruin fracture caps so they do not facet coarsely against dense surfaces.
-  - **Controlled chunk scatter**: When displacing Voronoi pieces around `@piece_centroid`, rotate Vertex `@N` identically and clamp separation so chunks stay grounded instead of floating.
+## Archetype Playbooks
 
-### 4. Subdivide-Before-Color 3-Frequency `@Cd` & Multi-Material PBR
-Vertex color (`COLOR_0`) crispness is bounded by vertex density, and multi-part heroes need cross-part shading and balanced instancing:
-- **Localize `subdivide` to broad surfaces**: Bring broad hero surfaces to appropriate vertex spacing (`0.04m–0.45m` depending on asset scale) *before* baking `attrib_occlusion`, `measure(compute_curvature = true)`, and `@Cd` — do **not** globally subdivide dense 2-segment bevel strips.
-- **Tag `@mat_id` (or `@material`) BEFORE unified ground-context `attrib_occlusion`**: Merge the hero's parts with a local ground `grid` as input #2 (`inputs = ["hero_merged", "ground_ctx"]`) so all sub-assemblies cast authentic cross-part and base-contact AO (`0.0` = open, `1.0` = occluded).
-- **Bake 3 spatial frequencies into linear `@Cd` + explicit PBR slots** (`vec4(r, g, b, 1.0)`, typically `0.02..0.88` for ACES tone-mapping headroom; `@Cd` is preserved across `clip`/`boolean`/`voronoi_fracture`, and never double-darkened when `@base_color` is omitted; pair distinct Primitive `@material` slots with `@roughness`, `@metallic`, and `@emissive`):
-  - **Clean Industrial / Sci-Fi / Product**: Painted enamel or anodized alloy (`m=0.0..0.85, r=0.22..0.42`), brushed metal (`m=0.92, r=0.24`), matte rubber/polymer (`m=0.0, r=0.78`), crisp `@emissive` optics/LEDs/displays; drive `@Cd` with subtle contact `@ao` + clean micro-edge specular catchlights (`@curvature`) and subtle panel-to-panel tonal separation — **zero dirt, cracks, or moss**.
-  - **Warm Craft / Furniture / Stylized Props**: Warm wood grain/tone variation (`fbm` stretched along the grain axis), satin ceramic or lacquer (`m=0.0, r=0.28..0.45`), turned brass or chrome hardware (`m=0.90, r=0.22..0.30`), and clean contact shadows (`@ao` + soft `@curvature` edge lift).
-  - **Weathered / Outdoor / Ruin (Optional)**: Macro `@ao`/`@sky_occlusion` + damp waterline/grime streaks, meso thresholded `fbm` moss/lichen/verdigris patina patches, and micro convex `@curvature` arris wear + crevice darkening.
-- **Split `scatter` pools via `blast` on merged heroes**: Large housings or plinths dominate surface area and starve thin trims, cables, rings, or vines of scattered instances. `blast` by `@mat_id`/group into separate scatter targets, use `attrib_falloff` (`attrib_proximity` / `proximity_mask`) for spatial clearing or proximity-driven masks, and drive `copy_to_points(scale_attrib=..., color_attrib=..., pack_instances=true)`.
-- **Production foliage canopies (when authoring trees/plants)**: Grow curl-guided trunks with `space_colonization(trunk_height=..., curl_amplitude=..., attractor_weight_attrib="weight", basal_flare=...)` → `sweep` → ground `clip`. Prefer open bent crossed foliage cards (`grid` bent via `attrib_expr`, `[0,1]` UV0, spherical dome `@N`, `@double_sided = true`, `@alpha_cutoff = 0.45` emitting glTF `alphaMode: "MASK"` & USD `opacityThreshold`), aligned along `@branch_tangent` via `copy_to_points(pack_instances = true, align_to_normal = true)`.
+### Archetype A: Low-Poly / Stylized / Budget-Constrained Props
+Maximize visual readability **per triangle** while staying strictly under the triangle ceiling (note: 1 quad primitive = **2 triangles**, 1 `N`-gon = `N - 2` triangles; run `triangulate` or check `2 * quads + tris` when verifying strict triangle limits!):
+1. **Exaggerate macro proportions & tapers**: Use `deform(mode = "taper" | "bend")`, tapered `cylinder(radius_top = ...)`, `loft(..., interpolation = "linear", subdivisions = 1)`, and extruded `curve(mode = "ngon" | "rounded_rect" | "star" | "gear")` with low sample counts (`samples = 8..16`, `segments = 8..14`).
+2. **Ban wasteful subdivision**: **Never** run Catmull-Clark `subdivide` or 3-segment micro-bevels on low-poly assets. Use `normals(mode = "face_weighted", crease_angle_deg = 42.0)` for crisp shading for `0` extra triangles, and reserve `bevel(segments = 1, angle_threshold_deg = 48.0)` strictly for the primary outer hull silhouette if budget permits.
+3. **Cull unseen faces & weld**: Delete buried mating/bottom faces when flush-mounted via `blast`, avoid tiny 2mm rivets/bolts that sub-pixel alias at game camera distance, and assert `"primitives <= <budget>"`.
 
-### 5. Orientation, Parameter & Expression Trap Quick-Reference
-Avoid the highest-frequency authoring traps:
-- **`grid` vertex counts**: `rows` and `cols` are **vertex counts `>= 2`** (e.g. `rows = 2, cols = 2` is 1 quad — unlike `box.divisions` segment counts). Never pair `rows = 2, cols = 2` with `sin(u * PI)` profile pinching or the prototype collapses to a zero-area sliver (`collapsed_instance_prototype`).
-- **`curve(mode = "arc")`**: Defaults to the horizontal **`XZ` plane**.
-- **`revolve` (`lathe`)**: Partial `angle_deg` sweeps **`+X` around `+Y` into `-Z`** (author profiles in XY with `x >= 0`).
-- **2-input `sweep`**: Maps profile **`+X` inward on CCW** closed paths and **outward on CW** paths (chamfer + `resample` sharp closed corners for clean mitering). Single-input tubes take `radius`, `sides`, `caps` (there is no `circle` op or `cap_ends` field).
-- **Flat-bottomed ground prototypes**: Clamp `@P.y = max(@P.y, 0.0)` and keep low `tilt_jitter_deg` on ground-seated micro-props (feet, pads, fasteners, pebbles, or tufts) placed near `Y = 0` so rotated instances never dip below `bbox.min.y < 0` or float.
-- **`$eval(...)` integer helpers**: Use `int()`, `floor()`, `ceil()`, and `round()` directly inside `"$eval(...)"` expressions.
-- **Exact parameter names & expression syntax**:
-  - `fuse`: `distance` (not `tolerance`); `resample`: `segment_length` (not `length`);
-  - `uv_project` (`box`/`triplanar`/`planar`/`cylindrical`/`spherical`): `axis = [0.0, 1.0, 0.0]` `Vec3` (not `"y"`);
-  - `group_combine`: `group` + `mode` (not `result` / `op_mode`);
-  - `attrib_expr`: construct sub-vectors explicitly as `vec3(@Cd.x, @Cd.y, @Cd.z)` (`.xyz` / `.rgb` swizzles are unsupported).
+### Archetype B: Modular Snap-Grid Architecture & Level Kits
+Modular tiles fail in production whenever adjacent pieces gap, overhang their grid cell, or Z-fight on shared end-caps:
+1. **Sacred Snap Envelope & Pivot Convention**:
+   - Define module grid constants in `[params]` (`module_w = 2.0`, `module_h = 3.2`, `wall_t = 0.36`).
+   - Seat the module floor at `Y = 0.0` and span exact grid coordinates (`X ∈ [-module_w * 0.5, +module_w * 0.5]`). **Never** place base plinths, cornices, or bevels that protrude past `X = ±module_w * 0.5`! Keep cornices/baseboards protruding only along `±Z` (front/back facade depth), stopping flush at `X = ±module_w * 0.5`.
+   - When beveling a modular block, either bevel *before* slicing flush at `X = ±module_w * 0.5` with `clip` / `mirror`, or select only non-seam edges (`group_by_bounds` inside `[-module_w * 0.5 + 0.02, +module_w * 0.5 - 0.02]`) so the `X = ±module_w * 0.5` mating cross-section stays 100% planar and identical across Straight, Corner, and T-junction modules.
+2. **Avoid End-Cap Z-Fighting & Run a 2-Tile Seam Self-Test**:
+   - Note that two closed modules abutting at `X = +1.0` and `X = +1.0` have **opposite outward normals** (`+X` vs `-X`), which do *not* Z-fight as long as modules do not overlap past `X = ±1.000`! Overlap by even `5 mm` causes visible facade Z-fighting, while falling short by `5 mm` creates a `floating_components` gap!
+   - **Mandatory Verification Step**: Before finalizing, add or temporarily evaluate a 2-span test node (`duplicate(count = 2, translate = ["$module_w", 0.0, 0.0])`): confirm `bbox.size.x == 2 * module_w` (within `1 mm`), `coplanar_overlapping_faces == 0`, and inspect `orbit6` (`F` and `B` views) to verify cornices, dado rails, and arches flow seamlessly across the joint!
 
-### 6. UV Unwrapping & Lightmap Recipe (`uv_project` vs `uv_unwrap`)
-Choose the right UV operator for the downstream shading pipeline:
-- **Seamless tiling textures (`uv_project`)**: Use `uv_project(mode = "box" | "triplanar" | "planar" | "cylindrical" | "spherical", scale = ...)` when applying world-scale tiling PBR materials (brick, wood grain, rock, columns/vessels with `cylindrical`, domes with `spherical`). Tiling UVs intentionally extend beyond `[0,1]`.
-- **Non-overlapping `[0,1]` texture baking & lightmaps (`uv_unwrap` / `auto_uv` / `lightmap_uv`)**:
-  - **Albedo/Normal baking (`TEXCOORD_0`)**: Run `uv_unwrap(method = "smart_project" | "conformal", angle_limit_deg = 45.0, margin = 0.008, target_attrib = "uv")` (`smart_project` for crisp hard-surface panels/architecture; `conformal` for curved organic/revolved surfaces).
-  - **Unity / Godot / Three.js Lightmaps (`TEXCOORD_1` / `primvars:st1`)**: Keep your tiling `@uv` untouched and chain `uv_unwrap(target_attrib = "uv2", split_by_material = false, margin = 0.012)` — exports automatically to glTF `TEXCOORD_1` and OpenUSD `primvars:st1` with seam splits preserved.
-- **Verify UVs quantitatively & visually**:
-  - Assert `"uv.has_uv == true"`, `"uv.out_of_bounds_ratio == 0"`, `"uv.flipped_faces == 0"`, `"uv.coverage > 0.35"` (and `"uv.has_uv2 == true"` for lightmaps).
-  - Visually verify texel density, distortion, and seams with `polyi render asset.toml --size 1024 --color-mode uv-checker --out /tmp/uv.png` (or toggle **UV Checker** in `polyi serve`).
+### Archetype C: Multi-Prop Scenes, Dioramas & Spatial Composition
+Multi-object scenes look amateurish when props violate human scale, float `2 cm` off tables, interpenetrate, or waste 90% of polygons on tiny clutter:
+1. **Anchor to Real-World Ergonomic Scale (Meters)**:
+   - Seating surface: `0.45m` (`0.65m` high stool) · Table / desk top: `0.75m` · Standing workbench / counter: `0.90m`
+   - Doorway clear opening: `0.95m × 2.10m` · Balustrade / handrail: `0.95–1.05m` · Stair step: `0.17m` rise × `0.28m` run
+   - Tabletop props: lamp `0.38–0.52m` tall, mug/jar `0.10–0.14m`, hand tool `0.18–0.28m`.
+2. **`60 / 30 / 10` Visual Hierarchy & GPU Instancing**:
+   - Allocate `~60%` detail to the focal hero structure/furniture, `~30%` to secondary fixtures (shelving, lamps, stools), and `~10%` to repeated clutter (fasteners, jars, books, gears, stones) placed via `copy_to_points(pack_instances = true)` (or multi-variant `polyi pack`).
+3. **Collision-Free Seating & Clearance Zones**:
+   - Seat tabletop props at exact `Y = table_top_y` (verify `bbox.min.y` of each prop!).
+   - For scattered items, carve clean functional workzones/walkways first using 2-input `attrib_falloff(inputs = ["scatter_surface", "keepout_zone"], name = "spawn_density", mode = "subtract", inner_radius = 0.25, radius = 0.40)` -> `scatter(density_attrib = "spawn_density", relax_iterations = 10)` -> `ray_project` if surface is curved.
+   - Always inspect the **`T CLAY` (Top)** and **`F/R CLAY`** panels of `orbit6` to verify balanced spatial composition and zero prop-to-prop interpenetration!
 
-### 7. Dual-Budget Discipline & Visual Inspection Loop
-Match geometric density to the delivery mode and inspect intermediate nodes before exporting:
-- **Offline Static Showcase**: Generous detail budgets (`25k–120k` prims) are encouraged whenever every polygon contributes to silhouette, chamfer catchlights, or zero-texture `@Cd` fidelity. Export with `--target web` (`KHR_mesh_quantization` + binary `EXT_mesh_gpu_instancing`) or deduplicate multi-variant scenes with `polyi pack spec.toml -o out_dir/`.
-- **Interactive Live WASM Customizer**: Keep default segment counts and `attrib_occlusion.samples` (`12–18`) balanced so single-asset browser eval stays **`< 80 ms`**, or expose detail density as a `[params]` slider.
-- **Inspection loop (`--node` + `--size` / `--render-size`)**:
-  - Debug intermediate stages directly with `--node <name>` and high-res 4-views (`--size` and `--render-size` work interchangeably on both `polyi eval` and `polyi render`):
-    ```bash
-    polyi eval asset.toml --node primary_body --render /tmp/stage.png --render-size 1024
-    polyi render asset.toml --node final_out --size 1024 --color-mode material --out /tmp/final.png
-    polyi render asset.toml --node final_out --size 1024 --color-mode normal --out /tmp/normal.png
-    ```
-  - Always verify `assertions_passed == true`, `is_manifold == true`, `is_watertight == true`, `degenerate_faces == 0`, and `craft_hints == []` — never rely on external textures to mask flat geometry.
+### Archetype D: Parametric Asset Families & Sim-Ready Functional Mechanisms
+Functional assets must remain valid across their entire `[params]` space and export clean kinematic/collision metadata:
+1. **Parameter-Sweep Invariance (`0.5× – 2.5×` Stress-Test)**:
+   - Guard all `$eval(...)` formulas against degenerate geometry when user parameters shrink or stretch:
+     - Clamp thicknesses & clearances: `width = "$eval(max(0.015, platform_w * 0.04))"`
+     - Derive integer counts safely: `count = "$eval(int(max(2, round(span / 0.45))))"`
+     - Link kinematic sub-parts trigonometrically (e.g. scissor-lift pin centers & arm length `L` linked via `cos_a = sqrt(max(0.05, 1.0 - pow(h / L, 2)))` or direct endpoint curve/sweep) so mechanisms **never disconnect** as `lift_height` or `extension` changes!
+   - **Test 2+ extreme parameter sets** via `patch_node(action = "set_params", params = {...})` during authoring to prove assertions hold across min/max bounds!
+2. **Scene-Graph Part Naming, Attachment Markers & Convex Colliders**:
+   - Tag distinct functional parts (`attrib_create(domain = "primitive", name = "node_name", value = "base_frame" | "scissor_arms" | "deck_platform")`) before `merge` so exported `.glb`/`.usda` preserves named sub-meshes.
+   - Emit exact attachment/hinge/payload sockets via `points_to_markers(prefix = "anchor_", orient_mode = "normal")` (`@marker`).
+   - Generate simulation-ready convex collision hulls via `convex_decomposition(max_hulls = 8..16, concavity_threshold = 0.04, tag_node_names = true)` and merge them with the visual mesh (automatically suffixed `-convcolonly` for `--target godot` and prefixed `UCX_` for `--target unity`).
 
-## Standard MCP Workflow
+### Archetype E: Close-Up Hero Showcases & Pure White-Model Sculptural Craft
+When close-up sculptural or industrial showcase quality is requested (tag `@material = "white_model"` for intentional zero-`@Cd` clay assets):
+1. **Primary → Secondary → Tertiary Form Hierarchy**:
+   - **Primary**: Bold non-boxy massing (`loft` across heterogeneous profiles e.g. `rounded_rect → ngon → arc`, `revolve` lathe silhouettes, or `deform(bend / taper / entasis / twist)` + `mirror` bilateral symmetry).
+   - **Secondary**: Architectural/industrial framing around every transition — 1-node parametric profiles (`curve(mode = "gear" | "star" | "ngon" | "rounded_rect")`) piped directly into multi-step `extrude(steps = [[0.0, 0.08], [0.02, 0.02], [0.03, 0.0], [0.0, -0.02]])` for stepped bezels, classical moldings, coffered vaults (`individual_faces = true, steps = ...`), and phase-meshed gear trains (`start_angle_deg = 180.0 / teeth`), plus `thicken(even_thickness = true)` double-sided cowlings/canopies.
+   - **Tertiary**: Coplanar recessed armor/panel grooves via `bevel(width = 0.004, segments = 2, groove_depth = 0.004, group = "panel", only_group_border = true)`, OpenSubdiv semi-sharp fillets (`subdivide(iterations = 2, crease_angle_deg = 42.0, crease_weight = 1.6)`), superellipse arris catchlights (`bevel(profile = 0.80, segments = 2)`), and final `normals(mode = "face_weighted", crease_angle_deg = 42.0, weight_power = 2.0)`.
+2. **Optional Multi-Material PBR & UV Unwrapping (Only When Colored/Textured Output Is Requested)**:
+   - Assign semantic `@material`, `@roughness`, `@metallic`, `@emissive`, or 3-frequency `@Cd` driven by 2-input `attrib_occlusion` (`@ao`) + `measure` (`@curvature`).
+   - Use `uv_project` for seamless tiling materials or `uv_unwrap(method = "smart_project" | "conformal", target_attrib = "uv" | "uv2")` for non-overlapping `[0, 1]` bake/lightmap atlases (verify via `--color-mode uv-checker`).
 
-1. **Discover operators incrementally**:
-   - `list_operators(category="curves")` -> pick canonical `op` or alias (`delete`, `array`, `tag`, `select`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `colliders`, `fracture`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`).
-   - `get_operator_schema(op="uv_unwrap")` -> check exact fields and defaults.
-2. **Draft & evaluate with assertions + `craft_hints`**:
-   - Express custom domain metadata generically using Primitive `@extra_<key>` attributes (mapped automatically to glTF `node.extras` and OpenUSD `custom polyinvoker:<key>`).
-   - Call `eval_graph` with solid assertions (`bbox.min.y >= -0.001`, `has_nan == false`, `is_manifold == true`, `is_watertight == true`, `degenerate_faces == 0`, `floating_components == 0`).
-3. **Iterate with LRU content-addressed caching (512 MiB / 1024 entries)**:
-   - Use `patch_node(action="set_params", params={...})`, `"upsert"`, `"remove"`, or `"set_output"`.
-   - When assertions fail, MCP sets `isError: true` while still returning the complete `GeoReport` JSON payload (consistent with CLI exit code `2`).
-   - Call `close_session(graph_id="...")` when finished with temporary sessions.
-4. **Visual check & engine-ready export (`web` / `godot` / `unity`)**:
-   - Call `render_sheet(inline_base64=true, ...)` to visually verify.
-   - Call `export_asset(output_path="...", target="web"|"godot"|"unity", overwrite=true)` so quantization, GPU instancing, and physics collider naming (`-convcolonly` for Godot 4, `UCX_` for Unity) match the destination runtime automatically.
+---
 
-## CLI Quick Reference
+## High-Frequency Operator & Orientation Trap Quick-Reference
 
-```bash
-# Export with engine presets (`web`, `godot`, `unity`) and 4-view PNG preview (`--render-size` / `--size` aliases)
-polyi eval examples/showcases/smart_mask_shrine.toml --target web --out out/shrine.glb --render out/shrine.png --render-size 1024
-polyi eval examples/core/fractured_pillar_colliders.toml --node sim_colliders --target godot --out out/pillar_godot.glb
-polyi eval examples/core/fractured_pillar_colliders.toml --node sim_colliders --target unity --out out/pillar_unity.glb
+- **`grid` vertex counts**: `rows` and `cols` are **vertex counts `>= 2`** (`rows = 2, cols = 2` = 1 quad, unlike `box.divisions` segment counts).
+- **`curve` planar profiles**: `arc`, `rounded_rect`, `ngon`, `star`, and `gear` generate points in the horizontal **`XZ` plane** centered at `center` (`rounded_rect`, `ngon`, `star`, and `gear` are always closed and extrude directly into watertight 3D solids via `extrude`!).
+- **`revolve` (`lathe`)**: Author profiles in `XY` (`x >= 0`); partial `angle_deg` sweeps **`+X` around `+Y` into `-Z`**. Pass `thickness > 0` on open profiles for 1-node hollow vessels, or pipe open revolved canopies into `thicken(even_thickness = true)`.
+- **2-input `sweep`**: Maps profile `+X` **inward on CCW** closed horizontal paths and **outward on CW** paths. Single-input circular sweep uses `radius`, `sides`, `caps`.
+- **CSG hygiene**: Always `bevel` clean primitives *before* `boolean(union/subtract)` rather than beveling post-CSG triangles; never blindly `fuse` after Manifold `boolean`/`clip`.
+- **Exact field names**: `duplicate.radial_axis` and `uv_project.axis` take `[f32; 3]` (e.g. `[0.0, 1.0, 0.0]`, not `"y"`); `fuse` uses `distance`; `resample` uses `segment_length`; `attrib_expr` constructs sub-vectors as `vec3(@Cd.x, @Cd.y, @Cd.z)` (no `.xyz` swizzle).
 
-# Render intermediate nodes or diagnostic color modes (`material`, `cd-rgb`, `cd-a`, `normal`, `uv-checker`)
-polyi render examples/showcases/smart_mask_shrine.toml --node final_shrine --size 1024 --color-mode normal --out out/shrine_normal.png
-polyi render examples/showcases/smart_mask_shrine.toml --node final_shrine --size 1024 --color-mode uv-checker --out out/shrine_uv.png
+---
 
-# Compile a multi-variant scene pack into one content-addressed shared .glb + manifest.json
-polyi pack scene.pack.toml --target web --out-dir out/pack/
+## Fast Low-Token MCP Iteration Workflow
 
-# Inspect JSON telemetry (including craft_hints) or focused operator schemas
-polyi inspect examples/showcases/revolved_ruins_kit.toml --sample 4
-polyi schema list --category curves
-polyi schema operators --op revolve
-
-# Launch local interactive 3D web studio or sandboxed stdio MCP server
-polyi serve --demo --open
-polyinvoker mcp --root .
-```
+1. **Discover**: `list_operators(category="...")` → `get_operator_schema(op="...")`.
+2. **Build & Batch-Patch**:
+   - Create session via `eval_graph(graph={...}, compact_report=true, render_path="stage1.png", views="orbit6", overwrite=true)`.
+   - Apply multi-node edits atomically in **one round-trip** via `patch_node(graph_id="...", action="batch", patches=[{"action":"upsert",...}, {"action":"rename","node_name":"old","new_node_name":"new"}, {"action":"set_params","params":{...}}], compact_report=true, render_path="stage2.png", views="orbit6", save_path="asset.toml", overwrite=true)`.
+3. **Verify & Export**:
+   - Visually inspect `orbit6` (and `diagnostic` when checking normals/UVs), confirm `assertions_passed == true` and `craft_hints == []` (and test parameter extremes or 2-tile snap seams when applicable!).
+   - Export via `export_asset(graph_id="...", output_path="asset.glb", target="web"|"godot"|"unity", overwrite=true)` and `close_session`.

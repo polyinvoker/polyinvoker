@@ -31,6 +31,10 @@ fn default_bevel_angle() -> f32 {
     35.0
 }
 
+fn default_bevel_profile() -> f32 {
+    0.5
+}
+
 fn default_true() -> bool {
     true
 }
@@ -45,15 +49,27 @@ pub struct BevelParams {
     /// (clamped `>= 0.0`, skipping edges where both endpoints evaluate to `0` so protected zones stay crisp).
     #[serde(default)]
     pub width_attrib: Option<String>,
-    /// Number of chamfer/fillet divisions across each beveled edge (`1` = flat chamfer, `2..=3` = curved fillet).
+    /// Number of chamfer/fillet divisions across each beveled edge (`1` = flat chamfer, `2..=8` = curved/profiled strip).
     #[serde(default = "default_bevel_segments")]
     pub segments: u32,
+    /// Cross-section profile curvature in `[0.0, 1.0]` (`0.5` default = smooth convex fillet; `0.0..0.2` = concave classical cove molding; `0.25` = flat chamfer; `0.75..1.0` = tight superellipse hard-edge catchlight).
+    #[serde(default = "default_bevel_profile")]
+    pub profile: f32,
+    /// Optional recessed panel-groove depth in meters (`default = 0.0`; positive values carve an inward V/U panel seam channel when `segments >= 2`, negative values raise a proud weld rib).
+    #[serde(default)]
+    pub groove_depth: f32,
     /// Minimum dihedral angle (degrees) between adjacent polygon normals to bevel (`35.0` default).
     #[serde(default = "default_bevel_angle")]
     pub angle_threshold_deg: f32,
     /// Optional `Point` or `Primitive` group restricting which edges are beveled.
     #[serde(default)]
     pub group: Option<String>,
+    /// When `true` with a `Primitive` `group`, bevel ONLY the boundary seam edges of `group` (even on coplanar `0°` surfaces, ignoring `angle_threshold_deg`).
+    #[serde(default)]
+    pub only_group_border: bool,
+    /// When `true`, bevel ONLY edges where adjacent faces have different `@material` tags (even on coplanar `0°` surfaces, ignoring `angle_threshold_deg`).
+    #[serde(default)]
+    pub only_material_seams: bool,
     /// Optional `@material` override applied specifically to newly created `bevel_faces`.
     #[serde(default)]
     pub bevel_material: Option<String>,
@@ -68,8 +84,12 @@ impl Default for BevelParams {
             width: default_bevel_width(),
             width_attrib: None,
             segments: default_bevel_segments(),
+            profile: default_bevel_profile(),
+            groove_depth: 0.0,
             angle_threshold_deg: default_bevel_angle(),
             group: None,
+            only_group_border: false,
+            only_material_seams: false,
             bevel_material: None,
             clamp_overlap: true,
         }
@@ -199,6 +219,15 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         }
     }
 
+    let profile =
+        crate::limits::EvalLimits::require_range_f32("bevel", "profile", params.profile, 0.0, 1.0)?;
+    let groove_depth = crate::limits::EvalLimits::require_range_f32(
+        "bevel",
+        "groove_depth",
+        params.groove_depth,
+        -100.0,
+        100.0,
+    )?;
     let angle_deg = crate::limits::EvalLimits::require_range_f32(
         "bevel",
         "angle_threshold_deg",
@@ -207,6 +236,9 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         179.9,
     )?;
     let angle_cos_thresh = libm::cosf(angle_deg.to_radians());
+    let src_mats = input
+        .get_attrib(AttributeDomain::Primitive, "material")
+        .and_then(AttributeColumn::as_strings);
 
     // Resolve optional per-vertex width scale from Point or Primitive attribute (`width_attrib`)
     let per_vertex_width_scale: Option<Vec<f32>> =
@@ -291,11 +323,27 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         {
             continue;
         }
-        if let Some(pm) = &group_prim_mask
-            && !pm[fa]
-            && !pm[fb]
-        {
+        if let Some(pm) = &group_prim_mask {
+            if params.only_group_border {
+                if pm[fa] == pm[fb] {
+                    continue;
+                }
+            } else if !pm[fa] && !pm[fb] {
+                continue;
+            }
+        } else if params.only_group_border {
             continue;
+        }
+        if params.only_material_seams {
+            let ma = src_mats
+                .map(|m| m[orig_prim_indices[fa]].as_str())
+                .unwrap_or("default");
+            let mb = src_mats
+                .map(|m| m[orig_prim_indices[fb]].as_str())
+                .unwrap_or("default");
+            if ma == mb {
+                continue;
+            }
         }
         if let Some(ptm) = &group_pt_mask
             && !(ptm[ekey.0 as usize] && ptm[ekey.1 as usize])
@@ -308,8 +356,9 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         {
             continue;
         }
+        let is_explicit_seam = params.only_group_border || params.only_material_seams;
         let dot = face_normals[fa].dot(face_normals[fb]).clamp(-1.0, 1.0);
-        if dot <= angle_cos_thresh {
+        if is_explicit_seam || dot <= angle_cos_thresh {
             beveled_edges.insert(ekey);
         }
     }
@@ -350,6 +399,7 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
     struct VertexCornerData {
         slots: Vec<(Vec<usize>, u32)>, // ordered runs of faces around V -> new corner point index
         orig_pos: Vec3,
+        out_normal: Vec3,
     }
     let mut vertex_corner_data: BTreeMap<u32, VertexCornerData> = BTreeMap::new();
 
@@ -569,11 +619,21 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             }
         }
 
+        let v_out_n = cyclic_faces
+            .iter()
+            .map(|&fi| face_normals[fi])
+            .sum::<Vec3>()
+            .normalize_or_zero();
         vertex_corner_data.insert(
             v,
             VertexCornerData {
                 slots,
                 orig_pos: p_v,
+                out_normal: if v_out_n == Vec3::ZERO {
+                    Vec3::Y
+                } else {
+                    v_out_n
+                },
             },
         );
     }
@@ -633,15 +693,35 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         }
         let p0 = new_positions[c_left as usize];
         let p2 = new_positions[c_right as usize];
-        let p1 = vertex_corner_data
+        let mid = 0.5 * (p0 + p2);
+        let (apex, v_norm) = vertex_corner_data
             .get(&orig_v)
-            .map_or((p0 + p2) * 0.5, |d| d.orig_pos);
+            .map_or((mid, Vec3::Y), |d| (d.orig_pos, d.out_normal));
+        let (ctrl, weight) = if profile >= 0.5 {
+            let s = (profile - 0.5) * 2.0;
+            (apex, 1.0 + 6.0 * s * s)
+        } else if profile >= 0.25 {
+            let s = (profile - 0.25) * 4.0;
+            (mid.lerp(apex, s), 1.0)
+        } else {
+            // Concave classical cove molding (`profile in [0.0, 0.25)`)
+            let s = (0.25 - profile) * 4.0;
+            (mid - (apex - mid) * s, 1.0)
+        };
         let mut pts = Vec::with_capacity(segs + 1);
         pts.push(c_left);
         for s in 1..segs {
             let t = s as f32 / segs as f32;
             let omt = 1.0 - t;
-            let pos = p0 * (omt * omt) + p1 * (2.0 * omt * t) + p2 * (t * t);
+            let b0 = omt * omt;
+            let b1 = 2.0 * weight * omt * t;
+            let b2 = t * t;
+            let denom = (b0 + b1 + b2).max(1e-8);
+            let mut pos = (p0 * b0 + ctrl * b1 + p2 * b2) / denom;
+            if groove_depth.abs() > 1e-7 {
+                let channel = libm::sinf(std::f32::consts::PI * t);
+                pos -= v_norm * (groove_depth * channel);
+            }
             let idx = new_positions.len() as u32;
             new_positions.push(pos);
             pts.push(idx);
@@ -762,7 +842,16 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             prim_src.push(src_face);
         } else {
             // Smooth spherical/Bezier apex fan connecting cleanly to all perimeter arc vertices
-            let center_pos = center * 0.35 + cdata.orig_pos * 0.65;
+            let push = if profile >= 0.25 {
+                ((profile - 0.25) / 0.25) * 0.65
+            } else {
+                -((0.25 - profile) / 0.25) * 0.55
+            }
+            .clamp(-0.55, 0.90);
+            let mut center_pos = center + (cdata.orig_pos - center) * push;
+            if groove_depth.abs() > 1e-7 {
+                center_pos -= cdata.out_normal * groove_depth;
+            }
             let c_idx = new_positions.len() as u32;
             new_positions.push(center_pos);
             let rl = ring_loop.len();
@@ -786,41 +875,22 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         out_polys.len(),
     )?;
 
-    // Build output topology & compute autosmooth vertex normals
-    let mut tris_for_normals: Vec<[u32; 3]> = Vec::with_capacity(out_polys.len() * 2);
-    // Note: keep original polygons (quads/n-gons), compute vertex normals across triangulated fans then map back per polygon corner!
-    let mut tri_to_vtx_range: Vec<(usize, usize)> = Vec::new();
-    let mut out_v2p: Vec<u32> = Vec::new();
-    let mut out_offsets: Vec<u32> = vec![0];
-    for p in &out_polys {
-        let start = out_v2p.len();
-        out_v2p.extend_from_slice(p);
-        out_offsets.push(out_v2p.len() as u32);
-        let p0 = p[0];
-        for i in 1..(p.len() - 1) {
-            tris_for_normals.push([p0, p[i], p[i + 1]]);
-            tri_to_vtx_range.push((start, i));
-        }
-    }
-    let tri_vtx_normals = compute_autosmooth_vertex_normals(
-        &new_positions,
-        &tris_for_normals,
-        params.angle_threshold_deg.max(45.0),
-    );
-    let mut out_vtx_normals = vec![Vec3::ZERO; out_v2p.len()];
-    for (t_idx, &(poly_start, tri_off)) in tri_to_vtx_range.iter().enumerate() {
-        out_vtx_normals[poly_start] += tri_vtx_normals[t_idx * 3];
-        out_vtx_normals[poly_start + tri_off] += tri_vtx_normals[t_idx * 3 + 1];
-        out_vtx_normals[poly_start + tri_off + 1] += tri_vtx_normals[t_idx * 3 + 2];
-    }
-    for n in &mut out_vtx_normals {
-        *n = n.normalize_or_zero();
-        if *n == Vec3::ZERO {
-            *n = Vec3::Y;
-        }
-    }
-
+    // Build output topology & compute Face-Weighted (`area^2`) auto-smooth vertex normals
     let mut out_geo = Geometry::from_points_and_polygons(new_positions, &out_polys)?;
+    let normal_crease_deg = if groove_depth.abs() > 1e-7 || profile < 0.25 {
+        38.0
+    } else if segs == 1 {
+        params.angle_threshold_deg.clamp(38.0, 44.0)
+    } else {
+        params.angle_threshold_deg.max(52.0)
+    };
+    let out_vtx_normals = crate::normals::compute_polygon_vertex_normals(
+        &out_geo,
+        crate::normals::NormalsMode::FaceWeighted,
+        normal_crease_deg,
+        2.0,
+        &HashSet::new(),
+    );
     out_geo.insert_attrib(
         AttributeDomain::Vertex,
         "N",

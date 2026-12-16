@@ -94,14 +94,29 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             { "op": "blast", "group": "top", "keep_selected": false }
         ),
         entry!(
-            "extrude", [], "modeling", "1", ["geometry"],
-            "Extrude selected polygon faces along normals or directions with optional per-face/point `distance_attrib` and `inset_attrib` fields.",
-            { "op": "extrude", "group": "top", "distance": 0.4, "inset": 0.05 }
+            "extrude", [], "modeling", "1", ["geometry_or_closed_curves"],
+            "Extrude polygon faces or cap+extrude closed polyline curves into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
+            { "op": "extrude", "group": "top", "steps": [[0.0, 0.25], [0.04, 0.03], [0.05, -0.04]] }
         ),
         entry!(
             "subdivide", [], "modeling", "1", ["geometry"],
             "Smooth and subdivide polygons using Catmull-Clark or simple linear refinement.",
             { "op": "subdivide", "mode": "catmull_clark", "iterations": 1 }
+        ),
+        entry!(
+            "normals", ["autosmooth", "facet", "cusp_normals"], "modeling", "1", ["geometry"],
+            "Recompute Face-Weighted (FWN), angle-weighted, smooth, or flat `@N` with dihedral `crease_angle_deg`, `hard_group` seams, and optional `reverse`.",
+            { "op": "normals", "mode": "face_weighted", "crease_angle_deg": 42.0, "weight_power": 2.0 }
+        ),
+        entry!(
+            "deform", ["spatial_deform", "curve_deform", "spline_deform"], "modeling", "1 or 2", ["geometry", "optional_backbone_curve"],
+            "Bend, twist, taper (with classical `entasis`), bulge, shear, or spline-wrap (`mode=\"curve\"` with 2nd input curve) geometry while transporting `@N` and instances.",
+            { "op": "deform", "mode": "bend", "axis": [0.0, 1.0, 0.0], "up_axis": [1.0, 0.0, 0.0], "angle_deg": 45.0 }
+        ),
+        entry!(
+            "mirror", ["symmetry"], "modeling", "1", ["geometry"],
+            "Clip across a symmetry plane (`axis` or `origin`+`normal`), flip mirrored winding, and weld the centerline seam into a watertight manifold.",
+            { "op": "mirror", "axis": "x", "clip_plane": true, "weld_seam": true }
         ),
         // ---- selection ----
         entry!(
@@ -163,8 +178,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         // ---- curves ----
         entry!(
             "curve", ["line", "path"], "curves", "0 or 1", ["optional_point_source"],
-            "Create straight polylines, Catmull-Rom/Bezier splines, XZ-plane arcs (`mode=\"arc\"`), helices, or hanging catenary curves.",
-            { "op": "curve", "mode": "catenary", "start": [-1.5, 1.2, 0.0], "end": [1.5, 1.2, 0.0], "sag": 0.25, "samples": 16 }
+            "Create polylines, Catmull-Rom/Bezier splines, XZ-plane arcs (`arc`), helices, catenaries, or closed profile loops (`rounded_rect`, `ngon`, `star`, `gear`).",
+            { "op": "curve", "mode": "gear", "sides": 16, "radius": 0.45, "inner_radius": 0.36, "tooth_taper": 0.25 }
         ),
         entry!(
             "resample", [], "curves", "1", ["polylines"],
@@ -180,6 +195,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "revolve", ["lathe"], "curves", "1", ["profile_curve"],
             "Revolve (lathe) a 2D/3D profile curve around an axis (partial `angle_deg` sweeps from `+X` around `+Y` into `-Z`) into a watertight column, vessel, dome, or hollow shell.",
             { "op": "revolve", "segments": 24, "angle_deg": 360.0, "caps": true, "thickness": 0.0 }
+        ),
+        entry!(
+            "loft", ["skin", "bridge"], "curves", "1+", ["profile_curve_0..N (or polygon mesh with bridge_group / open holes)"],
+            "Skin across 2+ heterogeneous profile curves (e.g. square -> octagon -> circle) or bridge polygon face loops into a smooth watertight mesh.",
+            { "op": "loft", "interpolation": "catmull_rom", "subdivisions": 4, "caps": true }
         ),
         entry!(
             "shortest_path", [], "curves", "1", ["surface_mesh"],
@@ -207,6 +227,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "bevel", [], "hard_surface", "1", ["solid_mesh"],
             "Chamfer or fillet sharp polyhedral edges with optional per-vertex/face `width_attrib` field modulation.",
             { "op": "bevel", "width": 0.03, "segments": 2, "angle_threshold_deg": 35.0 }
+        ),
+        entry!(
+            "thicken", ["solidify", "shell"], "hard_surface", "1", ["open_or_closed_surface"],
+            "Thicken open polygon sheets into watertight 2-manifold shells with miter-compensated `even_thickness` and `shell_outer`/`shell_inner`/`shell_rim` groups.",
+            { "op": "thicken", "thickness": 0.04, "offset_ratio": -1.0, "even_thickness": true }
         ),
         entry!(
             "uv_project", [], "hard_surface", "1", ["mesh"],

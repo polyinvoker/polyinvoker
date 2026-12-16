@@ -1,0 +1,591 @@
+# ==============================================================================
+# Flagship Pure White-Model Showcase A (Architectural & Sculptural):
+#   Gothic Flying-Buttress Sanctuary Baldachin
+#
+# Zero textures, zero @Cd vertex-color camouflage (`@material = "white_model"`).
+# 100% of visual expressiveness comes from pure 3D geometry & Clay lighting:
+#   - `mirror` 4-way watertight symmetry (`X` + `Z`)
+#   - `loft` square -> octagon -> circle column pedestals & flared capitals
+#   - `deform` (`twist` + `taper` classical `entasis`) Solomonic spiral-fluted columns
+#   - `deform` (2-input `curve` spline-wrap) pointed Gothic lancet archivolts,
+#     diagonal groin vault ribs, and outer flying-buttress flyer arches
+#   - `thicken` (`even_thickness = true`) + `deform(mode = "bend")` double-sided
+#     curved sanctuary canopy shell with upturned flying eaves
+#   - `bevel` (`profile = 0.08` classical concave cove moldings & `groove_depth`
+#     coplanar ashlar slab seams) + `normals(mode = "face_weighted")`
+#
+# Usage:
+#   polyi eval examples/showcases/clay_gothic_sanctuary_vault.toml --target web \
+#     --out out/clay_gothic_sanctuary.glb --render out/clay_gothic_sanctuary.png \
+#     --color-mode clay --render-size 1200
+# ==============================================================================
+
+[params]
+span = 2.30
+col_height = 2.25
+twist_deg = 135.0
+buttress_offset = 0.92
+eave_bend_deg = 22.0
+
+# ==============================================================================
+# 1. Stepped Cruciform Plinth with Concave Cove Moldings & Coplanar Slab Grooves
+# ==============================================================================
+[nodes.plinth_core_q]
+op = "box"
+size = ["$eval(span * 0.72)", 0.16, "$eval(span * 0.72)"]
+center = ["$eval(span * 0.34)", 0.08, "$eval(span * 0.34)"]
+divisions = [3, 1, 3]
+
+[nodes.plinth_core_x]
+op = "mirror"
+inputs = ["plinth_core_q"]
+axis = "x"
+
+[nodes.plinth_core_xz]
+op = "mirror"
+inputs = ["plinth_core_x"]
+axis = "z"
+
+[nodes.plinth_buttress_arm]
+op = "box"
+size = ["$eval(span + buttress_offset * 2.25)", 0.14, 0.72]
+center = [0.0, 0.07, "$eval(span * 0.50)"]
+divisions = [4, 1, 1]
+
+[nodes.plinth_buttress_arms_z]
+op = "mirror"
+inputs = ["plinth_buttress_arm"]
+axis = "z"
+
+[nodes.plinth_upper_tier]
+op = "box"
+size = ["$eval(span * 1.18)", 0.12, "$eval(span * 1.18)"]
+center = [0.0, 0.21, 0.0]
+divisions = [4, 1, 4]
+
+[nodes.plinth_upper_center_grp]
+op = "group_by_bounds"
+inputs = ["plinth_upper_tier"]
+group_name = "altar_court"
+domain = "primitive"
+min = ["$eval(-span * 0.34)", 0.25, "$eval(-span * 0.34)"]
+max = ["$eval(span * 0.34)", 0.30, "$eval(span * 0.34)"]
+
+# Carve crisp 6mm coplanar stone courtyard slab seam around inner sanctuary floor
+[nodes.plinth_upper_grooved]
+op = "bevel"
+inputs = ["plinth_upper_center_grp"]
+width = 0.016
+segments = 2
+groove_depth = 0.008
+group = "altar_court"
+only_group_border = true
+
+# Classical concave cove molding (`profile = 0.08`) along upper plinth perimeter
+[nodes.plinth_upper_cove]
+op = "bevel"
+inputs = ["plinth_upper_grooved"]
+width = 0.024
+segments = 3
+profile = 0.08
+angle_threshold_deg = 40.0
+
+[nodes.plinth_lower_bev]
+op = "bevel"
+inputs = ["plinth_core_xz"]
+width = 0.020
+segments = 2
+profile = 0.55
+
+[nodes.plinth_arms_bev]
+op = "bevel"
+inputs = ["plinth_buttress_arms_z"]
+width = 0.016
+segments = 2
+
+# ==============================================================================
+# 2. Corner Solomonic Columns: Square->Octagon->Circle Loft Base + Twisted Entasis Shaft
+# ==============================================================================
+[nodes.ped_sq]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.24, 0.26, -0.24],
+  [ 0.24, 0.26, -0.24],
+  [ 0.24, 0.26,  0.24],
+  [-0.24, 0.26,  0.24],
+]
+
+[nodes.ped_oct]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [ 0.21, 0.44,  0.00],
+  [ 0.15, 0.44,  0.15],
+  [ 0.00, 0.44,  0.21],
+  [-0.15, 0.44,  0.15],
+  [-0.21, 0.44,  0.00],
+  [-0.15, 0.44, -0.15],
+  [ 0.00, 0.44, -0.21],
+  [ 0.15, 0.44, -0.15],
+]
+
+[nodes.ped_circ]
+op = "curve"
+mode = "arc"
+center = [0.0, 0.60, 0.0]
+radius = 0.175
+samples = 24
+closed = true
+
+[nodes.col_pedestal]
+op = "loft"
+inputs = ["ped_sq", "ped_oct", "ped_circ"]
+interpolation = "catmull_rom"
+subdivisions = 4
+profile_samples = 24
+caps = true
+
+# 10-fluted column shaft -> helical `twist` -> classical `entasis` taper!
+[nodes.shaft_cyl]
+op = "cylinder"
+radius = 0.155
+height = "$eval(col_height - 0.58)"
+center = [0.0, "$eval(0.58 + (col_height - 0.58) * 0.5)", 0.0]
+segments = 40
+height_segments = 28
+caps = true
+
+[nodes.shaft_fluted]
+op = "attrib_expr"
+inputs = ["shaft_cyl"]
+domain = "point"
+expr = """
+  float y0 = 0.62;
+  float y1 = ${col_height} - 0.04;
+  float fade = smoothstep(y0, y0 + 0.10, @P.y) * (1.0 - smoothstep(y1 - 0.10, y1, @P.y));
+  float ang = atan2(@P.z, @P.x);
+  float r = length(vec2(@P.x, @P.z));
+  vec3 r_dir = r > 0.01 ? normalize(vec3(@P.x, 0.0, @P.z)) : vec3(0.0);
+  float flute = -0.018 * pow(0.5 + 0.5 * cos(ang * 10.0), 1.4) * fade;
+  @P = @P + r_dir * flute;
+"""
+
+[nodes.shaft_twisted]
+op = "deform"
+inputs = ["shaft_fluted"]
+mode = "twist"
+axis = [0.0, 1.0, 0.0]
+angle_deg = "$twist_deg"
+
+[nodes.shaft_entasis]
+op = "deform"
+inputs = ["shaft_twisted"]
+mode = "taper"
+axis = [0.0, 1.0, 0.0]
+scale_start = 1.02
+scale_end = 0.85
+taper_profile = "entasis"
+entasis = 0.048
+
+# Flared Gothic Capital (`loft` circle -> octagon -> square abacus)
+[nodes.cap_neck]
+op = "curve"
+mode = "arc"
+center = [0.0, "$eval(col_height - 0.02)", 0.0]
+radius = 0.145
+samples = 24
+closed = true
+
+[nodes.cap_bell]
+op = "curve"
+mode = "arc"
+center = [0.0, "$eval(col_height + 0.14)", 0.0]
+radius = 0.215
+samples = 24
+closed = true
+
+[nodes.cap_abacus]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  [-0.25, "$eval(col_height + 0.26)", -0.25],
+  [ 0.25, "$eval(col_height + 0.26)", -0.25],
+  [ 0.25, "$eval(col_height + 0.26)",  0.25],
+  [-0.25, "$eval(col_height + 0.26)",  0.25],
+]
+
+[nodes.col_capital]
+op = "loft"
+inputs = ["cap_neck", "cap_bell", "cap_abacus"]
+interpolation = "catmull_rom"
+subdivisions = 4
+profile_samples = 24
+caps = true
+
+[nodes.cap_top_block]
+op = "box"
+size = [0.52, 0.08, 0.52]
+center = [0.0, "$eval(col_height + 0.29)", 0.0]
+
+[nodes.cap_top_bev]
+op = "bevel"
+inputs = ["cap_top_block"]
+width = 0.015
+segments = 2
+profile = 0.15
+
+[nodes.single_column]
+op = "merge"
+inputs = ["col_pedestal", "shaft_entasis", "col_capital", "cap_top_bev"]
+
+[nodes.col_q1]
+op = "transform"
+inputs = ["single_column"]
+translate = ["$eval(span * 0.5)", 0.0, "$eval(span * 0.5)"]
+
+[nodes.cols_x]
+op = "mirror"
+inputs = ["col_q1"]
+axis = "x"
+
+[nodes.cols_four]
+op = "mirror"
+inputs = ["cols_x"]
+axis = "z"
+
+# ==============================================================================
+# 3. Pointed Gothic Archivolt Ribs & Diagonal Groin Ribs (`deform` Curve Spline-Wrap)
+# ==============================================================================
+[nodes.rib_beam_raw]
+op = "box"
+size = [0.16, 2.80, 0.22]
+center = [0.0, 1.40, 0.0]
+divisions = [2, 24, 2]
+
+[nodes.rib_beam_molded]
+op = "bevel"
+inputs = ["rib_beam_raw"]
+width = 0.028
+segments = 2
+profile = 0.12
+
+[nodes.half_lancet_curve]
+op = "curve"
+mode = "catmull_rom"
+samples = 20
+points = [
+  ["$eval(span * 0.5)", "$eval(col_height + 0.26)", "$eval(span * 0.5)"],
+  ["$eval(span * 0.43)", "$eval(col_height + 0.50)", "$eval(span * 0.5)"],
+  ["$eval(span * 0.22)", "$eval(col_height + 0.68)", "$eval(span * 0.5)"],
+  [-0.04, "$eval(col_height + 0.78)", "$eval(span * 0.5)"],
+]
+
+[nodes.lancet_half_rib]
+op = "deform"
+inputs = ["rib_beam_molded", "half_lancet_curve"]
+mode = "curve"
+axis = [0.0, 1.0, 0.0]
+up_axis = [0.0, 0.0, 1.0]
+stretch_to_fit = true
+
+[nodes.lancet_front_arch]
+op = "mirror"
+inputs = ["lancet_half_rib"]
+axis = "x"
+
+[nodes.lancet_fb_arches]
+op = "mirror"
+inputs = ["lancet_front_arch"]
+axis = "z"
+
+[nodes.lancet_lr_arches]
+op = "transform"
+inputs = ["lancet_fb_arches"]
+rotate_deg = [0.0, 90.0, 0.0]
+
+# Diagonal groin vault ribs converging underneath the canopy ceiling to central boss
+[nodes.diag_rib_curve]
+op = "curve"
+mode = "catmull_rom"
+samples = 22
+points = [
+  ["$eval(span * 0.5)", "$eval(col_height + 0.26)", "$eval(span * 0.5)"],
+  ["$eval(span * 0.34)", "$eval(col_height + 0.60)", "$eval(span * 0.34)"],
+  ["$eval(span * 0.15)", "$eval(col_height + 1.04)", "$eval(span * 0.15)"],
+  [-0.05, "$eval(col_height + 1.34)", -0.05],
+]
+
+[nodes.diag_rib_q1]
+op = "deform"
+inputs = ["rib_beam_molded", "diag_rib_curve"]
+mode = "curve"
+axis = [0.0, 1.0, 0.0]
+up_axis = [0.0, 1.0, 0.0]
+stretch_to_fit = true
+
+[nodes.diag_ribs_x]
+op = "mirror"
+inputs = ["diag_rib_q1"]
+axis = "x"
+
+[nodes.diag_ribs_four]
+op = "mirror"
+inputs = ["diag_ribs_x"]
+axis = "z"
+
+# ==============================================================================
+# 4. Double-Sided Thickened Sanctuary Canopy Roof Shell + Upturned Flying Eaves
+# ==============================================================================
+[nodes.roof_sheet_grid]
+op = "grid"
+size = ["$eval(span * 1.34)", "$eval(span * 1.34)"]
+rows = 21
+cols = 21
+center = [0.0, "$eval(col_height + 1.62)", 0.0]
+
+[nodes.roof_vault_sculpt]
+op = "attrib_expr"
+inputs = ["roof_sheet_grid"]
+domain = "point"
+expr = """
+  float half_w = ${span} * 0.67;
+  float nx = @P.x / half_w;
+  float nz = @P.z / half_w;
+  float cheb = max(abs(nx), abs(nz));
+  float rad = length(vec2(nx, nz));
+  float dome = (1.0 - smoothstep(0.0, 1.08, rad)) * 1.14;
+  float gable = 0.26 * (1.0 - min(abs(nx), abs(nz))) * (1.0 - cheb * 0.28);
+  float eave_flare = pow(smoothstep(0.62, 1.0, cheb), 1.6) * (${eave_bend_deg} * 0.010);
+  @P.y = ${col_height} + 0.32 + dome + gable + eave_flare;
+"""
+
+[nodes.roof_shell_thick]
+op = "thicken"
+inputs = ["roof_vault_sculpt"]
+thickness = 0.072
+offset_ratio = 0.0
+even_thickness = true
+rim_divisions = 2
+
+[nodes.roof_shell_bev]
+op = "bevel"
+inputs = ["roof_shell_thick"]
+group = "shell_rim"
+width = 0.015
+segments = 2
+
+# 4 Corner Roof Eave Turret Finials crowning the 4 main columns
+[nodes.corner_turret_prof]
+op = "curve"
+mode = "catmull_rom"
+samples = 16
+points = [
+  [0.00, "$eval(col_height + 0.30)", 0.0],
+  [0.14, "$eval(col_height + 0.30)", 0.0],
+  [0.12, "$eval(col_height + 0.56)", 0.0],
+  [0.06, "$eval(col_height + 0.84)", 0.0],
+  [0.00, "$eval(col_height + 1.02)", 0.0],
+]
+
+[nodes.corner_turret_one]
+op = "revolve"
+inputs = ["corner_turret_prof"]
+segments = 12
+caps = true
+
+[nodes.corner_turret_q1]
+op = "transform"
+inputs = ["corner_turret_one"]
+translate = ["$eval(span * 0.5)", 0.0, "$eval(span * 0.5)"]
+
+[nodes.corner_turrets_x]
+op = "mirror"
+inputs = ["corner_turret_q1"]
+axis = "x"
+
+[nodes.corner_turrets_four]
+op = "mirror"
+inputs = ["corner_turrets_x"]
+axis = "z"
+
+# Central Reliquary Spire Finial (`revolve`)
+[nodes.finial_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 22
+points = [
+  [0.00, "$eval(col_height + 1.66)", 0.0],
+  [0.25, "$eval(col_height + 1.66)", 0.0],
+  [0.20, "$eval(col_height + 1.80)", 0.0],
+  [0.10, "$eval(col_height + 1.94)", 0.0],
+  [0.16, "$eval(col_height + 2.06)", 0.0],
+  [0.06, "$eval(col_height + 2.26)", 0.0],
+  [0.02, "$eval(col_height + 2.50)", 0.0],
+  [0.00, "$eval(col_height + 2.62)", 0.0],
+]
+
+[nodes.roof_finial]
+op = "revolve"
+inputs = ["finial_profile"]
+segments = 20
+caps = true
+
+# ==============================================================================
+# 5. Outer Pier Buttresses, Tapered Pinnacles & Curved Flying-Buttress Arches
+# ==============================================================================
+[nodes.pier_lower]
+op = "box"
+size = [0.36, "$eval(col_height * 0.92)", 0.42]
+center = [
+  "$eval(span * 0.5 + buttress_offset)",
+  "$eval(0.12 + col_height * 0.46)",
+  "$eval(span * 0.5)",
+]
+divisions = [1, 3, 1]
+
+[nodes.pier_tapered]
+op = "deform"
+inputs = ["pier_lower"]
+mode = "taper"
+axis = [0.0, 1.0, 0.0]
+scale_start = 1.06
+scale_end = 0.80
+taper_profile = "smooth"
+
+[nodes.pier_bev]
+op = "bevel"
+inputs = ["pier_tapered"]
+width = 0.018
+segments = 2
+
+[nodes.pinnacle_raw]
+op = "cylinder"
+radius = 0.15
+radius_top = 0.015
+height = 0.78
+segments = 8
+center = [
+  "$eval(span * 0.5 + buttress_offset)",
+  "$eval(0.10 + col_height * 0.92 + 0.36)",
+  "$eval(span * 0.5)",
+]
+
+[nodes.flyer_beam]
+op = "box"
+size = [0.13, 1.40, 0.18]
+center = [0.0, 0.70, 0.0]
+divisions = [1, 14, 1]
+
+[nodes.flyer_beam_bev]
+op = "bevel"
+inputs = ["flyer_beam"]
+width = 0.018
+segments = 2
+
+[nodes.flyer_curve]
+op = "curve"
+mode = "catmull_rom"
+samples = 16
+points = [
+  ["$eval(span * 0.5 + buttress_offset - 0.10)", "$eval(col_height * 0.76)", "$eval(span * 0.5)"],
+  ["$eval(span * 0.5 + buttress_offset * 0.52)", "$eval(col_height * 0.98)", "$eval(span * 0.5)"],
+  ["$eval(span * 0.5 + 0.04)", "$eval(col_height + 0.24)", "$eval(span * 0.5)"],
+]
+
+[nodes.flyer_arch]
+op = "deform"
+inputs = ["flyer_beam_bev", "flyer_curve"]
+mode = "curve"
+axis = [0.0, 1.0, 0.0]
+up_axis = [0.0, 0.0, 1.0]
+stretch_to_fit = true
+
+[nodes.buttress_unit_q1]
+op = "merge"
+inputs = ["pier_bev", "pinnacle_raw", "flyer_arch"]
+
+[nodes.buttress_x]
+op = "mirror"
+inputs = ["buttress_unit_q1"]
+axis = "x"
+
+[nodes.buttress_four]
+op = "mirror"
+inputs = ["buttress_x"]
+axis = "z"
+
+# ==============================================================================
+# 6. Central Sculpted Reliquary Chalice Pedestal (Catches Interior Vault Shadows!)
+# ==============================================================================
+[nodes.altar_profile]
+op = "curve"
+mode = "catmull_rom"
+samples = 24
+points = [
+  [0.00, 0.25, 0.0],
+  [0.34, 0.25, 0.0],
+  [0.30, 0.36, 0.0],
+  [0.14, 0.50, 0.0],
+  [0.18, 0.72, 0.0],
+  [0.11, 0.90, 0.0],
+  [0.32, 1.06, 0.0],
+  [0.26, 1.18, 0.0],
+  [0.00, 1.18, 0.0],
+]
+
+[nodes.central_altar]
+op = "revolve"
+inputs = ["altar_profile"]
+segments = 24
+caps = true
+
+# ==============================================================================
+# 7. Final Assembly + Face-Weighted Normals + Pure White-Model Tag
+# ==============================================================================
+[nodes.sanctuary_raw]
+op = "merge"
+inputs = [
+  "plinth_lower_bev",
+  "plinth_arms_bev",
+  "plinth_upper_cove",
+  "cols_four",
+  "lancet_fb_arches",
+  "lancet_lr_arches",
+  "diag_ribs_four",
+  "roof_shell_bev",
+  "corner_turrets_four",
+  "roof_finial",
+  "buttress_four",
+  "central_altar",
+]
+
+[nodes.sanctuary_fwn]
+op = "normals"
+inputs = ["sanctuary_raw"]
+mode = "face_weighted"
+crease_angle_deg = 42.0
+weight_power = 2.0
+
+[nodes.sanctuary_clay]
+op = "attrib_create"
+inputs = ["sanctuary_fwn"]
+domain = "primitive"
+name = "material"
+value = "white_model"
+
+[output]
+target = "sanctuary_clay"
+assertions = [
+  "is_watertight == true",
+  "is_manifold == true",
+  "has_nan == false",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "bbox.min.y >= -0.002",
+  "bbox.min.y <= 0.005",
+  "bbox.size.y > 4.2",
+]

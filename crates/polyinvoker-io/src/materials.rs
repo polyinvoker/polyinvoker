@@ -68,6 +68,13 @@ pub(crate) fn semantic_material_pbr(slot: &str) -> SemanticPbr {
                 metallic: 0.0,
             };
         }
+        "white_model" | "white_clay" | "sculpt_clay" | "gypsum" => {
+            return SemanticPbr {
+                base_color: [0.78, 0.76, 0.73],
+                roughness: 0.78,
+                metallic: 0.0,
+            };
+        }
         "tile" => {
             return SemanticPbr {
                 base_color: [0.68, 0.72, 0.73],

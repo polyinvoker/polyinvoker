@@ -809,58 +809,71 @@ struct EvalContext<'a> {
 
 impl<'a> EvalContext<'a> {
     fn new(geo: &'a Geometry, domain: AttributeDomain) -> Self {
-        let fallback_normals = match domain {
-            AttributeDomain::Point => {
-                if geo.get_attrib(AttributeDomain::Point, "N").is_some() {
-                    Vec::new()
-                } else if let Some(vn) = geo
-                    .get_attrib(AttributeDomain::Vertex, "N")
-                    .and_then(AttributeColumn::as_vec3)
-                {
-                    let mut acc = vec![Vec3::ZERO; geo.point_count()];
-                    for (v_idx, &pt) in geo.topology.vertex_to_point.iter().enumerate() {
-                        acc[pt as usize] += vn[v_idx];
+        Self::new_filtered(geo, domain, true, true)
+    }
+
+    fn new_filtered(
+        geo: &'a Geometry,
+        domain: AttributeDomain,
+        needs_n: bool,
+        needs_p: bool,
+    ) -> Self {
+        let fallback_normals = if !needs_n {
+            Vec::new()
+        } else {
+            match domain {
+                AttributeDomain::Point => {
+                    if geo.get_attrib(AttributeDomain::Point, "N").is_some() {
+                        Vec::new()
+                    } else if let Some(vn) = geo
+                        .get_attrib(AttributeDomain::Vertex, "N")
+                        .and_then(AttributeColumn::as_vec3)
+                    {
+                        let mut acc = vec![Vec3::ZERO; geo.point_count()];
+                        for (v_idx, &pt) in geo.topology.vertex_to_point.iter().enumerate() {
+                            acc[pt as usize] += vn[v_idx];
+                        }
+                        for n in &mut acc {
+                            *n = n.normalize_or_zero();
+                        }
+                        acc
+                    } else {
+                        geo.compute_point_normals()
                     }
-                    for n in &mut acc {
-                        *n = n.normalize_or_zero();
+                }
+                AttributeDomain::Vertex => {
+                    if geo.get_attrib(AttributeDomain::Vertex, "N").is_some() {
+                        Vec::new()
+                    } else if let Some(pn) = geo
+                        .get_attrib(AttributeDomain::Point, "N")
+                        .and_then(AttributeColumn::as_vec3)
+                    {
+                        geo.topology
+                            .vertex_to_point
+                            .iter()
+                            .map(|&pt| pn[pt as usize])
+                            .collect()
+                    } else {
+                        let pn = geo.compute_point_normals();
+                        geo.topology
+                            .vertex_to_point
+                            .iter()
+                            .map(|&pt| pn[pt as usize])
+                            .collect()
                     }
-                    acc
-                } else {
-                    geo.compute_point_normals()
                 }
-            }
-            AttributeDomain::Vertex => {
-                if geo.get_attrib(AttributeDomain::Vertex, "N").is_some() {
-                    Vec::new()
-                } else if let Some(pn) = geo
-                    .get_attrib(AttributeDomain::Point, "N")
-                    .and_then(AttributeColumn::as_vec3)
-                {
-                    geo.topology
-                        .vertex_to_point
-                        .iter()
-                        .map(|&pt| pn[pt as usize])
-                        .collect()
-                } else {
-                    let pn = geo.compute_point_normals();
-                    geo.topology
-                        .vertex_to_point
-                        .iter()
-                        .map(|&pt| pn[pt as usize])
-                        .collect()
+                AttributeDomain::Primitive => {
+                    if geo.get_attrib(AttributeDomain::Primitive, "N").is_some() {
+                        Vec::new()
+                    } else {
+                        geo.compute_prim_normals()
+                    }
                 }
+                AttributeDomain::Detail => vec![Vec3::Y],
             }
-            AttributeDomain::Primitive => {
-                if geo.get_attrib(AttributeDomain::Primitive, "N").is_some() {
-                    Vec::new()
-                } else {
-                    geo.compute_prim_normals()
-                }
-            }
-            AttributeDomain::Detail => vec![Vec3::Y],
         };
 
-        let prim_centroids = if domain == AttributeDomain::Primitive {
+        let prim_centroids = if needs_p && domain == AttributeDomain::Primitive {
             let pos = geo.positions();
             Some(
                 (0..geo.prim_count())
@@ -1108,11 +1121,155 @@ fn deterministic_hash_01(nums: &[f32]) -> f32 {
     ((h >> 40) as u32 as f32) / ((1u32 << 24) as f32)
 }
 
+#[derive(Debug, Clone)]
+enum BuiltinFn {
+    Vec2,
+    Vec3,
+    Vec4,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan2,
+    Abs,
+    Sign,
+    Sqrt,
+    Exp,
+    Fract,
+    Floor,
+    Ceil,
+    Round,
+    Int,
+    Saturate,
+    Pow,
+    Min,
+    Max,
+    Clamp,
+    Step,
+    Smoothstep,
+    Mix,
+    Length,
+    Distance,
+    Dot,
+    Cross,
+    Normalize,
+    Hash,
+    Contains,
+    Noise,
+    Fbm,
+    Worley,
+    Curl,
+    Rotate,
+    Radians,
+    Degrees,
+    Unknown(String),
+}
+
+impl BuiltinFn {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "vec2" => Self::Vec2,
+            "vec3" => Self::Vec3,
+            "vec4" => Self::Vec4,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "tan" => Self::Tan,
+            "asin" => Self::Asin,
+            "acos" => Self::Acos,
+            "atan2" => Self::Atan2,
+            "abs" => Self::Abs,
+            "sign" => Self::Sign,
+            "sqrt" => Self::Sqrt,
+            "exp" => Self::Exp,
+            "fract" => Self::Fract,
+            "floor" => Self::Floor,
+            "ceil" => Self::Ceil,
+            "round" => Self::Round,
+            "int" => Self::Int,
+            "saturate" => Self::Saturate,
+            "pow" => Self::Pow,
+            "min" => Self::Min,
+            "max" => Self::Max,
+            "clamp" => Self::Clamp,
+            "step" => Self::Step,
+            "smoothstep" => Self::Smoothstep,
+            "mix" | "lerp" => Self::Mix,
+            "length" => Self::Length,
+            "distance" => Self::Distance,
+            "dot" => Self::Dot,
+            "cross" => Self::Cross,
+            "normalize" => Self::Normalize,
+            "hash" => Self::Hash,
+            "contains" => Self::Contains,
+            "noise" => Self::Noise,
+            "fbm" => Self::Fbm,
+            "worley" => Self::Worley,
+            "curl" => Self::Curl,
+            "rotate" => Self::Rotate,
+            "radians" => Self::Radians,
+            "degrees" => Self::Degrees,
+            other => Self::Unknown(other.to_string()),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Vec2 => "vec2",
+            Self::Vec3 => "vec3",
+            Self::Vec4 => "vec4",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Tan => "tan",
+            Self::Asin => "asin",
+            Self::Acos => "acos",
+            Self::Atan2 => "atan2",
+            Self::Abs => "abs",
+            Self::Sign => "sign",
+            Self::Sqrt => "sqrt",
+            Self::Exp => "exp",
+            Self::Fract => "fract",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Round => "round",
+            Self::Int => "int",
+            Self::Saturate => "saturate",
+            Self::Pow => "pow",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Clamp => "clamp",
+            Self::Step => "step",
+            Self::Smoothstep => "smoothstep",
+            Self::Mix => "mix",
+            Self::Length => "length",
+            Self::Distance => "distance",
+            Self::Dot => "dot",
+            Self::Cross => "cross",
+            Self::Normalize => "normalize",
+            Self::Hash => "hash",
+            Self::Contains => "contains",
+            Self::Noise => "noise",
+            Self::Fbm => "fbm",
+            Self::Worley => "worley",
+            Self::Curl => "curl",
+            Self::Rotate => "rotate",
+            Self::Radians => "radians",
+            Self::Degrees => "degrees",
+            Self::Unknown(s) => s.as_str(),
+        }
+    }
+}
+
 fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
+    eval_builtin_call(&BuiltinFn::from_name(name), &args)
+}
+
+fn eval_builtin_call(func: &BuiltinFn, args: &[Val]) -> Result<Val, OpError> {
     let req = |expected: usize| -> Result<(), OpError> {
         if args.len() != expected {
             Err(OpError::Expr(format!(
-                "function '{name}' expects {expected} arg(s), got {}",
+                "function '{}' expects {expected} arg(s), got {}",
+                func.name(),
                 args.len()
             )))
         } else {
@@ -1120,8 +1277,8 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
         }
     };
 
-    match name {
-        "vec2" => {
+    match func {
+        BuiltinFn::Vec2 => {
             if args.len() == 1 {
                 let s = args[0].to_f32()?;
                 Ok(Val::F2(Vec2::splat(s)))
@@ -1130,7 +1287,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 Ok(Val::F2(Vec2::new(args[0].to_f32()?, args[1].to_f32()?)))
             }
         }
-        "vec3" => {
+        BuiltinFn::Vec3 => {
             if args.len() == 1 {
                 let s = args[0].to_f32()?;
                 Ok(Val::F3(Vec3::splat(s)))
@@ -1143,7 +1300,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )))
             }
         }
-        "vec4" => {
+        BuiltinFn::Vec4 => {
             if args.len() == 1 {
                 let s = args[0].to_f32()?;
                 Ok(Val::F4(Vec4::splat(s)))
@@ -1161,41 +1318,37 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )))
             }
         }
-        "sin" => {
+        BuiltinFn::Sin => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), libm::sinf)
+            map_unary_float(args[0].clone(), libm::sinf)
         }
-        "cos" => {
+        BuiltinFn::Cos => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), libm::cosf)
+            map_unary_float(args[0].clone(), libm::cosf)
         }
-        "tan" => {
+        BuiltinFn::Tan => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), libm::tanf)
+            map_unary_float(args[0].clone(), libm::tanf)
         }
-        "asin" => {
+        BuiltinFn::Asin => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| {
-                libm::asinf(x.clamp(-1.0, 1.0))
-            })
+            map_unary_float(args[0].clone(), |x| libm::asinf(x.clamp(-1.0, 1.0)))
         }
-        "acos" => {
+        BuiltinFn::Acos => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| {
-                libm::acosf(x.clamp(-1.0, 1.0))
-            })
+            map_unary_float(args[0].clone(), |x| libm::acosf(x.clamp(-1.0, 1.0)))
         }
-        "atan2" => {
+        BuiltinFn::Atan2 => {
             req(2)?;
             Ok(Val::F1(libm::atan2f(args[0].to_f32()?, args[1].to_f32()?)))
         }
-        "abs" => {
+        BuiltinFn::Abs => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::abs)
+            map_unary_float(args[0].clone(), f32::abs)
         }
-        "sign" => {
+        BuiltinFn::Sign => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| {
+            map_unary_float(args[0].clone(), |x| {
                 if x > 0.0 {
                     1.0
                 } else if x < 0.0 {
@@ -1205,46 +1358,44 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 }
             })
         }
-        "sqrt" => {
+        BuiltinFn::Sqrt => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| x.max(0.0).sqrt())
+            map_unary_float(args[0].clone(), |x| x.max(0.0).sqrt())
         }
-        "exp" => {
+        BuiltinFn::Exp => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), libm::expf)
+            map_unary_float(args[0].clone(), libm::expf)
         }
-        "fract" => {
+        BuiltinFn::Fract => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| x - x.floor())
+            map_unary_float(args[0].clone(), |x| x - x.floor())
         }
-        "floor" => {
+        BuiltinFn::Floor => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::floor)
+            map_unary_float(args[0].clone(), f32::floor)
         }
-        "ceil" => {
+        BuiltinFn::Ceil => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::ceil)
+            map_unary_float(args[0].clone(), f32::ceil)
         }
-        "round" => {
+        BuiltinFn::Round => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::round)
+            map_unary_float(args[0].clone(), f32::round)
         }
-        "int" => {
+        BuiltinFn::Int => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::trunc)
+            map_unary_float(args[0].clone(), f32::trunc)
         }
-        "saturate" => {
+        BuiltinFn::Saturate => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| x.clamp(0.0, 1.0))
+            map_unary_float(args[0].clone(), |x| x.clamp(0.0, 1.0))
         }
-        "pow" => {
+        BuiltinFn::Pow => {
             req(2)?;
             let e = args[1].to_f32()?;
-            map_unary_float(args.into_iter().next().unwrap(), |x| {
-                libm::powf(x.max(0.0), e)
-            })
+            map_unary_float(args[0].clone(), |x| libm::powf(x.max(0.0), e))
         }
-        "min" => {
+        BuiltinFn::Min => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::F1(a), Val::F1(b)) => Ok(Val::F1(a.min(*b))),
@@ -1256,7 +1407,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "max" => {
+        BuiltinFn::Max => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::F1(a), Val::F1(b)) => Ok(Val::F1(a.max(*b))),
@@ -1268,20 +1419,20 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "clamp" => {
+        BuiltinFn::Clamp => {
             req(3)?;
             let lo = args[1].to_f32()?;
             let hi = args[2].to_f32()?;
             let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            map_unary_float(args.into_iter().next().unwrap(), |x| x.clamp(lo, hi))
+            map_unary_float(args[0].clone(), |x| x.clamp(lo, hi))
         }
-        "step" => {
+        BuiltinFn::Step => {
             req(2)?;
             let edge = args[0].to_f32()?;
             let x = args[1].to_f32()?;
             Ok(Val::F1(if x < edge { 0.0 } else { 1.0 }))
         }
-        "smoothstep" => {
+        BuiltinFn::Smoothstep => {
             req(3)?;
             let e0 = args[0].to_f32()?;
             let e1 = args[1].to_f32()?;
@@ -1294,7 +1445,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F1(t * t * (3.0 - 2.0 * t)))
         }
-        "mix" | "lerp" => {
+        BuiltinFn::Mix => {
             req(3)?;
             let t = args[2].to_f32()?;
             match (&args[0], &args[1]) {
@@ -1307,7 +1458,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "length" => {
+        BuiltinFn::Length => {
             req(1)?;
             let l = match &args[0] {
                 Val::F1(x) => x.abs(),
@@ -1318,7 +1469,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F1(l))
         }
-        "distance" => {
+        BuiltinFn::Distance => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::F1(a), Val::F1(b)) => Ok(Val::F1((a - b).abs())),
@@ -1330,7 +1481,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "dot" => {
+        BuiltinFn::Dot => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::F1(a), Val::F1(b)) => Ok(Val::F1(a * b)),
@@ -1342,7 +1493,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "cross" => {
+        BuiltinFn::Cross => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::F3(a), Val::F3(b)) => Ok(Val::F3(a.cross(*b))),
@@ -1351,7 +1502,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "normalize" => {
+        BuiltinFn::Normalize => {
             req(1)?;
             match &args[0] {
                 Val::F2(v) => Ok(Val::F2(v.normalize_or_zero())),
@@ -1361,29 +1512,57 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 Val::Str(_) => Err(OpError::Expr("cannot normalize string".to_string())),
             }
         }
-        "hash" => {
+        BuiltinFn::Hash => {
             if args.is_empty() {
                 return Err(OpError::Expr(
                     "hash() requires at least 1 argument".to_string(),
                 ));
             }
-            let mut nums = Vec::with_capacity(args.len() * 3);
-            for a in &args {
+            let mut nums = [0.0f32; 16];
+            let mut n_len = 0usize;
+            let mut overflow: Option<Vec<f32>> = None;
+            let mut push_f = |x: f32| {
+                if let Some(ov) = &mut overflow {
+                    ov.push(x);
+                } else if n_len < nums.len() {
+                    nums[n_len] = x;
+                    n_len += 1;
+                } else {
+                    let mut ov = Vec::with_capacity(32);
+                    ov.extend_from_slice(&nums);
+                    ov.push(x);
+                    overflow = Some(ov);
+                }
+            };
+            for a in args {
                 match a {
-                    Val::F1(x) => nums.push(*x),
-                    Val::F2(v) => nums.extend_from_slice(&v.to_array()),
-                    Val::F3(v) => nums.extend_from_slice(&v.to_array()),
-                    Val::F4(v) => nums.extend_from_slice(&v.to_array()),
+                    Val::F1(x) => push_f(*x),
+                    Val::F2(v) => {
+                        push_f(v.x);
+                        push_f(v.y);
+                    }
+                    Val::F3(v) => {
+                        push_f(v.x);
+                        push_f(v.y);
+                        push_f(v.z);
+                    }
+                    Val::F4(v) => {
+                        push_f(v.x);
+                        push_f(v.y);
+                        push_f(v.z);
+                        push_f(v.w);
+                    }
                     Val::Str(s) => {
                         for b in s.bytes() {
-                            nums.push(b as f32);
+                            push_f(b as f32);
                         }
                     }
                 }
             }
-            Ok(Val::F1(deterministic_hash_01(&nums)))
+            let slice = overflow.as_deref().unwrap_or(&nums[..n_len]);
+            Ok(Val::F1(deterministic_hash_01(slice)))
         }
-        "contains" => {
+        BuiltinFn::Contains => {
             req(2)?;
             match (&args[0], &args[1]) {
                 (Val::Str(hay), Val::Str(needle)) => {
@@ -1398,7 +1577,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
                 )),
             }
         }
-        "noise" => {
+        BuiltinFn::Noise => {
             if args.is_empty() || args.len() > 2 {
                 return Err(OpError::Expr(
                     "noise(pos[, seed]) expects 1 or 2 arguments".to_string(),
@@ -1412,7 +1591,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F1(sample_simplex_3d(p, seed)))
         }
-        "fbm" => {
+        BuiltinFn::Fbm => {
             if args.is_empty() || args.len() > 3 {
                 return Err(OpError::Expr(
                     "fbm(pos[, octaves[, seed]]) expects 1 to 3 arguments".to_string(),
@@ -1442,7 +1621,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F1(sample_fbm_3d(p, octaves, seed)))
         }
-        "worley" => {
+        BuiltinFn::Worley => {
             if args.is_empty() || args.len() > 2 {
                 return Err(OpError::Expr(
                     "worley(pos[, seed]) expects 1 or 2 arguments".to_string(),
@@ -1456,7 +1635,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F1(sample_worley_3d(p, seed)))
         }
-        "curl" => {
+        BuiltinFn::Curl => {
             if args.is_empty() || args.len() > 2 {
                 return Err(OpError::Expr(
                     "curl(pos[, seed]) expects 1 or 2 arguments".to_string(),
@@ -1470,7 +1649,7 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             };
             Ok(Val::F3(sample_curl_3d(p, seed)))
         }
-        "rotate" => {
+        BuiltinFn::Rotate => {
             req(3)?;
             let (Val::F3(v), Val::F3(axis)) = (&args[0], &args[1]) else {
                 return Err(OpError::Expr(
@@ -1487,15 +1666,15 @@ fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
             let rotated = *v * c + k.cross(*v) * s + k * k.dot(*v) * (1.0 - c);
             Ok(Val::F3(rotated))
         }
-        "radians" => {
+        BuiltinFn::Radians => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::to_radians)
+            map_unary_float(args[0].clone(), f32::to_radians)
         }
-        "degrees" => {
+        BuiltinFn::Degrees => {
             req(1)?;
-            map_unary_float(args.into_iter().next().unwrap(), f32::to_degrees)
+            map_unary_float(args[0].clone(), f32::to_degrees)
         }
-        _ => Err(OpError::Expr(format!("unknown function '{name}'"))),
+        BuiltinFn::Unknown(name) => Err(OpError::Expr(format!("unknown function '{name}'"))),
     }
 }
 
@@ -1781,6 +1960,360 @@ fn build_mask(
     Ok(Some(mask))
 }
 
+// ============================================================================
+// Zero-Allocation Slot-Bound Expression VM (`attrib_expr` & `group_by_expr`)
+// ============================================================================
+
+enum BoundAttrSource<'a> {
+    PtNumPoint,
+    PtNumVertex(&'a [u32]),
+    PtNumPrim(&'a polyinvoker_geo::Topology),
+    ElemIdx,
+    DirectCol(&'a AttributeColumn),
+    VertexPointCol(&'a [u32], &'a AttributeColumn),
+    FallbackVec3(&'a [Vec3], Vec3),
+    Const(Val),
+}
+
+impl<'a> BoundAttrSource<'a> {
+    fn bind(ctx: &'a EvalContext<'a>, name: &str) -> Self {
+        let geo = ctx.geo;
+        match name {
+            "ptnum" => {
+                return match ctx.domain {
+                    AttributeDomain::Point => Self::PtNumPoint,
+                    AttributeDomain::Vertex => Self::PtNumVertex(&geo.topology.vertex_to_point),
+                    AttributeDomain::Primitive => Self::PtNumPrim(&geo.topology),
+                    AttributeDomain::Detail => Self::Const(Val::F1(0.0)),
+                };
+            }
+            "vtxnum" | "primnum" => return Self::ElemIdx,
+            "numpt" => return Self::Const(Val::F1(geo.point_count() as f32)),
+            "numvtx" => return Self::Const(Val::F1(geo.vertex_count() as f32)),
+            "numprim" => return Self::Const(Val::F1(geo.prim_count() as f32)),
+            _ => {}
+        }
+
+        if let Some(col) = geo.get_attrib(ctx.domain, name) {
+            return Self::DirectCol(col);
+        }
+
+        if name == "P" {
+            return match ctx.domain {
+                AttributeDomain::Point => Self::FallbackVec3(geo.positions(), Vec3::ZERO),
+                AttributeDomain::Vertex => Self::VertexPointCol(
+                    &geo.topology.vertex_to_point,
+                    geo.get_attrib(AttributeDomain::Point, "P").unwrap(),
+                ),
+                AttributeDomain::Primitive => {
+                    Self::FallbackVec3(ctx.prim_centroids.as_deref().unwrap_or(&[]), Vec3::ZERO)
+                }
+                AttributeDomain::Detail => Self::Const(Val::F3(
+                    geo.compute_bounds()
+                        .map_or(Vec3::ZERO, |b| b.centroid_vec()),
+                )),
+            };
+        }
+
+        if name == "N" {
+            return Self::FallbackVec3(&ctx.fallback_normals, Vec3::Y);
+        }
+
+        if ctx.domain == AttributeDomain::Vertex
+            && let Some(col) = geo.get_attrib(AttributeDomain::Point, name)
+        {
+            return Self::VertexPointCol(&geo.topology.vertex_to_point, col);
+        }
+
+        if let Some(col) = geo.get_attrib(AttributeDomain::Detail, name) {
+            return Self::Const(EvalContext::read_column_elem(col, 0));
+        }
+
+        let def = match name {
+            "Cd" => Val::F4(Vec4::ZERO),
+            "uv" => Val::F2(Vec2::ZERO),
+            "pscale" => Val::F1(1.0),
+            "scale" => Val::F3(Vec3::ONE),
+            "material" | "name" => Val::Str(String::new()),
+            _ => Val::F1(0.0),
+        };
+        Self::Const(def)
+    }
+
+    #[inline]
+    fn read(&self, elem_idx: usize) -> Val {
+        match self {
+            Self::PtNumPoint | Self::ElemIdx => Val::F1(elem_idx as f32),
+            Self::PtNumVertex(v2p) => Val::F1(v2p[elem_idx] as f32),
+            Self::PtNumPrim(topo) => {
+                Val::F1(topo.prim_points(elem_idx).first().copied().unwrap_or(0) as f32)
+            }
+            Self::DirectCol(col) => EvalContext::read_column_elem(col, elem_idx),
+            Self::VertexPointCol(v2p, col) => {
+                EvalContext::read_column_elem(col, v2p[elem_idx] as usize)
+            }
+            Self::FallbackVec3(slice, fallback) => {
+                Val::F3(slice.get(elem_idx).copied().unwrap_or(*fallback))
+            }
+            Self::Const(v) => v.clone(),
+        }
+    }
+}
+
+enum CExpr {
+    Num(f32),
+    Str(String),
+    Attr(usize),
+    Local(usize, String),
+    Component(Box<CExpr>, usize),
+    Neg(Box<CExpr>),
+    Not(Box<CExpr>),
+    Bin(BinOp, Box<CExpr>, Box<CExpr>),
+    Ternary(Box<CExpr>, Box<CExpr>, Box<CExpr>),
+    Call(BuiltinFn, Vec<CExpr>),
+}
+
+enum CStmt {
+    Let {
+        slot: usize,
+        expr: CExpr,
+    },
+    AssignLocal {
+        slot: usize,
+        comp: Option<usize>,
+        op: AssignOp,
+        expr: CExpr,
+    },
+    AssignAttr {
+        slot: usize,
+        comp: Option<usize>,
+        op: AssignOp,
+        expr: CExpr,
+    },
+    Value(CExpr),
+}
+
+struct CompiledProgram {
+    stmts: Vec<CStmt>,
+    local_count: usize,
+    attr_names: Vec<String>,
+    target_attr_slot: Option<usize>,
+    needs_n: bool,
+    needs_p: bool,
+}
+
+impl CompiledProgram {
+    fn compile(stmts: &[Stmt], target_name: Option<&str>) -> Self {
+        let mut local_map: HashMap<String, usize> = HashMap::new();
+        let mut attr_map: HashMap<String, usize> = HashMap::new();
+        let mut attr_names: Vec<String> = Vec::new();
+        let mut needs_n = false;
+        let mut needs_p = false;
+
+        let mut intern_local = |name: &str| -> usize {
+            if let Some(&id) = local_map.get(name) {
+                id
+            } else {
+                let id = local_map.len();
+                local_map.insert(name.to_string(), id);
+                id
+            }
+        };
+
+        let mut intern_attr = |name: &str| -> usize {
+            if name == "N" {
+                needs_n = true;
+            } else if name == "P" {
+                needs_p = true;
+            }
+            if let Some(&id) = attr_map.get(name) {
+                id
+            } else {
+                let id = attr_names.len();
+                attr_names.push(name.to_string());
+                attr_map.insert(name.to_string(), id);
+                id
+            }
+        };
+
+        fn compile_expr(
+            e: &Expr,
+            intern_local: &mut impl FnMut(&str) -> usize,
+            intern_attr: &mut impl FnMut(&str) -> usize,
+        ) -> CExpr {
+            match e {
+                Expr::Num(n) => CExpr::Num(*n),
+                Expr::Str(s) => CExpr::Str(s.clone()),
+                Expr::Attr(name) => CExpr::Attr(intern_attr(name)),
+                Expr::Local(name) => CExpr::Local(intern_local(name), name.clone()),
+                Expr::Component(inner, idx) => CExpr::Component(
+                    Box::new(compile_expr(inner, intern_local, intern_attr)),
+                    *idx,
+                ),
+                Expr::Neg(inner) => {
+                    CExpr::Neg(Box::new(compile_expr(inner, intern_local, intern_attr)))
+                }
+                Expr::Not(inner) => {
+                    CExpr::Not(Box::new(compile_expr(inner, intern_local, intern_attr)))
+                }
+                Expr::Bin(op, a, b) => CExpr::Bin(
+                    *op,
+                    Box::new(compile_expr(a, intern_local, intern_attr)),
+                    Box::new(compile_expr(b, intern_local, intern_attr)),
+                ),
+                Expr::Ternary(c, t, f) => CExpr::Ternary(
+                    Box::new(compile_expr(c, intern_local, intern_attr)),
+                    Box::new(compile_expr(t, intern_local, intern_attr)),
+                    Box::new(compile_expr(f, intern_local, intern_attr)),
+                ),
+                Expr::Call(name, args) => CExpr::Call(
+                    BuiltinFn::from_name(name),
+                    args.iter()
+                        .map(|a| compile_expr(a, intern_local, intern_attr))
+                        .collect(),
+                ),
+            }
+        }
+
+        let mut cstmts = Vec::with_capacity(stmts.len());
+        for s in stmts {
+            let cs = match s {
+                Stmt::Let { var, expr } => {
+                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let slot = intern_local(var);
+                    CStmt::Let { slot, expr: ce }
+                }
+                Stmt::AssignLocal {
+                    var,
+                    comp,
+                    op,
+                    expr,
+                } => {
+                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let slot = intern_local(var);
+                    CStmt::AssignLocal {
+                        slot,
+                        comp: *comp,
+                        op: *op,
+                        expr: ce,
+                    }
+                }
+                Stmt::AssignAttr {
+                    attr,
+                    comp,
+                    op,
+                    expr,
+                } => {
+                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let slot = intern_attr(attr);
+                    CStmt::AssignAttr {
+                        slot,
+                        comp: *comp,
+                        op: *op,
+                        expr: ce,
+                    }
+                }
+                Stmt::Value(expr) => {
+                    CStmt::Value(compile_expr(expr, &mut intern_local, &mut intern_attr))
+                }
+            };
+            cstmts.push(cs);
+        }
+
+        let target_attr_slot = target_name.map(&mut intern_attr);
+
+        Self {
+            stmts: cstmts,
+            local_count: local_map.len(),
+            attr_names,
+            target_attr_slot,
+            needs_n,
+            needs_p,
+        }
+    }
+}
+
+fn eval_cexpr(
+    expr: &CExpr,
+    bound_attrs: &[BoundAttrSource<'_>],
+    elem_idx: usize,
+    locals: &[Option<Val>],
+    staged: &[Option<Val>],
+) -> Result<Val, OpError> {
+    match expr {
+        CExpr::Num(n) => Ok(Val::F1(*n)),
+        CExpr::Str(s) => Ok(Val::Str(s.clone())),
+        CExpr::Attr(slot) => {
+            if let Some(v) = &staged[*slot] {
+                Ok(v.clone())
+            } else {
+                Ok(bound_attrs[*slot].read(elem_idx))
+            }
+        }
+        CExpr::Local(slot, name) => locals[*slot].clone().ok_or_else(|| {
+            OpError::Expr(format!(
+                "unknown variable '{name}' (did you mean '@{name}'?)"
+            ))
+        }),
+        CExpr::Component(inner, idx) => {
+            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            Ok(Val::F1(v.component(*idx)?))
+        }
+        CExpr::Neg(inner) => {
+            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            map_unary_float(v, |x| -x)
+        }
+        CExpr::Not(inner) => {
+            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            Ok(Val::F1(if v.as_bool() { 0.0 } else { 1.0 }))
+        }
+        CExpr::Bin(BinOp::And, a, b) => {
+            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+            if !va.as_bool() {
+                return Ok(Val::F1(0.0));
+            }
+            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            Ok(Val::F1(if vb.as_bool() { 1.0 } else { 0.0 }))
+        }
+        CExpr::Bin(BinOp::Or, a, b) => {
+            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+            if va.as_bool() {
+                return Ok(Val::F1(1.0));
+            }
+            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            Ok(Val::F1(if vb.as_bool() { 1.0 } else { 0.0 }))
+        }
+        CExpr::Bin(op, a, b) => {
+            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            apply_bin(*op, va, vb)
+        }
+        CExpr::Ternary(c, t, f) => {
+            let vc = eval_cexpr(c, bound_attrs, elem_idx, locals, staged)?;
+            if vc.as_bool() {
+                eval_cexpr(t, bound_attrs, elem_idx, locals, staged)
+            } else {
+                eval_cexpr(f, bound_attrs, elem_idx, locals, staged)
+            }
+        }
+        CExpr::Call(func, args) => {
+            if args.len() <= 4 {
+                let mut stack_args = [Val::F1(0.0), Val::F1(0.0), Val::F1(0.0), Val::F1(0.0)];
+                for (i, a) in args.iter().enumerate() {
+                    stack_args[i] = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+                }
+                eval_builtin_call(func, &stack_args[..args.len()])
+            } else {
+                let mut heap_args = Vec::with_capacity(args.len());
+                for a in args {
+                    heap_args.push(eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?);
+                }
+                eval_builtin_call(func, &heap_args)
+            }
+        }
+    }
+}
+
 pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<Geometry, OpError> {
     if let Some(target_name) = &params.name
         && target_name.trim().is_empty()
@@ -1815,89 +2348,172 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
     }
     let mask = build_mask(input, params.domain, params.group.as_deref())?;
 
+    let prog = CompiledProgram::compile(&stmts, params.name.as_deref());
     let len = input.domain_len(params.domain);
-    let ctx = EvalContext::new(input, params.domain);
-    let mut attr_writes: HashMap<String, Vec<(usize, Val)>> = HashMap::new();
+    let ctx = EvalContext::new_filtered(input, params.domain, prog.needs_n, prog.needs_p);
+    let bound_attrs: Vec<BoundAttrSource<'_>> = prog
+        .attr_names
+        .iter()
+        .map(|name| BoundAttrSource::bind(&ctx, name))
+        .collect();
 
-    for idx in 0..len {
-        if let Some(m) = &mask
-            && !m[idx]
-        {
-            continue;
-        }
-        let mut locals: HashMap<String, Val> = HashMap::new();
-        let mut staged: HashMap<String, Val> = HashMap::new();
-        let mut last_val: Option<Val> = None;
+    let num_attrs = prog.attr_names.len();
+    let eval_range = |start: usize, end: usize| -> Result<Vec<Vec<(usize, Val)>>, OpError> {
+        let mut chunk_writes: Vec<Vec<(usize, Val)>> = (0..num_attrs).map(|_| Vec::new()).collect();
+        let mut locals: Vec<Option<Val>> = vec![None; prog.local_count];
+        let mut staged: Vec<Option<Val>> = vec![None; num_attrs];
+        let mut touched_staged: Vec<usize> = Vec::with_capacity(num_attrs);
 
-        for stmt in &stmts {
-            match stmt {
-                Stmt::Let { var, expr } => {
-                    let v = eval_expr(expr, &ctx, idx, &locals, &staged)?;
-                    locals.insert(var.clone(), v);
-                }
-                Stmt::AssignLocal {
-                    var,
-                    comp,
-                    op,
-                    expr,
-                } => {
-                    let rhs = eval_expr(expr, &ctx, idx, &locals, &staged)?;
-                    let cur = locals.get(var).cloned().unwrap_or(Val::F1(0.0));
-                    let updated = apply_assign(cur, *comp, *op, rhs)?;
-                    locals.insert(var.clone(), updated);
-                }
-                Stmt::AssignAttr {
-                    attr,
-                    comp,
-                    op,
-                    expr,
-                } => {
-                    let rhs = eval_expr(expr, &ctx, idx, &locals, &staged)?;
-                    let cur = ctx.get_attr(attr, idx, &staged);
-                    let updated = apply_assign(cur, *comp, *op, rhs)?;
-                    staged.insert(attr.clone(), updated);
-                }
-                Stmt::Value(expr) => {
-                    last_val = Some(eval_expr(expr, &ctx, idx, &locals, &staged)?);
+        for idx in start..end {
+            if let Some(m) = &mask
+                && !m[idx]
+            {
+                continue;
+            }
+            locals.fill(None);
+            for &s in &touched_staged {
+                staged[s] = None;
+            }
+            touched_staged.clear();
+            let mut last_val: Option<Val> = None;
+
+            for stmt in &prog.stmts {
+                match stmt {
+                    CStmt::Let { slot, expr } => {
+                        let v = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        locals[*slot] = Some(v);
+                    }
+                    CStmt::AssignLocal {
+                        slot,
+                        comp,
+                        op,
+                        expr,
+                    } => {
+                        let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        let cur = locals[*slot].clone().unwrap_or(Val::F1(0.0));
+                        let updated = apply_assign(cur, *comp, *op, rhs)?;
+                        locals[*slot] = Some(updated);
+                    }
+                    CStmt::AssignAttr {
+                        slot,
+                        comp,
+                        op,
+                        expr,
+                    } => {
+                        let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        let cur = if let Some(v) = &staged[*slot] {
+                            v.clone()
+                        } else {
+                            bound_attrs[*slot].read(idx)
+                        };
+                        let updated = apply_assign(cur, *comp, *op, rhs)?;
+                        if staged[*slot].is_none() {
+                            touched_staged.push(*slot);
+                        }
+                        staged[*slot] = Some(updated);
+                    }
+                    CStmt::Value(expr) => {
+                        last_val = Some(eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?);
+                    }
                 }
             }
-        }
 
-        if let Some(target_name) = &params.name
-            && let Some(v) = last_val
-        {
-            staged.insert(target_name.clone(), v);
-        }
+            if let Some(t_slot) = prog.target_attr_slot
+                && let Some(v) = last_val
+            {
+                if staged[t_slot].is_none() {
+                    touched_staged.push(t_slot);
+                }
+                staged[t_slot] = Some(v);
+            }
 
-        if staged.is_empty() && params.name.is_none() {
-            return Err(OpError::InvalidParam {
-                op: "attrib_expr",
-                param: "expr",
-                reason: "attrib_expr requires either `name = \"...\"` or at least one `@attr = ...` assignment".to_string(),
-            });
-        }
+            if touched_staged.is_empty() && params.name.is_none() {
+                return Err(OpError::InvalidParam {
+                    op: "attrib_expr",
+                    param: "expr",
+                    reason: "attrib_expr requires either `name = \"...\"` or at least one `@attr = ...` assignment".to_string(),
+                });
+            }
 
-        for (k, v) in staged {
-            attr_writes.entry(k).or_default().push((idx, v));
+            for &slot in &touched_staged {
+                if let Some(v) = staged[slot].take() {
+                    let target_vec = &mut chunk_writes[slot];
+                    if target_vec.is_empty() {
+                        target_vec.reserve(end.saturating_sub(idx));
+                    }
+                    target_vec.push((idx, v));
+                }
+            }
+            touched_staged.clear();
         }
-    }
+        Ok(chunk_writes)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let attr_writes: Vec<Vec<(usize, Val)>> = if len >= 2048 {
+        use rayon::prelude::*;
+        type AttrSlotWrites = Vec<Vec<(usize, Val)>>;
+        let chunk_size = 2048usize;
+        let num_chunks = len.div_ceil(chunk_size);
+        let chunk_results: Result<Vec<AttrSlotWrites>, OpError> = (0..num_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk_size;
+                let e = (s + chunk_size).min(len);
+                eval_range(s, e)
+            })
+            .collect();
+        let chunks = chunk_results?;
+        let mut merged: Vec<Vec<(usize, Val)>> = (0..num_attrs)
+            .map(|slot| {
+                let total: usize = chunks.iter().map(|ch| ch[slot].len()).sum();
+                Vec::with_capacity(total)
+            })
+            .collect();
+        for ch in chunks {
+            for (slot, mut part) in ch.into_iter().enumerate() {
+                merged[slot].append(&mut part);
+            }
+        }
+        merged
+    } else {
+        eval_range(0, len)?
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let attr_writes: Vec<Vec<(usize, Val)>> = eval_range(0, len)?;
 
     let mut out = input.clone();
-    for (attr_name, written) in attr_writes {
-        if params.domain != AttributeDomain::Point && attr_name == "P" {
-            return Err(OpError::InvalidParam {
-                op: "attrib_expr",
-                param: "expr",
-                reason: "'@P' can only be written on the 'point' domain".to_string(),
-            });
+    let mut wrote_p = false;
+    let mut wrote_n = false;
+    for (slot, written) in attr_writes.into_iter().enumerate() {
+        if written.is_empty() {
+            continue;
+        }
+        let attr_name = &prog.attr_names[slot];
+        if attr_name == "P" {
+            wrote_p = true;
+            if params.domain != AttributeDomain::Point {
+                return Err(OpError::InvalidParam {
+                    op: "attrib_expr",
+                    param: "expr",
+                    reason: "'@P' can only be written on the 'point' domain".to_string(),
+                });
+            }
+        } else if attr_name == "N" {
+            wrote_n = true;
         }
         let col = vals_to_column(
-            &attr_name,
-            out.get_attrib(params.domain, &attr_name),
+            attr_name,
+            out.get_attrib(params.domain, attr_name),
             len,
             &written,
         )?;
-        out.insert_attrib(params.domain, attr_name, col)?;
+        out.insert_attrib(params.domain, attr_name.clone(), col)?;
+    }
+
+    if wrote_p && !wrote_n {
+        crate::normals::refresh_deformed_normals(&mut out, 42.0, 1.5)?;
     }
 
     Ok(out)
@@ -1927,35 +2543,42 @@ pub fn eval_group_by_expr(
         depth: 0,
     };
     let stmts = parser.parse_program()?;
+    let prog = CompiledProgram::compile(&stmts, None);
     let len = input.domain_len(params.domain);
-    let ctx = EvalContext::new(input, params.domain);
+    let ctx = EvalContext::new_filtered(input, params.domain, prog.needs_n, prog.needs_p);
+    let bound_attrs: Vec<BoundAttrSource<'_>> = prog
+        .attr_names
+        .iter()
+        .map(|name| BoundAttrSource::bind(&ctx, name))
+        .collect();
+    let mut locals: Vec<Option<Val>> = vec![None; prog.local_count];
+    let staged: Vec<Option<Val>> = vec![None; prog.attr_names.len()];
     let mut mask = Vec::with_capacity(len);
 
     for idx in 0..len {
-        let mut locals: HashMap<String, Val> = HashMap::new();
-        let staged: HashMap<String, Val> = HashMap::new();
+        locals.fill(None);
         let mut last = Val::F1(0.0);
-        for stmt in &stmts {
+        for stmt in &prog.stmts {
             match stmt {
-                Stmt::Let { var, expr } => {
-                    let v = eval_expr(expr, &ctx, idx, &locals, &staged)?;
-                    locals.insert(var.clone(), v);
+                CStmt::Let { slot, expr } => {
+                    let v = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                    locals[*slot] = Some(v);
                 }
-                Stmt::AssignLocal {
-                    var,
+                CStmt::AssignLocal {
+                    slot,
                     comp,
                     op,
                     expr,
                 } => {
-                    let rhs = eval_expr(expr, &ctx, idx, &locals, &staged)?;
-                    let cur = locals.get(var).cloned().unwrap_or(Val::F1(0.0));
+                    let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                    let cur = locals[*slot].clone().unwrap_or(Val::F1(0.0));
                     let updated = apply_assign(cur, *comp, *op, rhs)?;
-                    locals.insert(var.clone(), updated);
+                    locals[*slot] = Some(updated);
                 }
-                Stmt::Value(expr) => {
-                    last = eval_expr(expr, &ctx, idx, &locals, &staged)?;
+                CStmt::Value(expr) => {
+                    last = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
                 }
-                Stmt::AssignAttr { .. } => {
+                CStmt::AssignAttr { .. } => {
                     return Err(OpError::InvalidParam {
                         op: "group_by_expr",
                         param: "expr",

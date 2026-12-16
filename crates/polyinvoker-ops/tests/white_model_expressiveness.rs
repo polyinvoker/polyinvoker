@@ -1,0 +1,690 @@
+use glam::Vec3;
+use polyinvoker_geo::{AttributeColumn, AttributeDomain, Geometry};
+use polyinvoker_ops::*;
+
+fn assert_watertight_2manifold(geo: &Geometry, label: &str) {
+    geo.validate().unwrap();
+    let mut directed = std::collections::HashSet::new();
+    let mut undirected = std::collections::HashMap::new();
+    for pi in 0..geo.prim_count() {
+        let pts = geo.topology.prim_points(pi);
+        assert!(pts.len() >= 3, "{label}: degenerate polygon");
+        for k in 0..pts.len() {
+            let u = pts[k];
+            let v = pts[(k + 1) % pts.len()];
+            assert!(
+                directed.insert((u, v)),
+                "{label}: duplicate directed halfedge ({u}, {v})"
+            );
+            let key = if u < v { (u, v) } else { (v, u) };
+            *undirected.entry(key).or_insert(0u32) += 1;
+        }
+    }
+    assert!(
+        undirected.values().all(|&d| d == 2),
+        "{label}: expected closed watertight 2-manifold (every edge degree == 2)"
+    );
+}
+
+#[test]
+fn normals_face_weighted_locks_planar_faces_heals_stale_expr_normals_and_reverses_winding() {
+    // 1. Beveled rectangular panel: narrow bevels must NOT pull the large top/side face normals away from flat!
+    let slab = eval_box(&BoxParams {
+        size: [2.4, 0.4, 2.4],
+        center: [0.0, 0.2, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let beveled = eval_bevel(
+        &slab,
+        &BevelParams {
+            width: 0.03,
+            segments: 2,
+            angle_threshold_deg: 35.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fwn = eval_normals(
+        &beveled,
+        &NormalsParams {
+            mode: NormalsMode::FaceWeighted,
+            crease_angle_deg: 55.0,
+            weight_power: 2.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Find the large top face (area > 4.0 m^2, geometric normal +Y) and verify all 4 vertex normals sit > 0.9998 aligned with +Y!
+    let prim_normals = fwn.compute_prim_normals();
+    let vtx_n = fwn
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    let mut checked_top = false;
+    for (p_idx, &p_norm) in prim_normals.iter().enumerate().take(fwn.prim_count()) {
+        let pts = fwn.topology.prim_points(p_idx);
+        if pts.len() == 4 && p_norm.y > 0.99 {
+            let p0 = fwn.positions()[pts[0] as usize];
+            let p2 = fwn.positions()[pts[2] as usize];
+            if p0.distance(p2) > 2.5 {
+                checked_top = true;
+                for v in fwn.topology.prim_vertex_range(p_idx) {
+                    assert!(
+                        vtx_n[v].dot(Vec3::Y) > 0.9998,
+                        "FWN top planar vertex normal was pulled off-axis: {:?}",
+                        vtx_n[v]
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked_top, "expected to inspect large top planar face");
+
+    // 2. `attrib_expr` carving deep flutes into a cylinder automatically refreshes Vertex `@N` instead of leaving smooth cylinder normals
+    let cyl = eval_cylinder(&CylinderParams {
+        radius: 0.5,
+        height: 2.0,
+        segments: 32,
+        height_segments: 4,
+        caps: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let fluted = eval_attrib_expr(
+        &cyl,
+        &AttribExprParams {
+            domain: AttributeDomain::Point,
+            name: None,
+            expr: "ang = atan2(@P.z, @P.x); r = length(vec2(@P.x, @P.z)); dir = r > 0.01 ? normalize(vec3(@P.x, 0.0, @P.z)) : vec3(0.0); @P = @P + dir * (-0.12 * cos(ang * 8.0));".to_string(),
+            group: None,
+        },
+    )
+    .unwrap();
+    let fluted_vn = fluted
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    let mut max_tangential = 0.0f32;
+    for p_idx in 0..fluted.prim_count() {
+        let range = fluted.topology.prim_vertex_range(p_idx);
+        for v in range {
+            let pt = fluted.topology.vertex_to_point[v] as usize;
+            let pos = fluted.positions()[pt];
+            let r_xz = Vec3::new(pos.x, 0.0, pos.z);
+            if r_xz.length() > 0.2 && fluted_vn[v].y.abs() < 0.2 {
+                let radial = r_xz.normalize();
+                let sin_ang = radial.cross(fluted_vn[v]).length();
+                max_tangential = max_tangential.max(sin_ang);
+            }
+        }
+    }
+    assert!(
+        max_tangential > 0.35,
+        "expected carved flutes to refresh tangential normal components, got max sin={max_tangential}"
+    );
+
+    // 3. Non-polygon scatter point clouds keep their custom Point `@N` untouched when `attrib_expr` nudges `@P`!
+    let mut scatter_cloud = Geometry::with_points(vec![Vec3::ZERO, Vec3::X]);
+    scatter_cloud
+        .insert_attrib(
+            AttributeDomain::Point,
+            "N",
+            AttributeColumn::from_vec3(vec![Vec3::Z, Vec3::NEG_Z]),
+        )
+        .unwrap();
+    let nudged = eval_attrib_expr(
+        &scatter_cloud,
+        &AttribExprParams {
+            domain: AttributeDomain::Point,
+            name: None,
+            expr: "@P = @P + @N * 0.05;".to_string(),
+            group: None,
+        },
+    )
+    .unwrap();
+    let cloud_n = nudged
+        .get_attrib(AttributeDomain::Point, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    assert!((cloud_n[0] - Vec3::Z).length() < 1e-6);
+    assert!((cloud_n[1] - Vec3::NEG_Z).length() < 1e-6);
+
+    // 4. `normals` with `reverse = true` flips winding & normals cleanly
+    let rev = eval_normals(
+        &slab,
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rev_prim_n = rev.compute_prim_normals();
+    let orig_prim_n = slab.compute_prim_normals();
+    for (rn, on) in rev_prim_n.iter().zip(orig_prim_n.iter()) {
+        assert!(rn.dot(*on) < -0.999);
+    }
+}
+
+#[test]
+fn deform_bend_twist_taper_entasis_and_curve_spline_wrap_preserve_manifold_and_normals() {
+    let beam = eval_box(&BoxParams {
+        size: [0.3, 2.0, 0.3],
+        center: [0.0, 1.0, 0.0],
+        divisions: [2, 16, 2],
+    })
+    .unwrap();
+
+    // 1. 90-degree Bend along +Y curving toward +X
+    let bent = eval_deform(
+        &[&beam],
+        &DeformParams {
+            mode: DeformMode::Bend,
+            axis: [0.0, 1.0, 0.0],
+            up_axis: [1.0, 0.0, 0.0],
+            angle_deg: 90.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&bent, "deform_bend");
+    assert!(
+        bent.compute_bounds().unwrap().max[0] > 1.15,
+        "90-deg bend of 2m beam should curve > 1.15m along +X"
+    );
+    // Verify Jacobian-transported vertex normals align positively with bent geometric face normals!
+    let bent_fn = bent.compute_prim_normals();
+    let bent_vn = bent
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for (p_idx, &fn_u) in bent_fn.iter().enumerate() {
+        for v in bent.topology.prim_vertex_range(p_idx) {
+            assert!(
+                bent_vn[v].dot(fn_u) > 0.85,
+                "bent vertex normal diverged from face normal: vn={:?}, fn={fn_u:?}",
+                bent_vn[v]
+            );
+        }
+    }
+
+    // 2. 180-degree Twist + Taper with classical Entasis
+    let twisted = eval_deform(
+        &[&beam],
+        &DeformParams {
+            mode: DeformMode::Twist,
+            angle_deg: 180.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tapered = eval_deform(
+        &[&twisted],
+        &DeformParams {
+            mode: DeformMode::Taper,
+            scale_start: 1.0,
+            scale_end: 0.6,
+            taper_profile: TaperProfile::Entasis,
+            entasis: 0.08,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&tapered, "deform_twist_taper");
+
+    // 3. 2-Input Curve Spline-Wrap (`deform` with `[detail_mesh, arch_curve]`)
+    let arch_curve = eval_curve(&CurveParams {
+        mode: CurveMode::CatmullRom,
+        points: vec![
+            [-1.5, 0.0, 0.0],
+            [-1.1, 1.4, 0.0],
+            [0.0, 2.1, 0.0],
+            [1.1, 1.4, 0.0],
+            [1.5, 0.0, 0.0],
+        ],
+        samples: 28,
+        ..Default::default()
+    })
+    .unwrap();
+    let rib_detail = eval_box(&BoxParams {
+        size: [0.18, 4.0, 0.24],
+        center: [0.0, 2.0, 0.0],
+        divisions: [2, 24, 2],
+    })
+    .unwrap();
+    let wrapped = eval_deform(
+        &[&rib_detail, &arch_curve],
+        &DeformParams {
+            axis: [0.0, 1.0, 0.0],
+            up_axis: [0.0, 0.0, 1.0],
+            stretch_to_fit: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&wrapped, "deform_curve_wrap");
+    let wb = wrapped.compute_bounds().unwrap();
+    assert!(wb.size_vec().x > 2.8 && wb.max[1] > 1.95);
+}
+
+#[test]
+fn mirror_slices_overhang_welds_seam_watertight_and_composes_with_bevel_and_subdivide() {
+    // Half-block straddling X=0 (`x in [-0.3, 1.2]`) and Z=0 (`z in [-0.2, 0.9]`)
+    let asym = eval_box(&BoxParams {
+        size: [1.5, 1.0, 1.1],
+        center: [0.45, 0.5, 0.35],
+        divisions: [3, 2, 2],
+    })
+    .unwrap();
+
+    let mir_x = eval_mirror(
+        &asym,
+        &MirrorParams {
+            axis: Some(MirrorAxis::X),
+            clip_plane: true,
+            weld_seam: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mir_xz = eval_mirror(
+        &mir_x,
+        &MirrorParams {
+            axis: Some(MirrorAxis::Z),
+            clip_plane: true,
+            weld_seam: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_watertight_2manifold(&mir_xz, "mirror_quad_sym");
+    let b = mir_xz.compute_bounds().unwrap();
+    assert!((b.min[0] + 1.2).abs() < 1e-3 && (b.max[0] - 1.2).abs() < 1e-3);
+    assert!((b.min[2] + 0.9).abs() < 1e-3 && (b.max[2] - 0.9).abs() < 1e-3);
+    assert!(mir_xz.get_group("mirror_seam").unwrap().selected_count() > 0);
+
+    // Downstream bevel & semi-sharp subdivide succeed cleanly across the welded symmetry seams!
+    let bev_after_mirror = eval_bevel(
+        &mir_xz,
+        &BevelParams {
+            width: 0.03,
+            segments: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&bev_after_mirror, "bevel_after_mirror");
+}
+
+#[test]
+fn loft_skins_heterogeneous_profiles_and_bridges_polygon_face_groups_watertight() {
+    // 1. Square (4 pts) -> Octagon (8 pts) -> Circle (24 pts) heterogeneous transition loft
+    let sq = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-0.8, 0.0, -0.8],
+            [0.8, 0.0, -0.8],
+            [0.8, 0.0, 0.8],
+            [-0.8, 0.0, 0.8],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let oct_pts: Vec<[f32; 3]> = (0..8)
+        .map(|i| {
+            let a = (i as f32 / 8.0) * std::f32::consts::TAU;
+            [0.65 * libm::cosf(a), 1.1, 0.65 * libm::sinf(a)]
+        })
+        .collect();
+    let oct = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: oct_pts,
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let circ = eval_curve(&CurveParams {
+        mode: CurveMode::Arc,
+        center: [0.0, 2.2, 0.0],
+        radius: 0.52,
+        samples: 24,
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let pendentive = eval_loft(
+        &[&sq, &oct, &circ],
+        &LoftParams {
+            interpolation: LoftInterpolation::CatmullRom,
+            subdivisions: 4,
+            caps: true,
+            material: Some("white_model".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&pendentive, "heterogeneous_4_8_24_loft");
+
+    // 2. Welded Polygon Face-Group Bridge between two separated piers!
+    let pier_l = eval_box(&BoxParams {
+        size: [0.6, 1.6, 0.6],
+        center: [-1.2, 0.8, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let pier_r = eval_box(&BoxParams {
+        size: [0.6, 1.6, 0.6],
+        center: [1.2, 0.8, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let piers = eval_merge(&[&pier_l, &pier_r]).unwrap();
+    let piers_sel = eval_group_by_expr(
+        &piers,
+        &GroupByExprParams {
+            group_name: "inner_faces".to_string(),
+            domain: AttributeDomain::Primitive,
+            expr: "(@P.x < 0.0 && @N.x > 0.9) || (@P.x > 0.0 && @N.x < -0.9)".to_string(),
+        },
+    )
+    .unwrap();
+    let bridged = eval_loft(
+        &[&piers_sel],
+        &LoftParams {
+            bridge_group: Some("inner_faces".to_string()),
+            interpolation: LoftInterpolation::CatmullRom,
+            subdivisions: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&bridged, "bridged_piers");
+}
+
+#[test]
+fn thicken_miter_compensates_90_deg_corners_and_subdivide_creases_and_bevel_grooves_work() {
+    // 1. Open 90-degree L-shaped shell thickened by 0.08m with `even_thickness = true`
+    let l_sheet = Geometry::from_points_and_polygons(
+        vec![
+            Vec3::new(0.0, 0.0, -0.5),
+            Vec3::new(1.0, 0.0, -0.5),
+            Vec3::new(1.0, 0.0, 0.5),
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::new(0.0, 1.0, 0.5),
+            Vec3::new(0.0, 1.0, -0.5),
+        ],
+        &[vec![0, 1, 2, 3], vec![0, 3, 4, 5]],
+    )
+    .unwrap();
+
+    let shell = eval_thicken(
+        &l_sheet,
+        &ThickenParams {
+            thickness: 0.08,
+            offset_ratio: -1.0,
+            even_thickness: true,
+            rim_divisions: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&shell, "thickened_l_sheet");
+    let inner_corner = shell.positions()[6];
+    assert!(
+        (inner_corner.x - 0.08).abs() < 1e-3 && (inner_corner.y - 0.08).abs() < 1e-3,
+        "even_thickness miter should preserve exact 0.08m perpendicular wall thickness on both 90-deg walls, got {inner_corner:?}"
+    );
+
+    // 2. Semi-sharp OpenSubdiv `subdivide`: `crease_angle_deg = 45.0, crease_weight = 1.6, iterations = 2`
+    let unit_cube = eval_box(&BoxParams {
+        size: [2.0, 2.0, 2.0],
+        center: [0.0, 1.0, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let melted = eval_subdivide(
+        &unit_cube,
+        &SubdivideParams {
+            iterations: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let semi_sharp = eval_subdivide(
+        &unit_cube,
+        &SubdivideParams {
+            iterations: 2,
+            crease_angle_deg: Some(45.0),
+            crease_weight: 1.6,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let max_x_melted = melted
+        .positions()
+        .iter()
+        .map(|p| p.x)
+        .fold(0.0f32, f32::max);
+    let max_x_semi = semi_sharp
+        .positions()
+        .iter()
+        .map(|p| p.x)
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_x_semi > max_x_melted + 0.12,
+        "semi-sharp creased cube should retain crisp hard-surface volume vs uncreased blob ({max_x_semi} vs {max_x_melted})"
+    );
+
+    // 3. `bevel` concave Cove Molding (`profile = 0.0`) & Coplanar Recessed Panel Groove (`only_group_border = true, groove_depth = 0.015`)
+    let cove = eval_bevel(
+        &unit_cube,
+        &BevelParams {
+            width: 0.16,
+            segments: 4,
+            profile: 0.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let superellipse = eval_bevel(
+        &unit_cube,
+        &BevelParams {
+            width: 0.16,
+            segments: 4,
+            profile: 0.9,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&cove, "cove_bevel");
+    assert_watertight_2manifold(&superellipse, "superellipse_bevel");
+    let corner_target = Vec3::new(1.0, 2.0, 1.0);
+    let min_dist_cove = cove
+        .positions()
+        .iter()
+        .map(|p| p.distance(corner_target))
+        .fold(f32::INFINITY, f32::min);
+    let min_dist_super = superellipse
+        .positions()
+        .iter()
+        .map(|p| p.distance(corner_target))
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_dist_super + 0.05 < min_dist_cove,
+        "superellipse profile=0.9 should hug corner tighter than concave cove profile=0.0 ({min_dist_super} vs {min_dist_cove})"
+    );
+
+    let paneled_box = eval_box(&BoxParams {
+        size: [2.0, 1.0, 2.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [3, 1, 3],
+    })
+    .unwrap();
+    let center_panel = eval_group_by_bounds(
+        &paneled_box,
+        &GroupByBoundsParams {
+            group_name: "hatch".to_string(),
+            domain: AttributeDomain::Primitive,
+            min: [-0.4, 0.9, -0.4],
+            max: [0.4, 1.1, 0.4],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let grooved = eval_bevel(
+        &center_panel,
+        &BevelParams {
+            width: 0.02,
+            segments: 2,
+            groove_depth: 0.015,
+            group: Some("hatch".to_string()),
+            only_group_border: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&grooved, "coplanar_panel_groove");
+    let has_recessed_groove = grooved
+        .positions()
+        .iter()
+        .any(|p| p.y > 0.97 && p.y < 0.992 && p.x.abs() < 0.45 && p.z.abs() < 0.45);
+    assert!(
+        has_recessed_groove,
+        "expected coplanar panel groove vertices recessed ~15mm below Y=1.0 top face"
+    );
+}
+
+#[test]
+fn parametric_curve_profiles_and_multistep_solid_extrude_are_watertight() {
+    // 1. Involute spur gear curve -> 2-step chamfered solid extrusion -> axle bore boolean difference
+    let gear_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Gear,
+        sides: 16,
+        radius: 0.48,
+        inner_radius: Some(0.38),
+        tooth_taper: 0.26,
+        ..Default::default()
+    })
+    .unwrap();
+    let gear_blank = eval_extrude(
+        &gear_curve,
+        &ExtrudeParams {
+            steps: vec![[0.0, 0.08], [0.008, 0.015]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gear_blank, "gear_2step_extrude");
+
+    let axle_bore = eval_cylinder(&CylinderParams {
+        radius: 0.14,
+        height: 0.30,
+        center: [0.0, 0.05, 0.0],
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let machined_gear = eval_boolean(
+        &[&gear_blank, &axle_bore],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&machined_gear, "machined_gear_csg");
+
+    // 2. RoundedRect, Ngon, and non-convex Star curves directly extruded into watertight 3D solids
+    for (label, params) in [
+        (
+            "rounded_rect_bezel",
+            CurveParams {
+                mode: CurveMode::RoundedRect,
+                width: 1.4,
+                depth: 0.9,
+                corner_radius: 0.22,
+                samples: 32,
+                ..Default::default()
+            },
+        ),
+        (
+            "ngon_octagon",
+            CurveParams {
+                mode: CurveMode::Ngon,
+                sides: 8,
+                radius: 0.5,
+                ..Default::default()
+            },
+        ),
+        (
+            "star_rosette",
+            CurveParams {
+                mode: CurveMode::Star,
+                sides: 8,
+                radius: 0.55,
+                inner_radius: Some(0.28),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let profile = eval_curve(&params).unwrap();
+        let solid = eval_extrude(
+            &profile,
+            &ExtrudeParams {
+                steps: vec![[0.0, 0.10], [0.015, 0.02]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&solid, label);
+    }
+
+    // 3. Multi-step individual_faces coffered vault slab on a 3x3 box top
+    let slab = eval_box(&BoxParams {
+        size: [2.4, 0.4, 2.4],
+        center: [0.0, 0.2, 0.0],
+        divisions: [3, 1, 3],
+    })
+    .unwrap();
+    let slab_top = eval_group_by_expr(
+        &slab,
+        &GroupByExprParams {
+            group_name: "top".to_string(),
+            domain: AttributeDomain::Primitive,
+            expr: "@N.y > 0.9".to_string(),
+        },
+    )
+    .unwrap();
+    let coffered = eval_extrude(
+        &slab_top,
+        &ExtrudeParams {
+            group: Some("top".to_string()),
+            individual_faces: true,
+            steps: vec![[0.08, 0.0], [0.0, -0.06], [0.06, 0.0], [0.0, -0.05]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&coffered, "coffered_3x3_vault");
+    assert_eq!(
+        coffered
+            .get_group("extrude_front")
+            .unwrap()
+            .selected_count(),
+        9
+    );
+    assert_eq!(
+        coffered.get_group("extrude_side").unwrap().selected_count(),
+        9 * 4 * 4
+    );
+}

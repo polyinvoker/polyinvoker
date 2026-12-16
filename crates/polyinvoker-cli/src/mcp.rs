@@ -8,7 +8,8 @@ use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr, OutputSpec};
 use polyinvoker_geo::{Aabb, AttributeDomain, AttributeValue, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, RenderColorMode, RenderOptions, render_quad_sheet_png, render_quad_sheet_to_file,
+    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
+    render_quad_sheet_to_file,
 };
 use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered, operator_schema_for};
@@ -64,15 +65,127 @@ impl ToolCallOutput {
         })
     }
 
-    fn text_with_error_flag(payload: &Value, is_error: bool) -> Result<Self> {
+    fn text_with_format(payload: &Value, is_error: bool, compact: bool) -> Result<Self> {
+        let text = if compact {
+            serde_json::to_string(payload)?
+        } else {
+            serde_json::to_string_pretty(payload)?
+        };
         Ok(Self {
             content: vec![json!({
                 "type": "text",
-                "text": serde_json::to_string_pretty(payload)?
+                "text": text
             })],
             is_error,
         })
     }
+}
+
+fn summarize_report_compact(rep: &GeoReport) -> Value {
+    let failed_assertions: Vec<_> = rep.assertion_results.iter().filter(|a| !a.passed).collect();
+    json!({
+        "node": rep.node,
+        "content_hash": rep.content_hash,
+        "eval_time_ms": rep.eval_time_ms,
+        "total_eval_time_ms": rep.total_eval_time_ms,
+        "hot_nodes": rep.hot_nodes,
+        "cache_hit": rep.cache_hit,
+        "counts": rep.counts,
+        "bounds": rep.bounds,
+        "topology_health": rep.topology_health,
+        "uv_stats": rep.uv_stats,
+        "craft_hints": rep.craft_hints,
+        "assertions_passed": rep.assertions_passed,
+        "failed_assertions": failed_assertions,
+    })
+}
+
+fn apply_single_patch_step(ir: &mut GraphIr, graph_id: &str, step: &Value) -> Result<()> {
+    let action = step
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("upsert");
+
+    match action {
+        "upsert" => {
+            let node_name = step
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch_node 'upsert' requires 'node' name"))?;
+            let raw_def = step.get("node_def").ok_or_else(|| {
+                anyhow!("patch_node 'upsert' requires 'node_def' (JSON object or TOML string)")
+            })?;
+            let raw_val: Value = if let Some(toml_s) = raw_def.as_str() {
+                if toml_s.trim_start().starts_with('{') {
+                    serde_json::from_str(toml_s)?
+                } else {
+                    toml::from_str(toml_s)?
+                }
+            } else {
+                raw_def.clone()
+            };
+            ir.upsert_node_value(node_name.to_string(), raw_val)?;
+        }
+        "remove" => {
+            let node_name = step
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch_node 'remove' requires 'node' name"))?;
+            if !ir.remove_node(node_name) {
+                bail!("node '{node_name}' does not exist in graph '{graph_id}'");
+            }
+        }
+        "rename" => {
+            let from = step
+                .get("from")
+                .or_else(|| step.get("node"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch_node 'rename' requires 'from' (or 'node')"))?;
+            let to = step
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch_node 'rename' requires 'to'"))?;
+            ir.rename_node(from, to)?;
+        }
+        "set_output" => {
+            if step.get("output").is_none() {
+                bail!("patch_node 'set_output' requires 'output' object");
+            }
+        }
+        "set_params" => {
+            if step.get("params").is_none() {
+                bail!("patch_node 'set_params' requires 'params' object");
+            }
+        }
+        "batch" => {
+            let patches = step
+                .get("patches")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("patch_node 'batch' requires 'patches' array"))?;
+            if patches.len() > 512 {
+                bail!("patch_node 'batch' exceeds maximum step count (512)");
+            }
+            for sub in patches {
+                apply_single_patch_step(ir, graph_id, sub)?;
+            }
+            return Ok(());
+        }
+        other => bail!(
+            "unknown patch_node action '{other}' (expected 'upsert', 'remove', 'rename', 'set_output', 'set_params', or 'batch')"
+        ),
+    }
+
+    let param_overrides = McpServer::extract_param_overrides(step)?;
+    if !param_overrides.is_empty() {
+        ir.set_params(&param_overrides)?;
+    }
+
+    if let Some(out_val) = step.get("output") {
+        let out_spec: OutputSpec = serde_json::from_value(out_val.clone())?;
+        ir.set_output_spec(out_spec);
+    }
+
+    Ok(())
 }
 
 pub struct McpServer {
@@ -448,6 +561,27 @@ impl McpServer {
         Ok(resolved)
     }
 
+    fn write_graph_ir_file(&self, ir: &GraphIr, raw_path: &str, overwrite: bool) -> Result<u64> {
+        let safe_path = self.resolve_sandbox_write_path(raw_path, &["toml", "json"], overwrite)?;
+        let is_json = safe_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let serialized = if is_json {
+            serde_json::to_string_pretty(ir)?
+        } else {
+            toml::to_string_pretty(ir)?
+        };
+        if let Some(parent) = safe_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let len = serialized.len() as u64;
+        fs::write(&safe_path, serialized)?;
+        Ok(len)
+    }
+
     fn load_graph_candidate(&mut self, args: &Value) -> Result<(String, GraphIr, bool)> {
         let graph_id = args
             .get("graph_id")
@@ -563,15 +697,40 @@ impl McpServer {
                     render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
                 }
 
+                let saved_graph_bytes =
+                    if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
+                        Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
+                    } else {
+                        None
+                    };
+
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let failed = !eval_out.report.assertions_passed && !allow_failed;
-                let payload = json!({
-                    "graph_id": graph_id,
-                    "params": ir.params,
-                    "cache_entries": self.engine.cache_len(),
-                    "exported_bytes": exported_bytes,
-                    "report": eval_out.report
-                });
-                ToolCallOutput::text_with_error_flag(&payload, failed)
+                let payload = if compact_report {
+                    json!({
+                        "graph_id": graph_id,
+                        "cache_entries": self.engine.cache_len(),
+                        "exported_bytes": exported_bytes,
+                        "saved_graph_bytes": saved_graph_bytes,
+                        "report": summarize_report_compact(&eval_out.report)
+                    })
+                } else {
+                    let mut obj = json!({
+                        "graph_id": graph_id,
+                        "params": ir.params,
+                        "cache_entries": self.engine.cache_len(),
+                        "exported_bytes": exported_bytes,
+                        "report": eval_out.report
+                    });
+                    if let Some(sb) = saved_graph_bytes {
+                        obj["saved_graph_bytes"] = json!(sb);
+                    }
+                    obj
+                };
+                ToolCallOutput::text_with_format(&payload, failed, compact_report)
             }
 
             "patch_node" => {
@@ -590,64 +749,16 @@ impl McpServer {
                     .get("allow_failed_assertions")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let action = args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upsert");
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
 
-                match action {
-                    "upsert" => {
-                        let node_name = args
-                            .get("node")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| anyhow!("patch_node 'upsert' requires 'node' name"))?;
-                        let raw_def = args.get("node_def").ok_or_else(|| {
-                            anyhow!("patch_node 'upsert' requires 'node_def' (JSON object or TOML string)")
-                        })?;
-                        let raw_val: Value = if let Some(toml_s) = raw_def.as_str() {
-                            if toml_s.trim_start().starts_with('{') {
-                                serde_json::from_str(toml_s)?
-                            } else {
-                                toml::from_str(toml_s)?
-                            }
-                        } else {
-                            raw_def.clone()
-                        };
-                        ir.upsert_node_value(node_name.to_string(), raw_val)?;
-                    }
-                    "remove" => {
-                        let node_name = args
-                            .get("node")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| anyhow!("patch_node 'remove' requires 'node' name"))?;
-                        if !ir.remove_node(node_name) {
-                            bail!("node '{node_name}' does not exist in graph '{graph_id}'");
-                        }
-                    }
-                    "set_output" => {
-                        if args.get("output").is_none() {
-                            bail!("patch_node 'set_output' requires 'output' object");
-                        }
-                    }
-                    "set_params" => {
-                        if args.get("params").is_none() {
-                            bail!("patch_node 'set_params' requires 'params' object");
-                        }
-                    }
-                    other => bail!(
-                        "unknown patch_node action '{other}' (expected 'upsert', 'remove', 'set_output', or 'set_params')"
-                    ),
-                }
-
-                let param_overrides = Self::extract_param_overrides(&args)?;
-                if !param_overrides.is_empty() {
-                    ir.set_params(&param_overrides)?;
-                }
-
-                if let Some(out_val) = args.get("output") {
-                    let out_spec: OutputSpec = serde_json::from_value(out_val.clone())?;
-                    ir.set_output_spec(out_spec);
-                }
+                apply_single_patch_step(&mut ir, &graph_id, &args)?;
 
                 let should_eval = args
                     .get("evaluate")
@@ -656,33 +767,47 @@ impl McpServer {
 
                 if !should_eval {
                     ir.expand_subgraphs()?.topological_order()?;
+                    let saved_graph_bytes =
+                        if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
+                            Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
+                        } else {
+                            None
+                        };
                     self.store_session(graph_id.clone(), ir)?;
-                    return ToolCallOutput::ok_text(&json!({
+                    let mut resp = json!({
                         "graph_id": graph_id,
                         "patched": true,
                         "evaluated": false
-                    }));
+                    });
+                    if let Some(sb) = saved_graph_bytes {
+                        resp["saved_graph_bytes"] = json!(sb);
+                    }
+                    return ToolCallOutput::text_with_format(&resp, false, compact_report);
                 }
 
-                // Evaluate all ancestor/graph nodes to report exact cached vs recomputed breakdown!
-                let eval_out = self.engine.eval_all_nodes(&ir)?;
+                // Validate full graph topology (catching cycles/dangling inputs even on unreferenced branches),
+                // then evaluate only the target ancestor cone without inspecting intermediate nodes!
+                let full_order = ir.expand_subgraphs()?.topological_order()?;
+                let eval_out = if ir.output.is_some() || ir.nodes.len() == 1 {
+                    self.engine.eval_graph(&ir)?
+                } else {
+                    let fallback_target = full_order
+                        .last()
+                        .ok_or_else(|| anyhow!("graph '{}' contains no nodes", graph_id))?;
+                    self.engine.eval_node(&ir, fallback_target, &[])?
+                };
+                let saved_graph_bytes =
+                    if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
+                        Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
+                    } else {
+                        None
+                    };
                 let params_snapshot = ir.params.clone();
                 self.store_session(graph_id.clone(), ir)?;
 
-                let mut cached_nodes = Vec::new();
-                let mut recomputed_nodes = Vec::new();
-                for (n, rep) in &eval_out.node_reports {
-                    if rep.cache_hit {
-                        cached_nodes.push(n.clone());
-                    } else {
-                        recomputed_nodes.push(n.clone());
-                    }
-                }
+                let cached_nodes = eval_out.cached_nodes;
+                let recomputed_nodes = eval_out.recomputed_nodes;
 
-                let overwrite = args
-                    .get("overwrite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 if let Some(render_path) = args.get("render_path").and_then(Value::as_str) {
                     let safe_render =
                         self.resolve_sandbox_write_path(render_path, &["png"], overwrite)?;
@@ -708,15 +833,29 @@ impl McpServer {
                 }
 
                 let failed = !eval_out.report.assertions_passed && !allow_failed;
-                let payload = json!({
-                    "graph_id": graph_id,
-                    "params": params_snapshot,
-                    "cached_nodes": cached_nodes,
-                    "recomputed_nodes": recomputed_nodes,
-                    "cache_entries": self.engine.cache_len(),
-                    "report": eval_out.report
-                });
-                ToolCallOutput::text_with_error_flag(&payload, failed)
+                let payload = if compact_report {
+                    json!({
+                        "graph_id": graph_id,
+                        "cached_node_count": cached_nodes.len(),
+                        "recomputed_nodes": recomputed_nodes,
+                        "saved_graph_bytes": saved_graph_bytes,
+                        "report": summarize_report_compact(&eval_out.report)
+                    })
+                } else {
+                    let mut obj = json!({
+                        "graph_id": graph_id,
+                        "params": params_snapshot,
+                        "cached_nodes": cached_nodes,
+                        "recomputed_nodes": recomputed_nodes,
+                        "cache_entries": self.engine.cache_len(),
+                        "report": eval_out.report
+                    });
+                    if let Some(sb) = saved_graph_bytes {
+                        obj["saved_graph_bytes"] = json!(sb);
+                    }
+                    obj
+                };
+                ToolCallOutput::text_with_format(&payload, failed, compact_report)
             }
 
             "inspect_node" => {
@@ -735,6 +874,11 @@ impl McpServer {
                     .unwrap_or(0)
                     .min(MAX_MCP_SAMPLE_ROWS as u64) as usize;
 
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
                 if all_nodes {
                     let eval_out = self.engine.eval_all_nodes(&ir)?;
                     if is_new_source {
@@ -746,7 +890,7 @@ impl McpServer {
                         "graph_id": graph_id,
                         "node_reports": eval_out.node_reports
                     });
-                    return ToolCallOutput::text_with_error_flag(&payload, failed);
+                    return ToolCallOutput::text_with_format(&payload, failed, compact_report);
                 }
 
                 let assertions: Vec<String> = args
@@ -775,12 +919,20 @@ impl McpServer {
                     None
                 };
                 let failed = !eval_out.report.assertions_passed && !allow_failed;
-                let payload = json!({
-                    "graph_id": graph_id,
-                    "report": eval_out.report,
-                    "spreadsheet_sample": sample
-                });
-                ToolCallOutput::text_with_error_flag(&payload, failed)
+                let payload = if compact_report {
+                    json!({
+                        "graph_id": graph_id,
+                        "report": summarize_report_compact(&eval_out.report),
+                        "spreadsheet_sample": sample
+                    })
+                } else {
+                    json!({
+                        "graph_id": graph_id,
+                        "report": eval_out.report,
+                        "spreadsheet_sample": sample
+                    })
+                };
+                ToolCallOutput::text_with_format(&payload, failed, compact_report)
             }
 
             "render_sheet" => {
@@ -985,12 +1137,13 @@ fn parse_render_options(args: &Value) -> Result<RenderOptions> {
         .unwrap_or("material")
     {
         "material" => RenderColorMode::Material,
+        "clay" => RenderColorMode::Clay,
         "cd_rgb" | "cd-rgb" => RenderColorMode::CdRgb,
         "cd_a" | "cd-a" => RenderColorMode::CdA,
         "normal" => RenderColorMode::Normal,
         "uv_checker" | "uv-checker" => RenderColorMode::UvChecker,
         other => bail!(
-            "invalid color_mode '{other}' (expected 'material', 'cd_rgb', 'cd_a', 'normal', or 'uv_checker')"
+            "invalid color_mode '{other}' (expected 'material', 'clay', 'cd_rgb', 'cd_a', 'normal', or 'uv_checker')"
         ),
     };
 
@@ -1027,9 +1180,25 @@ fn parse_render_options(args: &Value) -> Result<RenderOptions> {
         None
     };
 
+    let view_preset = match args
+        .get("views")
+        .or_else(|| args.get("view_preset"))
+        .and_then(Value::as_str)
+        .unwrap_or("quad")
+    {
+        "quad" => RenderViewPreset::Quad,
+        "turntable" => RenderViewPreset::Turntable,
+        "orbit6" | "all_around" | "all-around" => RenderViewPreset::Orbit6,
+        "diagnostic" | "clay_ab" | "clay-ab" => RenderViewPreset::Diagnostic,
+        other => bail!(
+            "invalid views '{other}' (expected 'quad', 'turntable', 'orbit6', or 'diagnostic')"
+        ),
+    };
+
     Ok(RenderOptions {
         size,
         color_mode,
+        view_preset,
         outlines: true,
         show_grid: true,
         focus_bounds,
@@ -1211,10 +1380,13 @@ fn tool_definitions() -> Vec<Value> {
                     "assertions": { "type": "array", "items": { "type": "string" } },
                     "export_path": { "type": "string", "description": "Optional asset export path inside --root (.glb, .gltf, .usda, .obj)." },
                     "quantize": { "type": "boolean", "description": "Enable KHR_mesh_quantization 4-byte normals on .glb export." },
-                    "render_path": { "type": "string", "description": "Optional 2x2 four-view PNG snapshot path inside --root." },
-                    "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at export_path/render_path." },
+                    "render_path": { "type": "string", "description": "Optional multi-view PNG snapshot path inside --root." },
+                    "save_path": { "type": "string", "description": "Optional .toml or .json path inside --root to persist the evaluated GraphIr." },
+                    "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at export_path/render_path/save_path." },
+                    "compact_report": { "type": "boolean", "default": false, "description": "Return compact low-token GeoReport summary JSON." },
                     "allow_failed_assertions": { "type": "boolean", "default": false, "description": "Keep isError=false even when assertions fail." },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"] },
+                    "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"] },
+                    "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
                     "focus_bounds": {
                         "type": "array",
@@ -1233,18 +1405,24 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "graph_id": { "type": "string", "default": "default" },
-                    "action": { "type": "string", "enum": ["upsert", "remove", "set_output", "set_params"], "default": "upsert" },
+                    "action": { "type": "string", "enum": ["upsert", "remove", "rename", "set_output", "set_params", "batch"], "default": "upsert" },
+                    "patches": { "type": "array", "description": "Atomic array of patch steps when action='batch' ({action, node, node_def, from, to, params, output}).", "items": { "type": "object" } },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides applied to the active session." },
-                    "node": { "type": "string", "description": "Node name to upsert or remove." },
+                    "node": { "type": "string", "description": "Node name to upsert, remove, or rename." },
+                    "from": { "type": "string", "description": "Source node name when action='rename'." },
+                    "to": { "type": "string", "description": "Destination node name when action='rename' (rewires downstream inputs automatically)." },
                     "node_def": { "description": "Node definition object (containing 'op', optional 'inputs', and operator parameters) or TOML snippet." },
                     "output": { "type": "object", "description": "Optional updated OutputSpec ({ target, assertions, extras })." },
                     "evaluate": { "type": "boolean", "default": true },
                     "export_path": { "type": "string" },
                     "quantize": { "type": "boolean" },
                     "render_path": { "type": "string" },
+                    "save_path": { "type": "string", "description": "Optional .toml or .json path inside --root to persist the patched GraphIr session to disk." },
                     "overwrite": { "type": "boolean", "default": false },
+                    "compact_report": { "type": "boolean", "default": false, "description": "Return compact low-token GeoReport summary JSON." },
                     "allow_failed_assertions": { "type": "boolean", "default": false },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"] },
+                    "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"] },
+                    "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "focus_group": { "type": "string" },
                     "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 }
                 }
@@ -1263,6 +1441,7 @@ fn tool_definitions() -> Vec<Value> {
                     "all_nodes": { "type": "boolean", "default": false },
                     "sample_rows": { "type": "integer", "default": 0 },
                     "assertions": { "type": "array", "items": { "type": "string" } },
+                    "compact_report": { "type": "boolean", "default": false },
                     "allow_failed_assertions": { "type": "boolean", "default": false }
                 }
             }
@@ -1279,7 +1458,8 @@ fn tool_definitions() -> Vec<Value> {
                     "params": { "type": "object", "description": "Optional top-level [params] overrides." },
                     "node": { "type": "string" },
                     "output_path": { "type": "string" },
-                    "color_mode": { "type": "string", "enum": ["material", "cd_rgb", "cd_a", "normal", "uv_checker"], "default": "material" },
+                    "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"], "default": "material" },
+                    "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "size": { "type": "integer", "default": 768 },
                     "focus_group": { "type": "string" },
                     "focus_bounds": { "type": "array", "items": { "type": "number" }, "minItems": 6, "maxItems": 6 },
@@ -1628,5 +1808,180 @@ mod tests {
         let truncated_hdr = b"Content-Length: 10\r\n".to_vec();
         let mut trunc_cursor = std::io::Cursor::new(truncated_hdr);
         assert!(read_rpc_frame(&mut trunc_cursor).is_err());
+    }
+
+    #[test]
+    fn mcp_batch_patch_rename_save_compact_views_and_fuzzy_diagnostics_work() {
+        let tmp = std::env::temp_dir().join(format!("polyi_mcp_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut srv = McpServer::with_root(&tmp).unwrap();
+
+        // 1. Fuzzy diagnostic hints on unknown operator & unknown field
+        let bad_op = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph": "[nodes.n1]\nop = \"bevl\"\n[output]\ntarget = \"n1\"\n"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_op["isError"], true);
+        let bad_op_msg = bad_op["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_op_msg.contains("did you mean 'bevel'"),
+            "expected fuzzy op hint, got: {bad_op_msg}"
+        );
+
+        let bad_field = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph": "[nodes.b]\nop = \"box\"\n[nodes.f]\nop = \"fuse\"\ninputs = [\"b\"]\ntolerance = 0.01\n[output]\ntarget = \"f\"\n"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_field["isError"], true);
+        let bad_field_msg = bad_field["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_field_msg.contains("unknown parameter 'tolerance'")
+                && bad_field_msg.contains("distance"),
+            "expected valid fields & hint on unknown parameter, got: {bad_field_msg}"
+        );
+
+        // 2. Initialize clean parameterized white-model session
+        let init = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph_id": "clay_s",
+                        "graph": "[params]\nw = 1.6\n[nodes.raw_box]\nop = \"box\"\nsize = [\"$w\", 1.0, 1.0]\ncenter = [0.0, 0.5, 0.0]\n[output]\ntarget = \"raw_box\"\n",
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(init["isError"], false);
+        let init_txt = init["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !init_txt.contains('\n'),
+            "compact_report should emit single-line JSON"
+        );
+
+        // 3. Atomic batch patch: rename node -> add bevel + clay tag -> update params -> update output -> save_path + render turntable!
+        let batch_res = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "graph_id": "clay_s",
+                        "action": "batch",
+                        "patches": [
+                            { "action": "rename", "from": "raw_box", "to": "base_block" },
+                            {
+                                "action": "upsert",
+                                "node": "beveled",
+                                "node_def": { "op": "bevel", "inputs": ["base_block"], "width": 0.06, "segments": 2 }
+                            },
+                            {
+                                "action": "upsert",
+                                "node": "clay_out",
+                                "node_def": {
+                                    "op": "attrib_create",
+                                    "inputs": ["beveled"],
+                                    "domain": "primitive",
+                                    "name": "material",
+                                    "value": "white_model"
+                                }
+                            },
+                            { "action": "set_params", "params": { "w": 2.2 } },
+                            {
+                                "action": "set_output",
+                                "output": {
+                                    "target": "clay_out",
+                                    "assertions": ["is_watertight == true", "is_manifold == true"]
+                                }
+                            }
+                        ],
+                        "save_path": "saved_clay.toml",
+                        "render_path": "turntable.png",
+                        "color_mode": "clay",
+                        "views": "turntable",
+                        "compact_report": true,
+                        "overwrite": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(batch_res["isError"], false, "batch failed: {batch_res}");
+        let batch_json: Value =
+            serde_json::from_str(batch_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(batch_json["report"]["assertions_passed"], true);
+        assert_eq!(
+            batch_json["report"]["craft_hints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        assert!((batch_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.2).abs() < 1e-3);
+
+        // Verify saved TOML reloads identically with `$w` template preserved!
+        let saved_toml = fs::read_to_string(tmp.join("saved_clay.toml")).unwrap();
+        assert!(
+            saved_toml.contains("$w"),
+            "saved TOML must preserve parameter template: {saved_toml}"
+        );
+        let reloaded = GraphIr::from_toml_str(&saved_toml).unwrap();
+        assert!(reloaded.nodes.contains_key("base_block"));
+        assert!(!reloaded.nodes.contains_key("raw_box"));
+        assert!(tmp.join("turntable.png").exists());
+
+        // 4. Orbit6 (3x2) and Diagnostic view presets via render_sheet
+        let orbit6 = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "render_sheet",
+                    "arguments": {
+                        "graph_id": "clay_s",
+                        "output_path": "orbit6.png",
+                        "color_mode": "clay",
+                        "views": "orbit6",
+                        "size": 512,
+                        "overwrite": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(orbit6["isError"], false);
+
+        let diag = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "render_sheet",
+                    "arguments": {
+                        "graph_id": "clay_s",
+                        "output_path": "diag.png",
+                        "views": "diagnostic",
+                        "size": 512,
+                        "overwrite": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(diag["isError"], false);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

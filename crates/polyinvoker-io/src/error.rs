@@ -18,6 +18,9 @@ pub enum IoError {
     #[error("invalid GLB/glTF asset: {0}")]
     GlbImport(String),
 
+    #[error("invalid Wavefront OBJ asset: {0}")]
+    ObjImport(String),
+
     #[error("geometry validation error: {0}")]
     Geo(#[from] GeoError),
 

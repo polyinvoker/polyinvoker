@@ -240,6 +240,75 @@ fn value_uses_param_syntax(val: &Value) -> bool {
     }
 }
 
+fn parse_node_def_with_hints(node_name: &str, val: Value) -> Result<NodeDef, DagError> {
+    match serde_json::from_value::<NodeDef>(val.clone()) {
+        Ok(def) => Ok(def),
+        Err(raw_err) => {
+            if let Some(obj) = val.as_object() {
+                if let Some(op_name) = obj.get("op").and_then(Value::as_str) {
+                    match polyinvoker_ops::operator_schema_for(op_name) {
+                        Ok(focused) => {
+                            if let Some(props) = focused
+                                .get("schema")
+                                .and_then(|s| s.get("properties"))
+                                .and_then(Value::as_object)
+                            {
+                                let mut valid_fields: Vec<&str> = vec!["op", "inputs"];
+                                valid_fields.extend(props.keys().map(String::as_str));
+                                valid_fields.sort_unstable();
+                                valid_fields.dedup();
+                                for k in obj.keys() {
+                                    if !valid_fields.contains(&k.as_str()) {
+                                        let mut msg = format!(
+                                            "failed to parse node '{node_name}' (op = '{op_name}'): unknown parameter '{k}' (valid fields: [{}])",
+                                            valid_fields.join(", ")
+                                        );
+                                        if let Some(hint) = polyinvoker_ops::suggest_closest(
+                                            k,
+                                            valid_fields.iter().copied(),
+                                        ) {
+                                            msg.push_str(&format!("; did you mean '{hint}'?"));
+                                        }
+                                        return Err(DagError::Param(msg));
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            let mut all_ops: Vec<String> = Vec::new();
+                            if let Ok(entries) = polyinvoker_ops::list_operators_filtered(None) {
+                                for e in entries {
+                                    all_ops.push(e.op.to_string());
+                                    for &al in e.aliases {
+                                        all_ops.push(al.to_string());
+                                    }
+                                }
+                            }
+                            let mut msg = format!(
+                                "failed to parse node '{node_name}': unknown operator '{op_name}'"
+                            );
+                            if let Some(hint) = polyinvoker_ops::suggest_closest(
+                                op_name,
+                                all_ops.iter().map(String::as_str),
+                            ) {
+                                msg.push_str(&format!("; did you mean '{hint}'?"));
+                            }
+                            return Err(DagError::Param(msg));
+                        }
+                    }
+                } else {
+                    return Err(DagError::Param(format!(
+                        "failed to parse node '{node_name}': missing required string field 'op'"
+                    )));
+                }
+            }
+            Err(DagError::Param(format!(
+                "failed to parse node '{node_name}': {raw_err}"
+            )))
+        }
+    }
+}
+
 fn resolve_nodes_and_output_with_params(
     raw_nodes: &BTreeMap<String, Value>,
     raw_output: Option<&Value>,
@@ -251,8 +320,7 @@ fn resolve_nodes_and_output_with_params(
         if !params.is_empty() || value_uses_param_syntax(&val) {
             substitute_top_level_params_in_value(&mut val, params, node_name)?;
         }
-        let def: NodeDef = serde_json::from_value(val)
-            .map_err(|e| DagError::Param(format!("failed to parse node '{node_name}': {e}")))?;
+        let def = parse_node_def_with_hints(node_name, val)?;
         concrete_nodes.insert(node_name.clone(), def);
     }
 
@@ -399,9 +467,78 @@ impl GraphIr {
             raw_map.insert(name.clone(), raw_node);
         }
 
-        let node_def: NodeDef = serde_json::from_value(val)
-            .map_err(|e| DagError::Param(format!("failed to parse node '{name}': {e}")))?;
+        let node_def = parse_node_def_with_hints(&name, val)?;
         self.nodes.insert(name, node_def);
+        Ok(())
+    }
+
+    /// Renames an existing node and automatically rewires all downstream `inputs` and `[output].target`.
+    pub fn rename_node(
+        &mut self,
+        old_name: &str,
+        new_name: impl Into<String>,
+    ) -> Result<(), DagError> {
+        let new_name = new_name.into();
+        if new_name.trim().is_empty() {
+            return Err(DagError::Param(
+                "new node name must not be empty".to_string(),
+            ));
+        }
+        if !self.nodes.contains_key(old_name) {
+            let available: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
+            return Err(DagError::UnknownTargetNode(format_missing_key(
+                "node", old_name, &available,
+            )));
+        }
+        if old_name == new_name {
+            return Ok(());
+        }
+        if self.nodes.contains_key(&new_name) {
+            return Err(DagError::Param(format!(
+                "cannot rename '{old_name}' to '{new_name}': destination node already exists"
+            )));
+        }
+
+        if let Some(def) = self.nodes.remove(old_name) {
+            self.nodes.insert(new_name.clone(), def);
+        }
+        for def in self.nodes.values_mut() {
+            for inp in &mut def.inputs {
+                if inp == old_name {
+                    *inp = new_name.clone();
+                }
+            }
+        }
+        if let Some(out) = &mut self.output
+            && out.target == old_name
+        {
+            out.target = new_name.clone();
+        }
+
+        if let Some(raw_map) = &mut self.raw_nodes {
+            if let Some(raw_def) = raw_map.remove(old_name) {
+                raw_map.insert(new_name.clone(), raw_def);
+            }
+            for raw_def in raw_map.values_mut() {
+                if let Some(inputs_arr) = raw_def
+                    .as_object_mut()
+                    .and_then(|o| o.get_mut("inputs"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for el in inputs_arr {
+                        if el.as_str() == Some(old_name) {
+                            *el = Value::String(new_name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(raw_out) = &mut self.raw_output
+            && let Some(t) = raw_out.as_object_mut().and_then(|o| o.get_mut("target"))
+            && t.as_str() == Some(old_name)
+        {
+            *t = Value::String(new_name);
+        }
         Ok(())
     }
 
@@ -577,7 +714,12 @@ impl GraphIr {
     pub fn ancestor_topological_order(&self, target: &str) -> Result<Vec<String>, DagError> {
         let full = self.topological_order()?;
         if !self.nodes.contains_key(target) {
-            return Err(DagError::UnknownTargetNode(target.to_string()));
+            let available: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
+            return Err(DagError::UnknownTargetNode(format_missing_key(
+                "target node",
+                target,
+                &available,
+            )));
         }
 
         let mut needed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();

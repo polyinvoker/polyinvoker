@@ -14,6 +14,7 @@ use crate::error::InspectError;
 pub enum RenderColorMode {
     #[default]
     Material,
+    Clay,
     CdRgb,
     CdA,
     Normal,
@@ -24,6 +25,7 @@ impl RenderColorMode {
     pub fn badge_text(self) -> &'static str {
         match self {
             Self::Material => "MAT",
+            Self::Clay => "CLAY",
             Self::CdRgb => "CD_RGB",
             Self::CdA => "CD_A",
             Self::Normal => "NORM",
@@ -32,11 +34,29 @@ impl RenderColorMode {
     }
 }
 
+/// Multi-view contact-sheet layout preset for [`render_quad_sheet_png`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderViewPreset {
+    /// Standard `2x2` architectural/orthographic sheet (`F`, `R`, `T`, `ISO`).
+    #[default]
+    Quad,
+    /// `2x2` `360°` 4-corner isometric turntable (`NE`, `NW`, `SW`, `SE`) eliminating rear/left blind spots in 1 image.
+    Turntable,
+    /// `3x2` 6-view all-around blueprint (`F`, `B`, `T` over `L`, `R`, `ISO`).
+    #[serde(alias = "all_around")]
+    Orbit6,
+    /// `2x2` multi-mode diagnostic sheet (`ISO CLAY`, `REAR CLAY`, `ISO NORM`, `ISO MAT`/`UV`) in a single render pass.
+    #[serde(alias = "clay_ab")]
+    Diagnostic,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderOptions {
-    /// Total output square resolution in pixels (default `768` -> four `384x384` tiles).
+    /// Output resolution in pixels (default `768` -> `384x384` tiles; `orbit6` emits `3x2` tiles at `1.5 * size x size`).
     pub size: u32,
     pub color_mode: RenderColorMode,
+    pub view_preset: RenderViewPreset,
     pub outlines: bool,
     pub show_grid: bool,
     /// Optional 3D world-space section/framing box `[min, max]` for close-up inspection (clips occluding geometry outside box).
@@ -50,6 +70,7 @@ impl Default for RenderOptions {
         Self {
             size: 768,
             color_mode: RenderColorMode::Material,
+            view_preset: RenderViewPreset::Quad,
             outlines: true,
             show_grid: true,
             focus_bounds: None,
@@ -87,7 +108,8 @@ fn material_palette_rgb(name: &str) -> Vec3 {
         "concrete" => Vec3::new(0.67, 0.68, 0.70),
         "concrete_floor" => Vec3::new(0.50, 0.53, 0.57),
         "brick" => Vec3::new(0.74, 0.35, 0.27),
-        "plaster" => Vec3::new(0.84, 0.81, 0.74),
+        "plaster" | "white_model" | "white_clay" | "sculpt_clay" | "alabaster" | "gypsum"
+        | "porcelain" | "chalk" => Vec3::new(0.84, 0.82, 0.77),
         "tile" => Vec3::new(0.54, 0.71, 0.73),
         "asphalt" => Vec3::new(0.30, 0.32, 0.35),
         "rust" => Vec3::new(0.66, 0.35, 0.21),
@@ -482,47 +504,150 @@ struct ViewBasis {
     up: Vec3,
     forward_towards_cam: Vec3,
     is_ortho_axis: bool,
+    mode_override: Option<RenderColorMode>,
 }
 
-fn build_views() -> [ViewBasis; 4] {
-    let iso_fwd = Vec3::new(1.0, 0.76, 1.0).normalize();
-    let iso_right = Vec3::Y.cross(iso_fwd).normalize();
-    let iso_up = iso_fwd.cross(iso_right).normalize();
+fn make_iso_basis(
+    label: &'static str,
+    dir: Vec3,
+    mode_override: Option<RenderColorMode>,
+) -> ViewBasis {
+    let fwd = dir.normalize();
+    let right = Vec3::Y.cross(fwd).normalize();
+    let up = fwd.cross(right).normalize();
+    ViewBasis {
+        label,
+        right,
+        up,
+        forward_towards_cam: fwd,
+        is_ortho_axis: false,
+        mode_override,
+    }
+}
 
-    [
-        // Top-Left: Front (+Z camera looking toward -Z: +X right, +Y up)
-        ViewBasis {
-            label: "F",
-            right: Vec3::X,
-            up: Vec3::Y,
-            forward_towards_cam: Vec3::Z,
-            is_ortho_axis: true,
-        },
-        // Top-Right: Right (+X camera looking toward -X: -Z right, +Y up)
-        ViewBasis {
-            label: "R",
-            right: Vec3::NEG_Z,
-            up: Vec3::Y,
-            forward_towards_cam: Vec3::X,
-            is_ortho_axis: true,
-        },
-        // Bottom-Left: Top (+Y camera looking toward -Y: +X right, -Z up so +Z points down)
-        ViewBasis {
-            label: "T",
-            right: Vec3::X,
-            up: Vec3::NEG_Z,
-            forward_towards_cam: Vec3::Y,
-            is_ortho_axis: true,
-        },
-        // Bottom-Right: Isometric 3/4 view
-        ViewBasis {
-            label: "ISO",
-            right: iso_right,
-            up: iso_up,
-            forward_towards_cam: iso_fwd,
-            is_ortho_axis: false,
-        },
-    ]
+fn build_views_for_preset(
+    preset: RenderViewPreset,
+    base_mode: RenderColorMode,
+) -> (usize, usize, Vec<ViewBasis>) {
+    match preset {
+        RenderViewPreset::Quad => (
+            2,
+            2,
+            vec![
+                ViewBasis {
+                    label: "F",
+                    right: Vec3::X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "R",
+                    right: Vec3::NEG_Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "T",
+                    right: Vec3::X,
+                    up: Vec3::NEG_Z,
+                    forward_towards_cam: Vec3::Y,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                make_iso_basis("ISO", Vec3::new(1.0, 0.76, 1.0), None),
+            ],
+        ),
+        RenderViewPreset::Turntable => (
+            2,
+            2,
+            vec![
+                make_iso_basis("NE", Vec3::new(1.0, 0.70, 1.0), None),
+                make_iso_basis("NW", Vec3::new(-1.0, 0.70, 1.0), None),
+                make_iso_basis("SW", Vec3::new(-1.0, 0.70, -1.0), None),
+                make_iso_basis("SE", Vec3::new(1.0, 0.70, -1.0), None),
+            ],
+        ),
+        RenderViewPreset::Orbit6 => (
+            3,
+            2,
+            vec![
+                ViewBasis {
+                    label: "F",
+                    right: Vec3::X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "B",
+                    right: Vec3::NEG_X,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::NEG_Z,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "T",
+                    right: Vec3::X,
+                    up: Vec3::NEG_Z,
+                    forward_towards_cam: Vec3::Y,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "L",
+                    right: Vec3::Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::NEG_X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                ViewBasis {
+                    label: "R",
+                    right: Vec3::NEG_Z,
+                    up: Vec3::Y,
+                    forward_towards_cam: Vec3::X,
+                    is_ortho_axis: true,
+                    mode_override: None,
+                },
+                make_iso_basis("ISO", Vec3::new(1.0, 0.76, 1.0), None),
+            ],
+        ),
+        RenderViewPreset::Diagnostic => {
+            let fourth_mode = if base_mode == RenderColorMode::UvChecker {
+                RenderColorMode::UvChecker
+            } else {
+                RenderColorMode::Material
+            };
+            (
+                2,
+                2,
+                vec![
+                    make_iso_basis(
+                        "ISO",
+                        Vec3::new(1.0, 0.74, 1.0),
+                        Some(RenderColorMode::Clay),
+                    ),
+                    make_iso_basis(
+                        "REAR",
+                        Vec3::new(-0.92, 0.66, -1.0),
+                        Some(RenderColorMode::Clay),
+                    ),
+                    make_iso_basis(
+                        "ISO",
+                        Vec3::new(1.0, 0.74, 1.0),
+                        Some(RenderColorMode::Normal),
+                    ),
+                    make_iso_basis("ISO", Vec3::new(1.0, 0.74, 1.0), Some(fourth_mode)),
+                ],
+            )
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -530,7 +655,192 @@ struct PixelSample {
     rgb: [u8; 3],
     depth: f32,
     normal: Vec3,
+    view_normal: Vec3,
     hit: bool,
+}
+
+const SHADOW_MAP_RES: usize = 512;
+
+struct KeyLightShadowMap {
+    key_dir: Vec3,
+    right: Vec3,
+    up: Vec3,
+    center_2d: Vec2,
+    half_span: f32,
+    span: f32,
+    z_min: f32,
+    z_span: f32,
+    depth: Vec<f32>,
+}
+
+impl KeyLightShadowMap {
+    fn build(tris: &[RenderTri], bounds: Option<Aabb>, clip_box: Option<Aabb>) -> Option<Self> {
+        let b = bounds.filter(Aabb::is_finite)?;
+        if tris.is_empty() {
+            return None;
+        }
+        let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
+        let right = Vec3::Y.cross(key_dir).normalize();
+        let up = key_dir.cross(right).normalize();
+
+        let mut lo = b.min_vec();
+        let mut hi = b.max_vec();
+        let pad_xz = (b.size_vec().max_element() * 0.55).max(0.15);
+        lo.x -= pad_xz;
+        hi.x += pad_xz;
+        lo.z -= pad_xz;
+        hi.z += pad_xz;
+        lo.y = lo.y.min(0.0) - 0.05;
+
+        let mut smin = Vec3::splat(f32::INFINITY);
+        let mut smax = Vec3::splat(f32::NEG_INFINITY);
+        for cx in [lo.x, hi.x] {
+            for cy in [lo.y, hi.y] {
+                for cz in [lo.z, hi.z] {
+                    let wp = Vec3::new(cx, cy, cz);
+                    let sp = Vec3::new(wp.dot(right), wp.dot(up), wp.dot(key_dir));
+                    smin = smin.min(sp);
+                    smax = smax.max(sp);
+                }
+            }
+        }
+        let center_2d = Vec2::new(0.5 * (smin.x + smax.x), 0.5 * (smin.y + smax.y));
+        let span = (smax.x - smin.x).max(smax.y - smin.y).max(1e-3) * 1.06;
+        let half_span = span * 0.5;
+        let z_min = smin.z;
+        let z_span = (smax.z - smin.z).max(1e-3);
+        if !span.is_finite() || !center_2d.is_finite() {
+            return None;
+        }
+
+        let mut depth = vec![f32::NEG_INFINITY; SHADOW_MAP_RES * SHADOW_MAP_RES];
+        let project = |wp: Vec3| -> Vec3 {
+            let lx = wp.dot(right);
+            let ly = wp.dot(up);
+            let lz = (wp.dot(key_dir) - z_min) / z_span;
+            let px = ((lx - (center_2d.x - half_span)) / span) * SHADOW_MAP_RES as f32;
+            let py = (1.0 - (ly - (center_2d.y - half_span)) / span) * SHADOW_MAP_RES as f32;
+            Vec3::new(px, py, lz)
+        };
+
+        for tri in tris {
+            if let Some(cb) = &clip_box {
+                let tri_min = tri.p[0].min(tri.p[1]).min(tri.p[2]);
+                let tri_max = tri.p[0].max(tri.p[1]).max(tri.p[2]);
+                let cmin = cb.min_vec();
+                let cmax = cb.max_vec();
+                if tri_max.x < cmin.x
+                    || tri_min.x > cmax.x
+                    || tri_max.y < cmin.y
+                    || tri_min.y > cmax.y
+                    || tri_max.z < cmin.z
+                    || tri_min.z > cmax.z
+                {
+                    continue;
+                }
+            }
+            let s0 = project(tri.p[0]);
+            let s1 = project(tri.p[1]);
+            let s2 = project(tri.p[2]);
+            let min_x = s0.x.min(s1.x).min(s2.x).floor().max(0.0) as usize;
+            let max_x =
+                s0.x.max(s1.x)
+                    .max(s2.x)
+                    .ceil()
+                    .min((SHADOW_MAP_RES - 1) as f32)
+                    .max(0.0) as usize;
+            let min_y = s0.y.min(s1.y).min(s2.y).floor().max(0.0) as usize;
+            let max_y =
+                s0.y.max(s1.y)
+                    .max(s2.y)
+                    .ceil()
+                    .min((SHADOW_MAP_RES - 1) as f32)
+                    .max(0.0) as usize;
+            if min_x > max_x || min_y > max_y {
+                continue;
+            }
+            let area2 = (s1.x - s0.x) * (s2.y - s0.y) - (s1.y - s0.y) * (s2.x - s0.x);
+            if area2.abs() < 1e-5 {
+                continue;
+            }
+            let inv_area2 = 1.0 / area2;
+            for py in min_y..=max_y {
+                let fy = py as f32 + 0.5;
+                for px in min_x..=max_x {
+                    let fx = px as f32 + 0.5;
+                    let w0 = ((s1.x - fx) * (s2.y - fy) - (s1.y - fy) * (s2.x - fx)) * inv_area2;
+                    let w1 = ((s2.x - fx) * (s0.y - fy) - (s2.y - fy) * (s0.x - fx)) * inv_area2;
+                    let w2 = 1.0 - w0 - w1;
+                    if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
+                        continue;
+                    }
+                    if let Some(cb) = &clip_box {
+                        let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                        if !cb.contains(wp) {
+                            continue;
+                        }
+                    }
+                    let lz = s0.z * w0 + s1.z * w1 + s2.z * w2;
+                    let slot = &mut depth[py * SHADOW_MAP_RES + px];
+                    if lz > *slot {
+                        *slot = lz;
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            key_dir,
+            right,
+            up,
+            center_2d,
+            half_span,
+            span,
+            z_min,
+            z_span,
+            depth,
+        })
+    }
+
+    fn sample(&self, wp: Vec3, world_n: Vec3) -> f32 {
+        let raw_ndotl = world_n.dot(self.key_dir);
+        if raw_ndotl <= 0.001 {
+            return 0.0;
+        }
+        let ndotl = raw_ndotl.clamp(0.0, 1.0);
+        let wp_biased = wp + world_n * (self.span * (0.0028 + 0.0055 * (1.0 - ndotl)));
+        let lx = wp_biased.dot(self.right);
+        let ly = wp_biased.dot(self.up);
+        let lz = (wp_biased.dot(self.key_dir) - self.z_min) / self.z_span;
+        let px = ((lx - (self.center_2d.x - self.half_span)) / self.span) * SHADOW_MAP_RES as f32;
+        let py =
+            (1.0 - (ly - (self.center_2d.y - self.half_span)) / self.span) * SHADOW_MAP_RES as f32;
+        if px < 1.0
+            || py < 1.0
+            || px >= (SHADOW_MAP_RES - 1) as f32
+            || py >= (SHADOW_MAP_RES - 1) as f32
+        {
+            return 1.0;
+        }
+        let bias = 0.0038 + 0.0075 * (1.0 - ndotl);
+        const OFFSETS: [(f32, f32); 5] = [
+            (0.0, 0.0),
+            (-0.85, -0.35),
+            (0.85, 0.35),
+            (-0.35, 0.85),
+            (0.35, -0.85),
+        ];
+        let mut lit = 0.0f32;
+        for &(ox, oy) in &OFFSETS {
+            let sx = (px + ox).floor().clamp(0.0, (SHADOW_MAP_RES - 1) as f32) as usize;
+            let sy = (py + oy).floor().clamp(0.0, (SHADOW_MAP_RES - 1) as f32) as usize;
+            let occ_z = self.depth[sy * SHADOW_MAP_RES + sx];
+            if lz + bias >= occ_z {
+                lit += 1.0;
+            }
+        }
+        lit * 0.2
+    }
 }
 
 fn srgb_u8(linear_or_val: Vec3) -> [u8; 3] {
@@ -543,12 +853,21 @@ fn srgb_u8(linear_or_val: Vec3) -> [u8; 3] {
 }
 
 fn linear_to_srgb_channel(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.0031308 {
-        12.92 * x
-    } else {
-        1.055 * libm::powf(x, 1.0 / 2.4) - 0.055
-    }
+    static LUT: std::sync::OnceLock<[f32; 4097]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = [0.0f32; 4097];
+        for (i, slot) in arr.iter_mut().enumerate() {
+            let x = i as f32 / 4096.0;
+            *slot = if x <= 0.0031308 {
+                12.92 * x
+            } else {
+                1.055 * libm::powf(x, 1.0 / 2.4) - 0.055
+            };
+        }
+        arr
+    });
+    let idx = (c.clamp(0.0, 1.0) * 4096.0 + 0.5) as usize;
+    table[idx.min(4096)]
 }
 
 fn linear_to_srgb_vec3(v: Vec3) -> Vec3 {
@@ -582,6 +901,7 @@ fn island_pastel_tint(island_id: i32) -> Vec3 {
 fn shade_fragment(
     world_n: Vec3,
     view_dir: Vec3,
+    key_shadow: f32,
     cd: Vec4,
     uv: Vec2,
     uv_island: Option<i32>,
@@ -595,16 +915,44 @@ fn shade_fragment(
     has_explicit_base_color: bool,
     mode: RenderColorMode,
 ) -> Vec3 {
-    let n = world_n.normalize_or_zero();
-    let v = view_dir.normalize_or_zero();
-    let key_dir = Vec3::new(0.52, 0.76, 0.39).normalize();
-    let fill_dir = Vec3::new(-0.62, 0.25, -0.45).normalize();
-    let key = n.dot(key_dir).max(0.0);
+    let n = world_n;
+    let v = view_dir;
+    const KEY_DIR: Vec3 = Vec3::new(0.51946247, 0.75921434, 0.38959685);
+    const FILL_DIR: Vec3 = Vec3::new(-0.7690837, 0.3101144, -0.5582059);
+    const RIM_DIR: Vec3 = Vec3::new(-0.24002741, 0.34003884, -0.9095156);
+    let key_dir = KEY_DIR;
+    let fill_dir = FILL_DIR;
+    let rim_dir = RIM_DIR;
+    let raw_key = n.dot(key_dir).max(0.0);
+    let shadowed_key = raw_key * (0.16 + 0.84 * key_shadow);
     let fill = n.dot(fill_dir).max(0.0);
     let hemi = 0.26 + 0.12 * (n.y * 0.5 + 0.5);
-    let lighting = (hemi + 0.62 * key + 0.20 * fill).clamp(0.15, 1.15);
+    let lighting = (hemi + 0.62 * shadowed_key + 0.20 * fill).clamp(0.15, 1.15);
 
     match mode {
+        RenderColorMode::Clay => {
+            // Sculptor museum warm plaster: zero @Cd / @material camouflage, pure form & shadow contrast
+            let plaster = Vec3::new(0.77, 0.75, 0.71);
+            let sky_hemi =
+                Vec3::new(0.24, 0.26, 0.30).lerp(Vec3::new(0.38, 0.40, 0.43), n.y * 0.5 + 0.5);
+            let ground_bounce = Vec3::new(0.11, 0.095, 0.08) * (0.5 - 0.5 * n.y).max(0.0);
+            let key_term = Vec3::new(1.03, 0.99, 0.94) * (0.68 * shadowed_key);
+            let fill_term = Vec3::new(0.84, 0.91, 1.0) * (0.21 * fill);
+            let rim_term = Vec3::new(0.90, 0.94, 1.0) * (0.12 * n.dot(rim_dir).max(0.0));
+
+            let h_key = (key_dir + v).normalize_or_zero();
+            let sheen = if raw_key > 0.0 {
+                libm::powf(n.dot(h_key).max(0.0), 22.0) * 0.075 * key_shadow
+            } else {
+                0.0
+            };
+            let ndotv = n.dot(v).clamp(0.0, 1.0);
+            let fresnel = libm::powf(1.0 - ndotv, 3.5) * 0.07;
+
+            let lit = plaster * (sky_hemi + ground_bounce + key_term + fill_term + rim_term)
+                + Vec3::splat(sheen + fresnel);
+            lit.clamp(Vec3::ZERO, Vec3::ONE)
+        }
         RenderColorMode::Material => {
             // Follow glTF 2.0 COLOR_0 / baseColorFactor convention (matching `glb.rs` and `polyi serve`):
             // - When `@Cd` is present and `@base_color` is omitted, `@Cd.rgb` (linear -> sRGB) IS the vertex albedo.
@@ -627,8 +975,8 @@ fn shade_fragment(
 
             let h_key = (key_dir + v).normalize_or_zero();
             let h_fill = (fill_dir + v).normalize_or_zero();
-            let spec_key = if key > 0.0 {
-                libm::powf(n.dot(h_key).max(0.0), shininess)
+            let spec_key = if raw_key > 0.0 {
+                libm::powf(n.dot(h_key).max(0.0), shininess) * key_shadow
             } else {
                 0.0
             };
@@ -678,7 +1026,8 @@ fn shade_fragment(
         }
         RenderColorMode::Normal => (n * 0.5 + Vec3::splat(0.5)).clamp(Vec3::ZERO, Vec3::ONE),
         RenderColorMode::UvChecker => {
-            let form_light = (0.52 + 0.48 * (hemi + 0.55 * key + 0.18 * fill)).clamp(0.42, 1.08);
+            let form_light =
+                (0.52 + 0.48 * (hemi + 0.55 * raw_key + 0.18 * fill)).clamp(0.42, 1.08);
             if !has_uv {
                 let chk = (screen_xy[0] / 8 + screen_xy[1] / 8).is_multiple_of(2);
                 let base = if chk {
@@ -747,6 +1096,7 @@ fn choose_grid_step(world_span: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tile(
     tile_size: [usize; 2],
     view: &ViewBasis,
@@ -754,30 +1104,30 @@ fn render_tile(
     lines: &[RenderLine],
     bounds: Option<Aabb>,
     clip_box: Option<Aabb>,
+    shadow_map: Option<&KeyLightShadowMap>,
     options: &RenderOptions,
 ) -> Vec<PixelSample> {
     let [tile_w, tile_h] = tile_size;
-    let bg = [24u8, 27, 34];
+    let tile_mode = view.mode_override.unwrap_or(options.color_mode);
+    let bg = if tile_mode == RenderColorMode::Clay {
+        [28u8, 31, 37]
+    } else {
+        [24u8, 27, 34]
+    };
     let is_focused = clip_box.is_some();
     let mut buf = vec![
         PixelSample {
             rgb: bg,
             depth: f32::NEG_INFINITY,
             normal: Vec3::ZERO,
+            view_normal: Vec3::ZERO,
             hit: false,
         };
         tile_w * tile_h
     ];
 
     let Some(b) = bounds.filter(Aabb::is_finite) else {
-        draw_hud(
-            &mut buf,
-            tile_w,
-            tile_h,
-            view.label,
-            options.color_mode,
-            is_focused,
-        );
+        draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
         return buf;
     };
 
@@ -806,14 +1156,7 @@ fn render_tile(
     let span_y = (vmax.y - vmin.y).max(1e-3);
     let span = span_x.max(span_y) * 1.18;
     if !span.is_finite() || !center_2d.is_finite() {
-        draw_hud(
-            &mut buf,
-            tile_w,
-            tile_h,
-            view.label,
-            options.color_mode,
-            is_focused,
-        );
+        draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
         return buf;
     }
     let half_span = span * 0.5;
@@ -859,8 +1202,25 @@ fn render_tile(
         Vec3::new(px, py, vz)
     };
 
-    // Z-buffer half-space triangle rasterization (double-sided so thin sheets & glass render from all 4 views)
-    for tri in tris {
+    // Pass 1: Compact Visibility Z-Buffer (deferred shading eliminates 4x-8x wasted shadow/shading overdraw!)
+    #[derive(Clone, Copy)]
+    struct VisPixel {
+        depth: f32,
+        tri_idx: u32,
+        w0: f32,
+        w1: f32,
+    }
+    let mut vis_buf = vec![
+        VisPixel {
+            depth: f32::NEG_INFINITY,
+            tri_idx: u32::MAX,
+            w0: 0.0,
+            w1: 0.0,
+        };
+        tile_w * tile_h
+    ];
+
+    for (t_idx, tri) in tris.iter().enumerate() {
         if let Some(cb) = &clip_box {
             let tri_min = tri.p[0].min(tri.p[1]).min(tri.p[2]);
             let tri_max = tri.p[0].max(tri.p[1]).max(tri.p[2]);
@@ -906,59 +1266,156 @@ fn render_tile(
         }
         let inv_area2 = 1.0 / area2;
 
-        for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
-            for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let w0 = ((s1.x - fx) * (s2.y - fy) - (s1.y - fy) * (s2.x - fx)) * inv_area2;
-                let w1 = ((s2.x - fx) * (s0.y - fy) - (s2.y - fy) * (s0.x - fx)) * inv_area2;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-5 || w1 < -1e-5 || w2 < -1e-5 {
-                    continue;
-                }
+        // Incremental barycentric step coefficients (`w0 += dw0_dx`, `w1 += dw1_dx`)
+        let dw0_dx = -(s2.y - s1.y) * inv_area2;
+        let dw0_dy = (s2.x - s1.x) * inv_area2;
+        let dw1_dx = -(s0.y - s2.y) * inv_area2;
+        let dw1_dy = (s0.x - s2.x) * inv_area2;
 
-                if let Some(cb) = &clip_box {
+        let fx_start = min_x as f32 + 0.5;
+        let fy_start = min_y as f32 + 0.5;
+        let mut w0_row = ((s1.x - fx_start) * (s2.y - fy_start)
+            - (s1.y - fy_start) * (s2.x - fx_start))
+            * inv_area2;
+        let mut w1_row = ((s2.x - fx_start) * (s0.y - fy_start)
+            - (s2.y - fy_start) * (s0.x - fx_start))
+            * inv_area2;
+
+        let dz02 = s0.z - s2.z;
+        let dz12 = s1.z - s2.z;
+        let z_base = s2.z;
+        let t_u32 = t_idx as u32;
+
+        for py in min_y..=max_y {
+            let row_off = py * tile_w;
+            let mut w0 = w0_row;
+            let mut w1 = w1_row;
+            for px in min_x..=max_x {
+                let w2 = 1.0 - w0 - w1;
+                if w0 >= -1e-5 && w1 >= -1e-5 && w2 >= -1e-5 {
+                    let z = z_base + dz02 * w0 + dz12 * w1;
+                    let vslot = &mut vis_buf[row_off + px];
+                    if z > vslot.depth {
+                        let keep = if let Some(cb) = &clip_box {
+                            cb.contains(tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2)
+                        } else {
+                            true
+                        };
+                        if keep {
+                            vslot.depth = z;
+                            vslot.tri_idx = t_u32;
+                            vslot.w0 = w0;
+                            vslot.w1 = w1;
+                        }
+                    }
+                }
+                w0 += dw0_dx;
+                w1 += dw1_dx;
+            }
+            w0_row += dw0_dy;
+            w1_row += dw1_dy;
+        }
+    }
+
+    // Pass 2: Deferred Shading (runs shadow-map PCF & lighting at most ONCE per visible pixel!)
+    let view_fwd_norm = view.forward_towards_cam.normalize_or_zero();
+    for py in 0..tile_h {
+        let row_off = py * tile_w;
+        for px in 0..tile_w {
+            let vslot = vis_buf[row_off + px];
+            if vslot.tri_idx == u32::MAX {
+                continue;
+            }
+            let tri = &tris[vslot.tri_idx as usize];
+            let w0 = vslot.w0;
+            let w1 = vslot.w1;
+            let w2 = 1.0 - w0 - w1;
+            let mut interp_n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
+            if interp_n.dot(view_fwd_norm) < 0.0 && tile_mode != RenderColorMode::Normal {
+                interp_n = -interp_n;
+            }
+            let use_shadow = matches!(tile_mode, RenderColorMode::Clay | RenderColorMode::Material);
+            let key_shadow = if use_shadow {
+                shadow_map.map_or(1.0, |sm| {
                     let wp = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
-                    if !cb.contains(wp) {
+                    sm.sample(wp, interp_n)
+                })
+            } else {
+                1.0
+            };
+            let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
+            let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
+            let shaded = shade_fragment(
+                interp_n,
+                view_fwd_norm,
+                key_shadow,
+                interp_cd,
+                interp_uv,
+                tri.uv_island,
+                tri.has_uv,
+                [px, py],
+                tri.mat_rgb,
+                tri.emissive_rgb,
+                tri.metallic,
+                tri.roughness,
+                tri.has_cd,
+                tri.has_explicit_base_color,
+                tile_mode,
+            );
+            let slot = &mut buf[row_off + px];
+            slot.depth = vslot.depth;
+            slot.normal = interp_n;
+            slot.view_normal = Vec3::new(
+                interp_n.dot(view.right),
+                interp_n.dot(view.up),
+                interp_n.dot(view_fwd_norm),
+            );
+            slot.rgb = srgb_u8(shaded);
+            slot.hit = true;
+        }
+    }
+
+    // Matte ground-plane shadow catcher in ISO/T views + Screen-space AO & Signed Curvature Cavity in Clay mode
+    if tile_mode == RenderColorMode::Clay {
+        if let Some(sm) = shadow_map
+            && view.forward_towards_cam.y.abs() > 0.18
+            && clip_box.is_none()
+        {
+            let ground_y = lo.y;
+            let foot_center = Vec2::new(0.5 * (lo.x + hi.x), 0.5 * (lo.z + hi.z));
+            let max_foot_r = ((hi.x - lo.x).hypot(hi.z - lo.z) * 0.95).max(0.25);
+            let cam_origin_base = b.centroid_vec();
+            let base_vx = cam_origin_base.dot(view.right);
+            let base_vy = cam_origin_base.dot(view.up);
+            for py in 0..tile_h {
+                let vy =
+                    (center_2d.y - half_span) + (1.0 - (py as f32 + 0.5) / tile_h as f32) * span;
+                for px in 0..tile_w {
+                    let slot = &mut buf[py * tile_w + px];
+                    if slot.hit {
                         continue;
                     }
-                }
-
-                let z = s0.z * w0 + s1.z * w1 + s2.z * w2;
-                let slot = &mut buf[py * tile_w + px];
-                if z > slot.depth {
-                    let mut interp_n =
-                        (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize_or_zero();
-                    if interp_n.dot(view.forward_towards_cam) < 0.0
-                        && options.color_mode != RenderColorMode::Normal
-                    {
-                        interp_n = -interp_n;
+                    let vx = (center_2d.x - half_span) + ((px as f32 + 0.5) / tile_w as f32) * span;
+                    let ray_p =
+                        cam_origin_base + view.right * (vx - base_vx) + view.up * (vy - base_vy);
+                    let t = (ground_y - ray_p.y) / view.forward_towards_cam.y;
+                    let hit_pt = ray_p + view.forward_towards_cam * t;
+                    let dist = Vec2::new(hit_pt.x, hit_pt.z).distance(foot_center);
+                    if dist < max_foot_r {
+                        let sh = sm.sample(hit_pt + Vec3::Y * 0.002, Vec3::Y);
+                        if sh < 0.99 {
+                            let fade = (1.0 - (dist / max_foot_r)).clamp(0.0, 1.0);
+                            let darken = 1.0 - 0.36 * (1.0 - sh) * fade.sqrt();
+                            slot.rgb[0] = (slot.rgb[0] as f32 * darken).round() as u8;
+                            slot.rgb[1] = (slot.rgb[1] as f32 * darken).round() as u8;
+                            slot.rgb[2] = (slot.rgb[2] as f32 * darken).round() as u8;
+                        }
                     }
-                    let interp_cd = tri.cd[0] * w0 + tri.cd[1] * w1 + tri.cd[2] * w2;
-                    let interp_uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
-                    let shaded = shade_fragment(
-                        interp_n,
-                        view.forward_towards_cam,
-                        interp_cd,
-                        interp_uv,
-                        tri.uv_island,
-                        tri.has_uv,
-                        [px, py],
-                        tri.mat_rgb,
-                        tri.emissive_rgb,
-                        tri.metallic,
-                        tri.roughness,
-                        tri.has_cd,
-                        tri.has_explicit_base_color,
-                        options.color_mode,
-                    );
-                    slot.depth = z;
-                    slot.normal = interp_n;
-                    slot.rgb = srgb_u8(shaded);
-                    slot.hit = true;
                 }
             }
         }
+
+        apply_clay_ssao_and_cavity(&mut buf, tile_w, tile_h);
     }
 
     // Rasterize 3D polylines (e.g. curves / geodesic paths)
@@ -1001,6 +1458,7 @@ fn render_tile(
                             slot.depth = z;
                             slot.rgb = col;
                             slot.normal = view.forward_towards_cam;
+                            slot.view_normal = Vec3::Z;
                             slot.hit = true;
                         }
                     }
@@ -1045,17 +1503,157 @@ fn render_tile(
                 }
             }
         }
+
+        // Edge-aware FXAA-lite smoothing along high-contrast diagonal silhouette steps
+        if tile_w >= 64 && tile_h >= 64 {
+            let post_outline: Vec<[u8; 3]> = buf.iter().map(|p| p.rgb).collect();
+            let luma = |c: [u8; 3]| -> f32 {
+                0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2])
+            };
+            for y in 1..(tile_h - 1) {
+                for x in 1..(tile_w - 1) {
+                    let idx = y * tile_w + x;
+                    let c_m = post_outline[idx];
+                    let c_n = post_outline[(y - 1) * tile_w + x];
+                    let c_s = post_outline[(y + 1) * tile_w + x];
+                    let c_w = post_outline[y * tile_w + (x - 1)];
+                    let c_e = post_outline[y * tile_w + (x + 1)];
+                    let lm = luma(c_m);
+                    let ln = luma(c_n);
+                    let ls = luma(c_s);
+                    let lw = luma(c_w);
+                    let le = luma(c_e);
+                    let l_min = lm.min(ln).min(ls).min(lw).min(le);
+                    let l_max = lm.max(ln).max(ls).max(lw).max(le);
+                    let range = l_max - l_min;
+                    if range < 36.0 {
+                        continue;
+                    }
+                    // Blend slightly along the dominant tangent direction of the edge
+                    let horiz = (ln + ls - 2.0 * lm).abs();
+                    let vert = (lw + le - 2.0 * lm).abs();
+                    let (nb0, nb1) = if horiz >= vert {
+                        (c_w, c_e)
+                    } else {
+                        (c_n, c_s)
+                    };
+                    let blend = 0.24f32;
+                    buf[idx].rgb = [
+                        (f32::from(c_m[0]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[0]) + f32::from(nb1[0])) * blend)
+                            .round() as u8,
+                        (f32::from(c_m[1]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[1]) + f32::from(nb1[1])) * blend)
+                            .round() as u8,
+                        (f32::from(c_m[2]) * (1.0 - blend)
+                            + 0.5 * (f32::from(nb0[2]) + f32::from(nb1[2])) * blend)
+                            .round() as u8,
+                    ];
+                }
+            }
+        }
     }
 
-    draw_hud(
-        &mut buf,
-        tile_w,
-        tile_h,
-        view.label,
-        options.color_mode,
-        is_focused,
-    );
+    draw_hud(&mut buf, tile_w, tile_h, view.label, tile_mode, is_focused);
     buf
+}
+
+fn apply_clay_ssao_and_cavity(buf: &mut [PixelSample], tile_w: usize, tile_h: usize) {
+    if tile_w < 8 || tile_h < 8 {
+        return;
+    }
+    let snap = buf.to_vec();
+    let scale = (tile_w.min(tile_h) as f32 / 384.0).clamp(0.5, 4.0);
+    let r1 = (2.0 * scale).round().max(1.0) as isize;
+    let r2 = (6.0 * scale).round().max(2.0) as isize;
+    const DIRS: [(isize, isize); 8] = [
+        (1, 0),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, 1),
+        (1, -1),
+        (-1, -1),
+    ];
+
+    for y in 2..(tile_h - 2) {
+        for x in 2..(tile_w - 2) {
+            let cur = snap[y * tile_w + x];
+            if !cur.hit {
+                continue;
+            }
+
+            // 1. Depth-gated screen-space signed curvature cavity (convex ridge catchlight + concave groove shadow)
+            let sample_vn = |nx: usize, ny: usize| -> Vec3 {
+                let nb = snap[ny * tile_w + nx];
+                if nb.hit && (nb.depth - cur.depth).abs() < 0.032 {
+                    nb.view_normal
+                } else {
+                    cur.view_normal
+                }
+            };
+            let n_l = sample_vn(x - 1, y);
+            let n_r = sample_vn(x + 1, y);
+            let n_u = sample_vn(x, y - 1);
+            let n_d = sample_vn(x, y + 1);
+            let n_l2 = sample_vn(x - 2, y);
+            let n_r2 = sample_vn(x + 2, y);
+            let n_u2 = sample_vn(x, y - 2);
+            let n_d2 = sample_vn(x, y + 2);
+            let curv_fine = (n_r.x - n_l.x) + (n_u.y - n_d.y);
+            let curv_wide = ((n_r2.x - n_l2.x) + (n_u2.y - n_d2.y)) * 0.5;
+            let curv = ((curv_fine * 0.65 + curv_wide * 0.35) * 0.65).clamp(-1.0, 1.0);
+
+            // 2. Dual-radius tangent-horizon screen-space contact AO
+            let mut occ = 0.0f32;
+            let mut valid = 0.0f32;
+            let inv_nz = 1.0 / cur.view_normal.z.abs().max(0.28);
+            let slope_kx = -cur.view_normal.x * inv_nz;
+            let slope_ky = cur.view_normal.y * inv_nz;
+            for &rad in &[r1, r2] {
+                let z_step_scale = (rad as f32) / (tile_w as f32);
+                for &(dx, dy) in &DIRS {
+                    let sx = x as isize + dx * rad;
+                    let sy = y as isize + dy * rad;
+                    if sx < 0 || sy < 0 || sx >= tile_w as isize || sy >= tile_h as isize {
+                        continue;
+                    }
+                    valid += 1.0;
+                    let nb = snap[sy as usize * tile_w + sx as usize];
+                    if !nb.hit {
+                        continue;
+                    }
+                    let slope_dz = (slope_kx * (dx as f32) + slope_ky * (dy as f32)) * z_step_scale;
+                    let excess_dz = (nb.depth - cur.depth) - slope_dz;
+                    if excess_dz > 0.0045 && excess_dz < 0.14 {
+                        let range_w = 1.0 - (excess_dz / 0.14) * 0.55;
+                        occ += (excess_dz * 26.0).min(1.0) * range_w;
+                    }
+                }
+            }
+            let ao = if valid > 0.0 {
+                (1.0 - 0.44 * (occ / valid)).clamp(0.48, 1.0)
+            } else {
+                1.0
+            };
+
+            let cavity_mul = if curv < 0.0 { 1.0 + 0.32 * curv } else { 1.0 };
+            let ridge_add = if curv > 0.0 { 24.0 * curv } else { 0.0 };
+            let factor = ao * cavity_mul;
+
+            let dst = &mut buf[y * tile_w + x].rgb;
+            dst[0] = (dst[0] as f32 * factor + ridge_add)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[1] = (dst[1] as f32 * factor + ridge_add * 0.98)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            dst[2] = (dst[2] as f32 * factor + ridge_add * 0.94)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
@@ -1081,8 +1679,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         'G' => [
             0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
         ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
         'I' => [
             0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
         ],
         'L' => [
             0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
@@ -1095,6 +1699,12 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         'O' => [
             0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
         ],
         'R' => [
             0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
@@ -1110,6 +1720,18 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ],
         'V' => [
             0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
         ],
         '[' => [
             0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
@@ -1293,7 +1915,7 @@ fn clip_segment_2d(a: Vec3, b: Vec3, w: f32, h: f32) -> Option<(Vec3, Vec3)> {
     Some((a + d * t0, a + d * t1))
 }
 
-/// Renders a `2x2` four-view (`F` / `R` / `T` / `ISO`) Z-buffer snapshot of `geo` into PNG bytes.
+/// Renders a multi-view (`quad` `2x2`, `turntable` `2x2`, `orbit6` `3x2`, or `diagnostic` `2x2`) Z-buffer snapshot of `geo` into PNG bytes.
 pub fn render_quad_sheet_png(
     geo: &Geometry,
     options: &RenderOptions,
@@ -1318,8 +1940,46 @@ pub fn render_quad_sheet_png(
     )?;
     let clip_box = resolve_focus_aabb(geo, options)?;
     let bounds = clip_box.or_else(|| geo.compute_bounds());
-    let views = build_views();
+    let (grid_cols, grid_rows, views) =
+        build_views_for_preset(options.view_preset, options.color_mode);
+    let any_tile_uses_shadows = views.iter().any(|v| {
+        matches!(
+            v.mode_override.unwrap_or(options.color_mode),
+            RenderColorMode::Clay | RenderColorMode::Material
+        )
+    });
+    let shadow_map = if any_tile_uses_shadows {
+        KeyLightShadowMap::build(&tris, bounds, clip_box)
+    } else {
+        None
+    };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let tiles: Vec<Vec<PixelSample>> = std::thread::scope(|s| {
+        let handles: Vec<_> = views
+            .iter()
+            .map(|v| {
+                s.spawn(|| {
+                    render_tile(
+                        [tile_size, tile_size],
+                        v,
+                        &tris,
+                        &lines,
+                        bounds,
+                        clip_box,
+                        shadow_map.as_ref(),
+                        options,
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("render_tile worker panicked"))
+            .collect()
+    });
+
+    #[cfg(target_arch = "wasm32")]
     let tiles: Vec<Vec<PixelSample>> = views
         .iter()
         .map(|v| {
@@ -1330,18 +1990,21 @@ pub fn render_quad_sheet_png(
                 &lines,
                 bounds,
                 clip_box,
+                shadow_map.as_ref(),
                 options,
             )
         })
         .collect();
 
-    let mut rgba = vec![255u8; even_size * even_size * 4];
+    let out_w = grid_cols * tile_size;
+    let out_h = grid_rows * tile_size;
+    let mut rgba = vec![255u8; out_w * out_h * 4];
     for (q_idx, tile) in tiles.iter().enumerate() {
-        let qx = (q_idx % 2) * tile_size;
-        let qy = (q_idx / 2) * tile_size;
+        let qx = (q_idx % grid_cols) * tile_size;
+        let qy = (q_idx / grid_cols) * tile_size;
         for ty in 0..tile_size {
             for tx in 0..tile_size {
-                let dst_idx = ((qy + ty) * even_size + (qx + tx)) * 4;
+                let dst_idx = ((qy + ty) * out_w + (qx + tx)) * 4;
                 let rgb = tile[ty * tile_size + tx].rgb;
                 rgba[dst_idx] = rgb[0];
                 rgba[dst_idx + 1] = rgb[1];
@@ -1351,23 +2014,37 @@ pub fn render_quad_sheet_png(
         }
     }
 
-    // Crisp 2px crosshair divider between the 4 viewports
+    // Crisp 2px grid dividers between all viewport tiles
     let div_col = [68u8, 76, 94];
-    let mid = tile_size;
-    for i in 0..even_size {
-        for d in [mid.saturating_sub(1), mid] {
-            let h_idx = (d * even_size + i) * 4;
-            rgba[h_idx..h_idx + 3].copy_from_slice(&div_col);
-            let v_idx = (i * even_size + d) * 4;
-            rgba[v_idx..v_idx + 3].copy_from_slice(&div_col);
+    for r in 1..grid_rows {
+        let mid_y = r * tile_size;
+        for x in 0..out_w {
+            for dy in [mid_y.saturating_sub(1), mid_y] {
+                if dy < out_h {
+                    let h_idx = (dy * out_w + x) * 4;
+                    rgba[h_idx..h_idx + 3].copy_from_slice(&div_col);
+                }
+            }
+        }
+    }
+    for c in 1..grid_cols {
+        let mid_x = c * tile_size;
+        for y in 0..out_h {
+            for dx in [mid_x.saturating_sub(1), mid_x] {
+                if dx < out_w {
+                    let v_idx = (y * out_w + dx) * 4;
+                    rgba[v_idx..v_idx + 3].copy_from_slice(&div_col);
+                }
+            }
         }
     }
 
     let mut png_bytes = Vec::new();
     {
-        let mut encoder = png::Encoder::new(&mut png_bytes, even_size as u32, even_size as u32);
+        let mut encoder = png::Encoder::new(&mut png_bytes, out_w as u32, out_h as u32);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header()?;
         writer.write_image_data(&rgba)?;
     }

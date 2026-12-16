@@ -14,8 +14,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr};
 use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
-use polyinvoker_inspect::{GeoReport, RenderColorMode, RenderOptions, render_quad_sheet_to_file};
-use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
+use polyinvoker_inspect::{
+    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, inspect_geometry,
+    normalize_for_double_blind_clay, render_quad_sheet_to_file,
+};
+use polyinvoker_io::{
+    EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
+};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered};
 use schemars::schema_for;
 use serde::Serialize;
@@ -90,6 +95,7 @@ impl From<PreviewRendererArg> for serve::PreviewRenderer {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ColorModeArg {
     Material,
+    Clay,
     #[value(alias = "cd_rgb")]
     CdRgb,
     #[value(alias = "cd_a")]
@@ -103,10 +109,32 @@ impl From<ColorModeArg> for RenderColorMode {
     fn from(value: ColorModeArg) -> Self {
         match value {
             ColorModeArg::Material => RenderColorMode::Material,
+            ColorModeArg::Clay => RenderColorMode::Clay,
             ColorModeArg::CdRgb => RenderColorMode::CdRgb,
             ColorModeArg::CdA => RenderColorMode::CdA,
             ColorModeArg::Normal => RenderColorMode::Normal,
             ColorModeArg::UvChecker => RenderColorMode::UvChecker,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ViewPresetArg {
+    Quad,
+    Turntable,
+    #[value(alias = "all-around", alias = "all_around")]
+    Orbit6,
+    #[value(alias = "clay-ab", alias = "clay_ab")]
+    Diagnostic,
+}
+
+impl From<ViewPresetArg> for RenderViewPreset {
+    fn from(value: ViewPresetArg) -> Self {
+        match value {
+            ViewPresetArg::Quad => RenderViewPreset::Quad,
+            ViewPresetArg::Turntable => RenderViewPreset::Turntable,
+            ViewPresetArg::Orbit6 => RenderViewPreset::Orbit6,
+            ViewPresetArg::Diagnostic => RenderViewPreset::Diagnostic,
         }
     }
 }
@@ -154,6 +182,10 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
 
+        /// Contact-sheet camera layout (`quad`, `turntable`, `orbit6`, `diagnostic`)
+        #[arg(long, value_enum, default_value_t = ViewPresetArg::Quad)]
+        views: ViewPresetArg,
+
         /// Square pixel resolution for '--render' snapshot (alias: '--size')
         #[arg(long, alias = "size", default_value_t = 768)]
         render_size: u32,
@@ -175,9 +207,9 @@ enum Commands {
         allow_failed_assertions: bool,
     },
 
-    /// Render a headless 2x2 four-view (F / R / T / ISO) Z-buffer PNG snapshot of a Graph IR node
+    /// Render a headless multi-view Z-buffer PNG snapshot of a Graph IR (.toml/.json) or mesh (.glb/.gltf/.obj)
     Render {
-        /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
+        /// Path to Graph IR file (.toml/.json), mesh file (.glb/.gltf/.obj), or '-' to read Graph IR from stdin
         graph: PathBuf,
 
         /// Output PNG file path
@@ -192,9 +224,13 @@ enum Commands {
         #[arg(short, long)]
         node: Option<String>,
 
-        /// Shading color mode (`material`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`, `uv-checker` / `uv_checker`)
+        /// Shading color mode (`material`, `clay`, `cd-rgb` / `cd_rgb`, `cd-a` / `cd_a`, `normal`, `uv-checker` / `uv_checker`)
         #[arg(long, value_enum, default_value_t = ColorModeArg::Material)]
         color_mode: ColorModeArg,
+
+        /// Contact-sheet camera layout (`quad`, `turntable`, `orbit6`, `diagnostic`)
+        #[arg(long, value_enum, default_value_t = ViewPresetArg::Quad)]
+        views: ViewPresetArg,
 
         /// Output square image size in pixels (alias: '--render-size')
         #[arg(long, alias = "render-size", default_value_t = 768)]
@@ -211,11 +247,15 @@ enum Commands {
         /// Disable screen-space silhouette and crease outlines
         #[arg(long)]
         no_outlines: bool,
+
+        /// Normalize geometry into stripped uniform white-model Clay (removes colors/materials/colliders and expands instances)
+        #[arg(long)]
+        blind_clay: bool,
     },
 
-    /// Inspect geometry telemetry (GeoReport) and optional spreadsheet attribute samples
+    /// Inspect geometry telemetry (GeoReport) and optional spreadsheet attribute samples for Graph IR (.toml/.json) or mesh (.glb/.gltf/.obj)
     Inspect {
-        /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
+        /// Path to Graph IR file (.toml/.json), mesh file (.glb/.gltf/.obj), or '-' to read Graph IR from stdin
         graph: PathBuf,
 
         /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
@@ -233,6 +273,10 @@ enum Commands {
         /// Sample up to N rows from each attribute domain (Geometry Spreadsheet preview)
         #[arg(long, default_value_t = 0)]
         sample: usize,
+
+        /// Inspect the double-blind normalized visual mesh (colliders stripped, instances expanded)
+        #[arg(long)]
+        blind_clay: bool,
 
         /// Emit compact single-line JSON output
         #[arg(long)]
@@ -297,7 +341,7 @@ enum Commands {
         #[arg(required_unless_present = "demo", conflicts_with = "demo")]
         input: Option<PathBuf>,
 
-        /// Launch a built-in interactive demo without cloning the repository (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree)
+        /// Launch a built-in interactive demo without cloning the repository (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree, clay_chronometer)
         #[arg(
             long,
             num_args = 0..=1,
@@ -357,6 +401,12 @@ struct InspectSinglePayload {
     report: GeoReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     spreadsheet_sample: Option<SpreadsheetSample>,
+}
+
+fn is_mesh_asset_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "glb" | "gltf" | "obj"))
 }
 
 fn parse_focus_bounds_csv(raw: &str) -> Result<Aabb> {
@@ -488,6 +538,7 @@ fn run() -> Result<ExitCode> {
             gpu_instancing,
             render,
             color_mode,
+            views,
             render_size,
             focus_group,
             focus_bounds,
@@ -537,6 +588,7 @@ fn run() -> Result<ExitCode> {
                 let opts = RenderOptions {
                     size: render_size,
                     color_mode: color_mode.into(),
+                    view_preset: views.into(),
                     outlines: true,
                     show_grid: true,
                     focus_bounds: fb,
@@ -560,35 +612,54 @@ fn run() -> Result<ExitCode> {
             params,
             node,
             color_mode,
+            views,
             size,
             focus_group,
             focus_bounds,
             no_outlines,
+            blind_clay,
         } => {
-            let mut ir = load_graph_ir(&graph)?;
-            let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params(&overrides)?;
-            let engine = DagEngine::new();
-
-            let eval_out = if let Some(target_node) = node {
-                engine.eval_node(&ir, &target_node, &[])?
+            let raw_geo = if is_mesh_asset_path(&graph) {
+                import_mesh_file(&graph)
+                    .with_context(|| format!("failed to import mesh '{}'", graph.display()))?
             } else {
-                engine.eval_graph(&ir)?
+                let mut ir = load_graph_ir(&graph)?;
+                let overrides = parse_param_overrides(&params, &ir)?;
+                ir.set_params(&overrides)?;
+                let engine = DagEngine::new();
+                let eval_out = if let Some(target_node) = node {
+                    engine.eval_node(&ir, &target_node, &[])?
+                } else {
+                    engine.eval_graph(&ir)?
+                };
+                (*eval_out.geometry).clone()
+            };
+
+            let render_geo = if blind_clay {
+                normalize_for_double_blind_clay(&raw_geo)?
+            } else {
+                raw_geo
             };
 
             let fb = focus_bounds
                 .as_deref()
                 .map(parse_focus_bounds_csv)
                 .transpose()?;
+            let effective_mode = if blind_clay {
+                RenderColorMode::Clay
+            } else {
+                color_mode.into()
+            };
             let opts = RenderOptions {
                 size,
-                color_mode: color_mode.into(),
+                color_mode: effective_mode,
+                view_preset: views.into(),
                 outlines: !no_outlines,
                 show_grid: true,
                 focus_bounds: fb,
                 focus_group,
             };
-            render_quad_sheet_to_file(&eval_out.geometry, &output, &opts)
+            render_quad_sheet_to_file(&render_geo, &output, &opts)
                 .with_context(|| format!("failed to render PNG '{}'", output.display()))?;
             Ok(ExitCode::SUCCESS)
         }
@@ -599,31 +670,65 @@ fn run() -> Result<ExitCode> {
             node,
             all_nodes,
             sample,
+            blind_clay,
             compact,
         } => {
-            let mut ir = load_graph_ir(&graph)?;
-            let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params(&overrides)?;
-            let engine = DagEngine::new();
-
-            if all_nodes {
-                let eval_out = engine.eval_all_nodes(&ir)?;
-                print_json(&eval_out.node_reports, compact)?;
-            } else {
-                let eval_out = if let Some(target_node) = node {
-                    engine.eval_node(&ir, &target_node, &[])?
+            if is_mesh_asset_path(&graph) {
+                let raw_geo = import_mesh_file(&graph)
+                    .with_context(|| format!("failed to import mesh '{}'", graph.display()))?;
+                let geo = if blind_clay {
+                    normalize_for_double_blind_clay(&raw_geo)?
                 } else {
-                    engine.eval_graph(&ir)?
+                    raw_geo
                 };
-
+                let report = inspect_geometry("imported_mesh", &geo, 0.0, false, &[])?;
                 if sample > 0 {
                     let payload = InspectSinglePayload {
-                        report: eval_out.report,
-                        spreadsheet_sample: Some(sample_spreadsheet(&eval_out.geometry, sample)),
+                        report,
+                        spreadsheet_sample: Some(sample_spreadsheet(&geo, sample)),
                     };
                     print_json(&payload, compact)?;
                 } else {
-                    print_json(&eval_out.report, compact)?;
+                    print_json(&report, compact)?;
+                }
+            } else {
+                let mut ir = load_graph_ir(&graph)?;
+                let overrides = parse_param_overrides(&params, &ir)?;
+                ir.set_params(&overrides)?;
+                let engine = DagEngine::new();
+
+                if all_nodes {
+                    let eval_out = engine.eval_all_nodes(&ir)?;
+                    print_json(&eval_out.node_reports, compact)?;
+                } else {
+                    let eval_out = if let Some(target_node) = node {
+                        engine.eval_node(&ir, &target_node, &[])?
+                    } else {
+                        engine.eval_graph(&ir)?
+                    };
+                    let (geo, report) = if blind_clay {
+                        let b_geo = normalize_for_double_blind_clay(&eval_out.geometry)?;
+                        let b_rep = inspect_geometry(
+                            &eval_out.report.node,
+                            &b_geo,
+                            eval_out.report.eval_time_ms,
+                            eval_out.report.cache_hit,
+                            &[],
+                        )?;
+                        (b_geo, b_rep)
+                    } else {
+                        ((*eval_out.geometry).clone(), eval_out.report)
+                    };
+
+                    if sample > 0 {
+                        let payload = InspectSinglePayload {
+                            report,
+                            spreadsheet_sample: Some(sample_spreadsheet(&geo, sample)),
+                        };
+                        print_json(&payload, compact)?;
+                    } else {
+                        print_json(&report, compact)?;
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -867,6 +972,32 @@ mod cli_tests {
                 );
             }
             _ => panic!("expected Eval"),
+        }
+
+        // Removed `polyi score` subcommand must no longer parse, while `--blind-clay` works on `render` and `inspect`
+        assert!(Cli::try_parse_from(["polyinvoker", "score", "a.toml"]).is_err());
+        let blind_render = Cli::try_parse_from([
+            "polyinvoker",
+            "render",
+            "mesh.obj",
+            "--out",
+            "blind.png",
+            "--views",
+            "orbit6",
+            "--blind-clay",
+            "--no-outlines",
+        ])
+        .expect("render mesh.obj --blind-clay should parse");
+        match blind_render.command {
+            Commands::Render {
+                blind_clay,
+                no_outlines,
+                ..
+            } => {
+                assert!(blind_clay);
+                assert!(no_outlines);
+            }
+            _ => panic!("expected Render"),
         }
     }
 }
