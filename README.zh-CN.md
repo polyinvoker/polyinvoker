@@ -11,7 +11,7 @@
 
 [English](README.md) | **简体中文**
 
-PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（43 个算子，含纯 Rust `uv_unwrap` 与 `TEXCOORD_1` 光照贴图 UV，零 `cc`/C++ 编译依赖）与 **定量 AI 智能体自检闭环**（`GeoReport` 拓扑体检、`UvStats` / `uv.*` 断言、`attribute_stats` 属性场分布统计、`craft_hints` 工艺诊断、渐进式 MCP Schema 发现、零 GPU 四视图与 `uv-checker` 软光栅）相结合，并为 **Web**、**Godot 4** 与 **Unity** 提供一等直达的交付管线。
+PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（48 个算子，含面加权法线 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap` 与 `TEXCOORD_1` 光照贴图 UV，零 `cc`/C++ 编译依赖）与 **定量 AI 智能体自检闭环**（`GeoReport` 拓扑与共面闪面体检、`UvStats` / `uv.*` 断言、`attribute_stats` 属性场分布统计、`craft_hints` 工艺诊断、渐进式 MCP Schema 发现、零 GPU 多视图 `Clay` 白模与 `uv-checker` 软光栅）相结合，并为 **Web**、**Godot 4** 与 **Unity** 提供一等直达的交付管线。
 
 ---
 
@@ -112,9 +112,9 @@ PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（
 ### 通过 `npx` 零安装直接体验
 
 ```bash
-# 内置交互式 WebGL2 示例：fractured_pillar（默认）、smart_mask_shrine、rope_bridge、stone_archway、stylized_tree
+# 内置交互式 WebGL2 示例：fractured_pillar（默认）、clay_chronometer、smart_mask_shrine、rope_bridge、stone_archway、stylized_tree
 npx -y polyinvoker serve --demo --open
-npx -y polyinvoker serve --demo smart_mask_shrine --open
+npx -y polyinvoker serve --demo clay_chronometer --open
 ```
 
 也可以直接用 `npx -y polyinvoker mcp --root .` 将带沙箱的有状态 MCP 服务器接入 **Cursor**、**Claude Code** 或 **Antigravity**。预编译二进制同步发布于 [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases)。
@@ -134,7 +134,7 @@ polyi pack examples/threejs/courtyard/ruined_courtyard.pack.toml --target web --
 
 # 检视定量属性场统计、craft_hints 与渐进式算子目录
 polyi inspect examples/showcases/smart_mask_shrine.toml --sample 4
-polyi schema list                        # 查看全部 43 个算子的紧凑目录
+polyi schema list                        # 查看全部 48 个算子的紧凑目录
 polyi schema operators --op uv_unwrap    # 查看单个算子或别名的精简 Schema
 ```
 
@@ -144,9 +144,9 @@ polyi schema operators --op uv_unwrap    # 查看单个算子或别名的精简 
 
 PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp --root <DIR>`）与官方技能文件 [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md)：
 
-- `list_operators` / `get_operator_schema(op=...)` — 43 个算子及自然语言别名的低 Token 渐进式发现。
-- `eval_graph` / `patch_node`（`set_params` / `upsert` / `remove` / `set_output`）— 内存 LRU 会话增量求值（`512 MiB` / `1024` 条，`64` 会话）。
-- `inspect_node` / `render_sheet` / `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — `GeoReport` + `attribute_stats` + `craft_hints`、`attrib.*` 断言、四视图快照与沙箱导出。
+- `list_operators` / `get_operator_schema(op=...)` — 48 个算子及自然语言别名的低 Token 渐进式发现。
+- `eval_graph` / `patch_node`（`set_params` / `upsert` / `remove` / `rename` / `batch` / `set_output`）— 内存 LRU 会话增量求值（`512 MiB` / `1024` 条，`64` 会话），支持 `save_path` 与 `compact_report`。
+- `inspect_node` / `render_sheet`（`views="quad"|"turntable"|"orbit6"|"diagnostic"`，`color_mode="clay"|...`）/ `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — `GeoReport` + `attribute_stats` + `craft_hints`、`attrib.*` 断言、多视图快照与沙箱导出。
 
 ```json
 {
@@ -164,16 +164,16 @@ PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp
 ## 仓库结构
 
 - [`crates/polyinvoker-geo`](crates/polyinvoker-geo) — 4 域 SoA 写时复制 `Geometry` 内核与 CSR 拓扑。
-- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — 全部 43 个程序化算子（含纯 Rust `uv_unwrap`、`revolve` 与场驱动 `extrude`/`bevel`/`sweep`/`copy_to_points`）、别名与目录（[中文参考](docs/zh-CN/operator-reference.md)）。
-- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR 解析、`[params]` + `$eval(...)`、`subgraph` 宏与 LRU 缓存（[规范](docs/graph-ir.md)）。
-- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — 拓扑体检、`UvStats`（`uv.*` 断言）、`attribute_stats`、`craft_hints`、`attrib.*` 断言与四视图 + `uv-checker` 软件渲染器。
-- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt 导入、量化/实例化 `.glb`（`TEXCOORD_0` + `TEXCOORD_1` `@uv2`）与 `polyi pack` 打包器、`--target web|godot|unity` 预设、`.obj` 与 `.usda`（`primvars:st` / `primvars:st1`）。
+- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — 全部 48 个程序化算子（含面加权 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap`、`revolve` 与场驱动 `extrude`/`bevel`/`sweep`/`copy_to_points`）、别名与目录（[中文参考](docs/zh-CN/operator-reference.md)）。
+- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR 解析、`[params]` + `$eval(...)`、`subgraph` 宏、自顶向下缓存剪枝与 LRU 缓存（[规范](docs/graph-ir.md)）。
+- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — 拓扑与共面闪面体检、`UvStats`（`uv.*` 断言）、`attribute_stats`、`craft_hints`、`attrib.*` 断言与多视图（`quad`/`turntable`/`orbit6`/`diagnostic`）`Clay` 白模 + `uv-checker` 软件渲染器。
+- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF 与纯 Rust `.obj` 导入、量化/实例化 `.glb`（`TEXCOORD_0` + `TEXCOORD_1` `@uv2`）与 `polyi pack` 打包器、`--target web|godot|unity` 预设、`.obj` 与 `.usda`（`primvars:st` / `primvars:st1`）。
 - [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — 零胶水纯 Rust `wasm32-unknown-unknown` 运行时（`821 KiB` gzip-9，与原生 CLI 逐比特 `ContentHash` 一致）。
 - [`crates/polyinvoker-cli`](crates/polyinvoker-cli) — 原生 `polyinvoker` / `polyi` CLI、`pack` 打包、`serve` 工作室与 MCP 服务器。
 - [`examples/threejs`](examples/threejs/README.md) — Three.js 可复用 ES Module + `.d.ts` 库、4-Worker 流式 WASM 池与 96 物件庭院示例。
 - [`integrations/godot`](integrations/godot/README.md) — Godot 4 插件（`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + `.toml` 编辑器编译）。
 - [`integrations/unity`](integrations/unity/README.md) — Unity UPM 包（`com.polyinvoker.unity`：URP 顶点色/叶卡 Shader、`UCX_` 凸包碰撞后处理、`.polyi`/`.toml` 导入器）。
-- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — 入门套件、零贴图精雕英雄案例（`overgrown_astrolabe.toml`、`weathered_shrine_lantern.toml`）、旋转废墟套件、智能遮罩神龛与覆藤废墟案例。
+- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — 入门套件、纯几何白模与精雕旗舰案例（`clay_horological_orrery_chronometer.toml`、`clay_gothic_sanctuary_vault.toml`、`clay_aerospace_recon_pod.toml`、`overgrown_astrolabe.toml`、`weathered_shrine_lantern.toml`）、旋转废墟套件、智能遮罩神龛与覆藤废墟案例。
 - [`skills/polyinvoker`](skills/polyinvoker/SKILL.md) · [`docs/zh-CN/architecture.md`](docs/zh-CN/architecture.md) · [`docs/zh-CN/contributing.md`](docs/zh-CN/contributing.md) · [`SECURITY.md`](SECURITY.md)
 
 ---

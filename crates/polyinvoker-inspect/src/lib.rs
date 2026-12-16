@@ -16,8 +16,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::assertions::eval_single_assertion;
-pub use crate::error::InspectError;
 pub use crate::blind_clay::normalize_for_double_blind_clay;
+pub use crate::error::InspectError;
 pub use crate::render::{
     RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
     render_quad_sheet_to_file,
@@ -1834,7 +1834,7 @@ pub fn inspect_geometry(
     inspect_geometry_with_hash(node_name, geo, None, eval_time_ms, cache_hit, assertions)
 }
 
-/// Builds a [`GeoReport`] reusing a precomputed [`ContentHash`] when already known by [`polyinvoker_dag`].
+/// Builds a [`GeoReport`] reusing a precomputed [`ContentHash`] when already known by `polyinvoker-dag`.
 pub fn inspect_geometry_with_hash(
     node_name: impl Into<String>,
     geo: &Geometry,

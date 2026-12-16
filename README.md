@@ -11,7 +11,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kernel** (43 operators — including pure-Rust `uv_unwrap` & `TEXCOORD_1` lightmap UVs, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology checks, `UvStats` / `uv.*` assertions, `attribute_stats` field distributions, `craft_hints`, progressive MCP schema discovery, and zero-GPU 4-view + `uv-checker` renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
+PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kernel** (48 operators — including Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap` & `TEXCOORD_1` lightmap UVs, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology & Z-fighting checks, `UvStats` / `uv.*` assertions, `attribute_stats` field distributions, `craft_hints`, progressive MCP schema discovery, and zero-GPU multi-view `Clay` + `uv-checker` renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
 
 ---
 
@@ -112,9 +112,9 @@ Export any recipe or multi-variant scene pack with `--target web | godot | unity
 ### Try Instantly with `npx` (No Rust Toolchain or Git Clone Required)
 
 ```bash
-# Built-in interactive WebGL2 demos: fractured_pillar (default), smart_mask_shrine, rope_bridge, stone_archway, stylized_tree
+# Built-in interactive WebGL2 demos: fractured_pillar (default), clay_chronometer, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree
 npx -y polyinvoker serve --demo --open
-npx -y polyinvoker serve --demo smart_mask_shrine --open
+npx -y polyinvoker serve --demo clay_chronometer --open
 ```
 
 Or connect the sandboxed MCP server directly into **Cursor**, **Claude Code**, or **Antigravity** via `npx -y polyinvoker mcp --root .`. Prebuilt native binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases).
@@ -134,7 +134,7 @@ polyi pack examples/threejs/courtyard/ruined_courtyard.pack.toml --target web --
 
 # Inspect quantitative attribute_stats, craft_hints, and progressive operator schemas
 polyi inspect examples/showcases/smart_mask_shrine.toml --sample 4
-polyi schema list                        # Compact directory of all 43 operators
+polyi schema list                        # Compact directory of all 48 operators
 polyi schema operators --op uv_unwrap    # Focused JSON Schema for a single operator or alias
 ```
 
@@ -144,9 +144,9 @@ polyi schema operators --op uv_unwrap    # Focused JSON Schema for a single oper
 
 PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio (`polyinvoker mcp --root <DIR>`) and an official Agent Skill in [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md):
 
-- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 43 operators and aliases.
-- `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions).
-- `inspect_node` / `render_sheet` / `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — Structured `GeoReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), 4-view PNGs, and sandboxed exports.
+- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 48 operators and aliases.
+- `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `rename` / `batch` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions) with optional `save_path` & `compact_report`.
+- `inspect_node` / `render_sheet` (`views="quad"|"turntable"|"orbit6"|"diagnostic"`, `color_mode="clay"|...`) / `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — Structured `GeoReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), multi-view PNGs, and sandboxed exports.
 
 ```json
 {
@@ -164,16 +164,16 @@ PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio 
 ## Repository Structure
 
 - [`crates/polyinvoker-geo`](crates/polyinvoker-geo) — 4-domain SoA CoW `Geometry` kernel & CSR topology.
-- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 43 procedural operators (including pure-Rust `uv_unwrap`, `revolve`, & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
-- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR parser, `[params]` + `$eval(...)` expressions, `subgraph` expansion, & LRU cache ([spec](docs/graph-ir.md)).
-- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — Manifold/watertight checks, `UvStats` (`uv.*` assertions), `attribute_stats`, `craft_hints`, `attrib.*` assertions, & 4-view + `uv-checker` software renderer.
-- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF importer, quantized/GPU-instanced `.glb` (`TEXCOORD_0` + `TEXCOORD_1` `@uv2`) + `polyi pack` compiler, `--target web|godot|unity` presets, `.obj`, & `.usda` (`primvars:st` / `primvars:st1`).
+- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 48 procedural operators (including Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap`, `revolve`, & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
+- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR parser, `[params]` + `$eval(...)` expressions, `subgraph` expansion, top-down recipe pruning, & LRU cache ([spec](docs/graph-ir.md)).
+- [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — Manifold/watertight & coplanar Z-fighting checks, `UvStats` (`uv.*` assertions), `attribute_stats`, `craft_hints`, `attrib.*` assertions, & multi-view (`quad`/`turntable`/`orbit6`/`diagnostic`) `Clay` + `uv-checker` software renderer.
+- [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF & Wavefront `.obj` importers, quantized/GPU-instanced `.glb` (`TEXCOORD_0` + `TEXCOORD_1` `@uv2`) + `polyi pack` compiler, `--target web|godot|unity` presets, `.obj`, & `.usda` (`primvars:st` / `primvars:st1`).
 - [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — Zero-glue pure-Rust `wasm32-unknown-unknown` runtime (`821 KiB` gzip-9, bit-exact `ContentHash` parity with native CLI).
 - [`crates/polyinvoker-cli`](crates/polyinvoker-cli) — Native `polyinvoker` / `polyi` CLI, `pack` compiler, local `serve` studio, and sandboxed MCP server.
 - [`examples/threejs`](examples/threejs/README.md) — Reusable ES Module + `.d.ts` Three.js library, 4-Worker streaming WASM pool, and 96-object Courtyard demo.
 - [`integrations/godot`](integrations/godot/README.md) — Godot 4 addon (`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + `.toml` editor compiler).
 - [`integrations/unity`](integrations/unity/README.md) — Unity UPM package (`com.polyinvoker.unity`: URP vertex-color/alpha-clip shader, `UCX_` convex `MeshCollider` postprocessor, `.polyi`/`.toml` importer).
-- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — Starter kits, zero-texture sculpted heroes (`overgrown_astrolabe.toml`, `weathered_shrine_lantern.toml`), revolved ruins kit, smart-mask shrine showcase, and overgrown ruins.
+- [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — Starter kits, sculpted white-model & hero showcases (`clay_horological_orrery_chronometer.toml`, `clay_gothic_sanctuary_vault.toml`, `clay_aerospace_recon_pod.toml`, `overgrown_astrolabe.toml`, `weathered_shrine_lantern.toml`), revolved ruins kit, smart-mask shrine, and overgrown ruins.
 - [`skills/polyinvoker`](skills/polyinvoker/SKILL.md) · [`docs/architecture.md`](docs/architecture.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
 ---
