@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-dag"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "polyinvoker-geo",
  "polyinvoker-inspect",
@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-geo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.29.3",
  "schemars",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-inspect"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.29.3",
  "libm",
@@ -657,7 +657,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-io"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.29.3",
  "meshopt-pure",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.29.3",
  "libm",
@@ -686,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "polyinvoker-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "glam 0.29.3",
  "polyinvoker-dag",
