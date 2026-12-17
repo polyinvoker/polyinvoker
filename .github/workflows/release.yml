@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       publish_npm:
-        description: "Publish npm wrapper & platform packages (requires NPM_TOKEN secret)"
+        description: "Publish npm wrapper & platform packages via Trusted Publishing (OIDC)"
         required: false
         default: false
         type: boolean
@@ -253,8 +253,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
-          registry-url: "https://registry.npmjs.org"
+          node-version: 24
       - name: Download platform binaries
         uses: actions/download-artifact@v8
         with:
@@ -280,18 +279,23 @@ jobs:
           cp -R dist/npm/polyinvoker /tmp/npm-smoke/node_modules/polyinvoker
           node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyinvoker.js --version
           node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyi.js schema list --category primitives >/dev/null
-      - name: Publish packages to npm
+      - name: Publish packages to npm (Trusted Publishing OIDC)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true || github.event.inputs.publish_npm == 'true'
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish after successful staging & smoke test."
-            exit 0
-          fi
+          VER="${{ needs.verify.outputs.version }}"
+          echo "Using npm $(npm --version) with GitHub Actions OIDC Trusted Publishing"
           for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
-            echo "Publishing @polyinvoker/cli-${plat}..."
+            pkg="@polyinvoker/cli-${plat}"
+            if npm view "${pkg}@${VER}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VER} (already published)"
+              continue
+            fi
+            echo "Publishing ${pkg}@${VER}..."
             (cd "dist/npm/platforms/${plat}" && npm publish --access public --provenance)
           done
-          echo "Publishing polyinvoker..."
-          (cd "dist/npm/polyinvoker" && npm publish --access public --provenance)
+          if npm view "polyinvoker@${VER}" version >/dev/null 2>&1; then
+            echo "Skipping polyinvoker@${VER} (already published)"
+          else
+            echo "Publishing polyinvoker@${VER}..."
+            (cd "dist/npm/polyinvoker" && npm publish --access public --provenance)
+          fi

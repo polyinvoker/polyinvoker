@@ -76,7 +76,7 @@ function main() {
       homepage: "https://github.com/polyinvoker/polyinvoker",
       repository: {
         type: "git",
-        url: "https://github.com/polyinvoker/polyinvoker.git",
+        url: "git+https://github.com/polyinvoker/polyinvoker.git",
       },
       os: [plat.os],
       cpu: [plat.cpu],
