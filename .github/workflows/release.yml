@@ -281,7 +281,7 @@ jobs:
           node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyinvoker.js --version
           node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyi.js schema list --category primitives >/dev/null
       - name: Publish packages to npm
-        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_npm == true
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true || github.event.inputs.publish_npm == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
