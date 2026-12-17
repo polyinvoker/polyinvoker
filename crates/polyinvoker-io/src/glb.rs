@@ -293,6 +293,7 @@ struct GltfBuffer {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RenderVertexKey {
+    pt_idx: u32,
     pos: [u32; 3],
     norm: [u32; 3],
     uv: [u32; 2],
@@ -652,12 +653,44 @@ impl GltfBuilder {
 
         // Uniform-cube KHR_mesh_quantization for POSITION (`SHORT normalized`, 8 bytes/vtx):
         // uniform scalar scale commutes cleanly with arbitrary instance TRS & preserves normals!
+        // Fall back to lossless FLOAT32 POSITION if `i16` quantization would collapse any real
+        // polygon edge into a degenerate zero-length edge (e.g. sub-0.02 mm mechanical chamfers).
         let pos_dequant =
             if self.options.quantize_mesh && mesh_min.is_finite() && mesh_max.is_finite() {
                 let center = (mesh_min + mesh_max) * 0.5;
                 let half_extent = ((mesh_max - mesh_min) * 0.5).max_element();
-                (half_extent.is_finite() && half_extent > 1e-6 && center.is_finite())
-                    .then_some((center, half_extent))
+                if half_extent.is_finite() && half_extent > 1e-6 && center.is_finite() {
+                    let quantize_pt = |p: Vec3| -> [i16; 3] {
+                        let q =
+                            ((p - center) / half_extent).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
+                        [
+                            (q.x * 32767.0).round() as i16,
+                            (q.y * 32767.0).round() as i16,
+                            (q.z * 32767.0).round() as i16,
+                        ]
+                    };
+                    let mut collapses_edge = false;
+                    'check_quant: for prims in by_material.values() {
+                        for &prim_idx in prims {
+                            let pts = geo.topology.prim_points(prim_idx);
+                            let n = pts.len();
+                            for i in 0..n {
+                                let u = pts[i] as usize;
+                                let v = pts[(i + 1) % n] as usize;
+                                if u != v
+                                    && positions[u] != positions[v]
+                                    && quantize_pt(positions[u]) == quantize_pt(positions[v])
+                                {
+                                    collapses_edge = true;
+                                    break 'check_quant;
+                                }
+                            }
+                        }
+                    }
+                    (!collapses_edge).then_some((center, half_extent))
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -750,6 +783,7 @@ impl GltfBuilder {
                     };
 
                     let key = RenderVertexKey {
+                        pt_idx: pt_idx as u32,
                         pos: pos_key,
                         norm: norm_key,
                         uv: raw_uv.to_array().map(f32::to_bits),

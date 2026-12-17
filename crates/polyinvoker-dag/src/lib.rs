@@ -12,7 +12,10 @@ fn elapsed_ms_since(start: std::time::Instant) -> f64 {
 }
 
 use polyinvoker_geo::{ContentHash, ContentHasher, Geometry};
-use polyinvoker_inspect::{GeoReport, HotNodeReport, inspect_geometry_with_hash};
+use polyinvoker_inspect::{
+    GeoReport, HotNodeReport, InspectionCacheKey, InspectionLevel, InspectionOptions,
+    evaluate_assertions_on_report, inspect_geometry_with_options,
+};
 use polyinvoker_ops::{OperatorParams, execute_op};
 
 pub use crate::error::DagError;
@@ -31,10 +34,17 @@ pub struct DagEvalOutput {
 
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_REPORT_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Debug, Clone)]
 struct DagCacheEntry {
     geo: Arc<Geometry>,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ReportCacheEntry {
+    report: GeoReport,
     last_used_seq: u64,
 }
 
@@ -44,6 +54,9 @@ struct DagCacheState {
     /// Tracks distinct `Arc<Geometry>` pointer addresses (`(ref_count, estimated_bytes, memoized_hash)`)
     /// so shared Tier-1 / Tier-2 keys count memory once and hash immutable geometries at most once.
     arc_bytes_refs: HashMap<usize, (usize, usize, Option<ContentHash>)>,
+    /// Content-addressed LRU cache of assertion-free [`GeoReport`] values keyed by
+    /// `(geometry_content_hash, InspectionCacheKey)`, decoupling geometry cache hits from heavy inspection.
+    report_entries: HashMap<(ContentHash, InspectionCacheKey), ReportCacheEntry>,
     total_bytes: usize,
     next_seq: u64,
 }
@@ -110,6 +123,10 @@ impl DagEngine {
         self.lock_cache().entries.len()
     }
 
+    pub fn report_cache_len(&self) -> usize {
+        self.lock_cache().report_entries.len()
+    }
+
     pub fn cache_bytes(&self) -> usize {
         self.lock_cache().total_bytes
     }
@@ -118,7 +135,102 @@ impl DagEngine {
         let mut guard = self.lock_cache();
         guard.entries.clear();
         guard.arc_bytes_refs.clear();
+        guard.report_entries.clear();
         guard.total_bytes = 0;
+    }
+
+    fn report_cache_get(&self, key: &(ContentHash, InspectionCacheKey)) -> Option<GeoReport> {
+        let mut guard = self.lock_cache();
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        let entry = guard.report_entries.get_mut(key)?;
+        entry.last_used_seq = seq;
+        Some(entry.report.clone())
+    }
+
+    fn report_cache_insert(&self, key: (ContentHash, InspectionCacheKey), report: GeoReport) {
+        let mut guard = self.lock_cache();
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        while guard.report_entries.len() >= MAX_REPORT_CACHE_ENTRIES {
+            let Some(&oldest_key) = guard
+                .report_entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k)
+            else {
+                break;
+            };
+            guard.report_entries.remove(&oldest_key);
+        }
+        guard.report_entries.insert(
+            key,
+            ReportCacheEntry {
+                report,
+                last_used_seq: seq,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_or_cached(
+        &self,
+        node_name: &str,
+        geo: &Geometry,
+        geo_hash: ContentHash,
+        eval_time_ms: f64,
+        cache_hit: bool,
+        assertions: &[String],
+        inspection: &InspectionOptions,
+    ) -> Result<GeoReport, DagError> {
+        // If `level == Standard` but assertions query `attrib.*`, promote to `Full` so cached
+        // base reports stay deterministic and assertion-independent.
+        let mut effective = inspection.clone();
+        if effective.level == InspectionLevel::Standard
+            && assertions.iter().any(|a| a.contains("attrib."))
+        {
+            effective.level = InspectionLevel::Full;
+        }
+        let cache_key = (geo_hash, effective.cache_key());
+        let mut report = if let Some(mut cached) = self.report_cache_get(&cache_key) {
+            cached.node = node_name.to_string();
+            cached.eval_time_ms = (eval_time_ms * 1000.0).round() / 1000.0;
+            cached.inspect_time_ms = Some(0.0);
+            cached.total_eval_time_ms = None;
+            cached.hot_nodes.clear();
+            cached.cache_hit = cache_hit;
+            cached.report_cache_hit = true;
+            cached
+        } else {
+            let base = inspect_geometry_with_options(
+                node_name,
+                geo,
+                Some(geo_hash),
+                eval_time_ms,
+                cache_hit,
+                &[],
+                &effective,
+            )
+            .map_err(|source| DagError::Inspect {
+                node: node_name.to_string(),
+                source,
+            })?;
+            let mut storable = base.clone();
+            storable.assertions_passed = true;
+            storable.assertion_results.clear();
+            storable.hot_nodes.clear();
+            storable.total_eval_time_ms = None;
+            self.report_cache_insert(cache_key, storable);
+            base
+        };
+
+        evaluate_assertions_on_report(&mut report, assertions).map_err(|source| {
+            DagError::Inspect {
+                node: node_name.to_string(),
+                source,
+            }
+        })?;
+        Ok(report)
     }
 
     fn content_hash_of(&self, geo: &Arc<Geometry>) -> ContentHash {
@@ -187,6 +299,16 @@ impl DagEngine {
 
     /// Evaluates the graph's `[output]` target (or the sole node if `[output]` is omitted and `nodes.len() == 1`).
     pub fn eval_graph(&self, graph: &GraphIr) -> Result<DagEvalOutput, DagError> {
+        let opts = graph.inspection.clone().unwrap_or_default();
+        self.eval_graph_with_inspection(graph, &opts)
+    }
+
+    /// Evaluates the graph's `[output]` target using an explicit [`InspectionOptions`] policy.
+    pub fn eval_graph_with_inspection(
+        &self,
+        graph: &GraphIr,
+        inspection: &InspectionOptions,
+    ) -> Result<DagEvalOutput, DagError> {
         let (target, assertions): (String, &[String]) = match &graph.output {
             Some(out) => (out.target.clone(), out.assertions.as_slice()),
             None => {
@@ -203,7 +325,7 @@ impl DagEngine {
                 }
             }
         };
-        self.eval_node(graph, &target, assertions)
+        self.eval_node_with_inspection(graph, &target, assertions, inspection)
     }
 
     /// Evaluates the graph with top-level `[params]` overridden by `params`.
@@ -214,6 +336,20 @@ impl DagEngine {
     ) -> Result<DagEvalOutput, DagError> {
         let resolved = graph.with_params(params)?;
         self.eval_graph(resolved.as_ref())
+    }
+
+    /// Evaluates the graph with top-level `[params]` overrides and an optional [`InspectionOptions`] override.
+    pub fn eval_graph_with_params_and_inspection(
+        &self,
+        graph: &GraphIr,
+        params: &BTreeMap<String, serde_json::Value>,
+        inspection: Option<&InspectionOptions>,
+    ) -> Result<DagEvalOutput, DagError> {
+        let resolved = graph.with_params(params)?;
+        match inspection {
+            Some(opts) => self.eval_graph_with_inspection(resolved.as_ref(), opts),
+            None => self.eval_graph(resolved.as_ref()),
+        }
     }
 
     /// Evaluates a specific `target` node with top-level `[params]` overridden by `params`.
@@ -244,6 +380,18 @@ impl DagEngine {
         graph: &GraphIr,
         target: &str,
         assertions: &[String],
+    ) -> Result<DagEvalOutput, DagError> {
+        let opts = graph.inspection.clone().unwrap_or_default();
+        self.eval_node_with_inspection(graph, target, assertions, &opts)
+    }
+
+    /// Evaluates a specific `target` node with an explicit [`InspectionOptions`] policy.
+    pub fn eval_node_with_inspection(
+        &self,
+        graph: &GraphIr,
+        target: &str,
+        assertions: &[String],
+        inspection: &InspectionOptions,
     ) -> Result<DagEvalOutput, DagError> {
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_start = std::time::Instant::now();
@@ -307,6 +455,7 @@ impl DagEngine {
             target,
             assertions,
             false,
+            inspection,
         )?;
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -323,6 +472,16 @@ impl DagEngine {
 
     /// Evaluates every node in the graph in topological order and collects [`GeoReport`] for each node.
     pub fn eval_all_nodes(&self, graph: &GraphIr) -> Result<DagEvalOutput, DagError> {
+        let opts = graph.inspection.clone().unwrap_or_default();
+        self.eval_all_nodes_with_inspection(graph, &opts)
+    }
+
+    /// Evaluates every node in the graph with an explicit [`InspectionOptions`] policy.
+    pub fn eval_all_nodes_with_inspection(
+        &self,
+        graph: &GraphIr,
+        inspection: &InspectionOptions,
+    ) -> Result<DagEvalOutput, DagError> {
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_start = std::time::Instant::now();
 
@@ -344,6 +503,7 @@ impl DagEngine {
             &target,
             assertions,
             true,
+            inspection,
         )?;
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -369,6 +529,7 @@ impl DagEngine {
         target: &str,
         target_assertions: &[String],
         inspect_all_nodes: bool,
+        inspection: &InspectionOptions,
     ) -> Result<DagEvalOutput, DagError> {
         let mut evaluated: HashMap<String, Arc<Geometry>> =
             HashMap::with_capacity(ordered_nodes.len() + preloaded_hits.len());
@@ -443,26 +604,24 @@ impl DagEngine {
             }
 
             if inspect_all_nodes && node_name != target {
-                let known_hash = Some(self.content_hash_of(&geo));
-                let report = inspect_geometry_with_hash(
-                    node_name.clone(),
+                let known_hash = self.content_hash_of(&geo);
+                let report = self.inspect_or_cached(
+                    node_name,
                     &geo,
                     known_hash,
                     elapsed_ms,
                     cache_hit,
                     &[],
-                )
-                .map_err(|source| DagError::Inspect {
-                    node: node_name.clone(),
-                    source,
-                })?;
+                    inspection,
+                )?;
                 node_reports.insert(node_name.clone(), report);
             }
 
             evaluated.insert(node_name.clone(), geo);
         }
 
-        // Inspect target node ONCE (applying root glTF extras if declared).
+        // Inspect target node ONCE (applying root glTF extras if declared), reusing the
+        // content-addressed GeoReport LRU cache whenever the target geometry hash matches!
         let base_target_geo = evaluated
             .get(target)
             .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))?;
@@ -479,22 +638,19 @@ impl DagEngine {
         }
 
         let target_hash = if extras_mutated {
-            None
+            inspect_geo.content_hash()
         } else {
-            Some(self.content_hash_of(&inspect_geo))
+            self.content_hash_of(&inspect_geo)
         };
-        let mut report = inspect_geometry_with_hash(
+        let mut report = self.inspect_or_cached(
             target,
             &inspect_geo,
             target_hash,
             target_elapsed_ms,
             target_cache_hit,
             target_assertions,
-        )
-        .map_err(|source| DagError::Inspect {
-            node: target.to_string(),
-            source,
-        })?;
+            inspection,
+        )?;
 
         hot_candidates.sort_by(|a, b| b.eval_time_ms.total_cmp(&a.eval_time_ms));
         hot_candidates.truncate(5);

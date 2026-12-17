@@ -8,10 +8,13 @@ use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr, OutputSpec};
 use polyinvoker_geo::{Aabb, AttributeDomain, AttributeValue, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
+    GeoReport, InspectionLevel, InspectionOptions, InspectionProfile, RenderColorMode,
+    RenderOptions, RenderViewPreset, inspect_geometry_with_options, render_quad_sheet_png,
     render_quad_sheet_to_file,
 };
-use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
+use polyinvoker_io::{
+    EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
+};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered, operator_schema_for};
 use schemars::schema_for;
 use serde::Deserialize;
@@ -23,6 +26,7 @@ const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_GRAPH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MCP_SAMPLE_ROWS: usize = 1000;
 const MAX_MCP_SESSIONS: usize = 64;
+const MAX_MCP_CHECKPOINTS_PER_SESSION: usize = 16;
 const MAX_MCP_GRAPH_NODES: usize = 20_000;
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
@@ -46,6 +50,7 @@ struct RpcRequest {
 
 struct SessionEntry {
     ir: GraphIr,
+    checkpoints: HashMap<String, GraphIr>,
     last_used_seq: u64,
 }
 
@@ -87,9 +92,12 @@ fn summarize_report_compact(rep: &GeoReport) -> Value {
         "node": rep.node,
         "content_hash": rep.content_hash,
         "eval_time_ms": rep.eval_time_ms,
+        "inspect_time_ms": rep.inspect_time_ms,
         "total_eval_time_ms": rep.total_eval_time_ms,
         "hot_nodes": rep.hot_nodes,
         "cache_hit": rep.cache_hit,
+        "report_cache_hit": rep.report_cache_hit,
+        "inspection": rep.inspection,
         "counts": rep.counts,
         "bounds": rep.bounds,
         "topology_health": rep.topology_health,
@@ -98,6 +106,35 @@ fn summarize_report_compact(rep: &GeoReport) -> Value {
         "assertions_passed": rep.assertions_passed,
         "failed_assertions": failed_assertions,
     })
+}
+
+fn parse_inspection_options(
+    args: &Value,
+    base: Option<&InspectionOptions>,
+) -> Result<InspectionOptions> {
+    let mut opts = if let Some(obj) = args.get("inspection") {
+        serde_json::from_value::<InspectionOptions>(obj.clone())
+            .context("invalid 'inspection' options object")?
+    } else {
+        base.cloned().unwrap_or_default()
+    };
+    if let Some(p) = args.get("inspection_profile").and_then(Value::as_str) {
+        opts.profile = p.parse::<InspectionProfile>()?;
+    }
+    if let Some(l) = args.get("inspection_level").and_then(Value::as_str) {
+        opts.level = l.parse::<InspectionLevel>()?;
+    }
+    if let Some(v) = args.get("contact_tolerance").and_then(Value::as_f64) {
+        opts.contact_tolerance = Some(v as f32);
+    }
+    if let Some(v) = args.get("ground_tolerance").and_then(Value::as_f64) {
+        opts.ground_tolerance = Some(v as f32);
+    }
+    if let Some(v) = args.get("min_triangle_area").and_then(Value::as_f64) {
+        opts.min_triangle_area = Some(v as f32);
+    }
+    opts.validate()?;
+    Ok(opts)
 }
 
 fn apply_single_patch_step(ir: &mut GraphIr, graph_id: &str, step: &Value) -> Result<()> {
@@ -240,24 +277,60 @@ impl McpServer {
         }
         self.session_seq = self.session_seq.saturating_add(1);
         let seq = self.session_seq;
-        if !self.sessions.contains_key(&graph_id)
-            && self.sessions.len() >= MAX_MCP_SESSIONS
-            && let Some(evict_id) = self
-                .sessions
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used_seq)
-                .map(|(k, _)| k.clone())
-        {
-            self.sessions.remove(&evict_id);
+        if let Some(existing) = self.sessions.get_mut(&graph_id) {
+            existing.ir = ir;
+            existing.last_used_seq = seq;
+        } else {
+            if self.sessions.len() >= MAX_MCP_SESSIONS
+                && let Some(evict_id) = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.sessions.remove(&evict_id);
+            }
+            self.sessions.insert(
+                graph_id,
+                SessionEntry {
+                    ir,
+                    checkpoints: HashMap::new(),
+                    last_used_seq: seq,
+                },
+            );
         }
-        self.sessions.insert(
-            graph_id,
-            SessionEntry {
-                ir,
-                last_used_seq: seq,
-            },
-        );
         Ok(())
+    }
+
+    fn save_checkpoint(&mut self, graph_id: &str, label: &str) -> Result<usize> {
+        let entry = self.sessions.get_mut(graph_id).ok_or_else(|| {
+            anyhow!("graph_id '{graph_id}' does not exist yet; call eval_graph first")
+        })?;
+        if !entry.checkpoints.contains_key(label)
+            && entry.checkpoints.len() >= MAX_MCP_CHECKPOINTS_PER_SESSION
+        {
+            bail!(
+                "session '{graph_id}' reached maximum checkpoint limit ({MAX_MCP_CHECKPOINTS_PER_SESSION}); reuse an existing checkpoint name"
+            );
+        }
+        let snapshot = entry.ir.clone();
+        entry.checkpoints.insert(label.to_string(), snapshot);
+        Ok(entry.checkpoints.len())
+    }
+
+    fn load_checkpoint(&mut self, graph_id: &str, label: &str) -> Result<GraphIr> {
+        let entry = self.sessions.get(graph_id).ok_or_else(|| {
+            anyhow!("graph_id '{graph_id}' does not exist yet; call eval_graph first")
+        })?;
+        let Some(snap) = entry.checkpoints.get(label) else {
+            let mut avail: Vec<&str> = entry.checkpoints.keys().map(String::as_str).collect();
+            avail.sort_unstable();
+            bail!(
+                "checkpoint '{label}' not found in session '{graph_id}' (available: [{}])",
+                avail.join(", ")
+            );
+        };
+        Ok(snap.clone())
     }
 
     fn get_session_cloned(&mut self, graph_id: &str) -> Option<GraphIr> {
@@ -657,12 +730,19 @@ impl McpServer {
                 };
                 assertions.extend(extra_assertions);
 
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
                 let eval_out = if let Some(t) = target_override {
-                    self.engine.eval_node(&ir, t, &assertions)?
+                    self.engine
+                        .eval_node_with_inspection(&ir, t, &assertions, &insp_opts)?
                 } else if let Some(out_spec) = &ir.output {
-                    self.engine.eval_node(&ir, &out_spec.target, &assertions)?
+                    self.engine.eval_node_with_inspection(
+                        &ir,
+                        &out_spec.target,
+                        &assertions,
+                        &insp_opts,
+                    )?
                 } else {
-                    self.engine.eval_graph(&ir)?
+                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 };
                 self.store_session(graph_id.clone(), ir.clone())?;
 
@@ -749,6 +829,10 @@ impl McpServer {
                     .get("allow_failed_assertions")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let rollback_on_failure = args
+                    .get("rollback_on_failure")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let compact_report = args
                     .get("compact_report")
                     .and_then(Value::as_bool)
@@ -757,8 +841,36 @@ impl McpServer {
                     .get("overwrite")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let action = args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upsert");
 
-                apply_single_patch_step(&mut ir, &graph_id, &args)?;
+                if action == "checkpoint" {
+                    let label = args
+                        .get("checkpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("latest");
+                    let count = self.save_checkpoint(&graph_id, label)?;
+                    let resp = json!({
+                        "graph_id": graph_id,
+                        "action": "checkpoint",
+                        "checkpoint": label,
+                        "checkpoint_count": count
+                    });
+                    return ToolCallOutput::text_with_format(&resp, false, compact_report);
+                }
+
+                let prev_ir = ir.clone();
+                if action == "restore" {
+                    let label = args
+                        .get("checkpoint")
+                        .and_then(Value::as_str)
+                        .unwrap_or("latest");
+                    ir = self.load_checkpoint(&graph_id, label)?;
+                } else {
+                    apply_single_patch_step(&mut ir, &graph_id, &args)?;
+                }
 
                 let should_eval = args
                     .get("evaluate")
@@ -787,23 +899,36 @@ impl McpServer {
 
                 // Validate full graph topology (catching cycles/dangling inputs even on unreferenced branches),
                 // then evaluate only the target ancestor cone without inspecting intermediate nodes!
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
                 let full_order = ir.expand_subgraphs()?.topological_order()?;
                 let eval_out = if ir.output.is_some() || ir.nodes.len() == 1 {
-                    self.engine.eval_graph(&ir)?
+                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 } else {
                     let fallback_target = full_order
                         .last()
                         .ok_or_else(|| anyhow!("graph '{}' contains no nodes", graph_id))?;
-                    self.engine.eval_node(&ir, fallback_target, &[])?
+                    self.engine
+                        .eval_node_with_inspection(&ir, fallback_target, &[], &insp_opts)?
                 };
-                let saved_graph_bytes =
-                    if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
-                        Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
-                    } else {
-                        None
-                    };
-                let params_snapshot = ir.params.clone();
-                self.store_session(graph_id.clone(), ir)?;
+                let failed = !eval_out.report.assertions_passed && !allow_failed;
+                let rolled_back = failed && rollback_on_failure;
+                let saved_graph_bytes = if rolled_back {
+                    None
+                } else if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
+                    Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
+                } else {
+                    None
+                };
+                let params_snapshot = if rolled_back {
+                    prev_ir.params.clone()
+                } else {
+                    ir.params.clone()
+                };
+                if rolled_back {
+                    self.store_session(graph_id.clone(), prev_ir)?;
+                } else {
+                    self.store_session(graph_id.clone(), ir)?;
+                }
 
                 let cached_nodes = eval_out.cached_nodes;
                 let recomputed_nodes = eval_out.recomputed_nodes;
@@ -814,7 +939,9 @@ impl McpServer {
                     let render_opts = parse_render_options(&args)?;
                     render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
                 }
-                if let Some(export_path) = args.get("export_path").and_then(Value::as_str) {
+                if !rolled_back
+                    && let Some(export_path) = args.get("export_path").and_then(Value::as_str)
+                {
                     let safe_export = self.resolve_sandbox_write_path(
                         export_path,
                         &["glb", "gltf", "obj", "usda"],
@@ -832,12 +959,12 @@ impl McpServer {
                     export_geometry_with_options(&eval_out.geometry, &safe_export, opts)?;
                 }
 
-                let failed = !eval_out.report.assertions_passed && !allow_failed;
                 let payload = if compact_report {
                     json!({
                         "graph_id": graph_id,
                         "cached_node_count": cached_nodes.len(),
                         "recomputed_nodes": recomputed_nodes,
+                        "rolled_back": rolled_back,
                         "saved_graph_bytes": saved_graph_bytes,
                         "report": summarize_report_compact(&eval_out.report)
                     })
@@ -847,6 +974,7 @@ impl McpServer {
                         "params": params_snapshot,
                         "cached_nodes": cached_nodes,
                         "recomputed_nodes": recomputed_nodes,
+                        "rolled_back": rolled_back,
                         "cache_entries": self.engine.cache_len(),
                         "report": eval_out.report
                     });
@@ -878,9 +1006,12 @@ impl McpServer {
                     .get("compact_report")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
 
                 if all_nodes {
-                    let eval_out = self.engine.eval_all_nodes(&ir)?;
+                    let eval_out = self
+                        .engine
+                        .eval_all_nodes_with_inspection(&ir, &insp_opts)?;
                     if is_new_source {
                         self.store_session(graph_id.clone(), ir)?;
                     }
@@ -905,12 +1036,42 @@ impl McpServer {
                     .unwrap_or_default();
 
                 let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
-                    self.engine.eval_node(&ir, node_name, &assertions)?
+                    self.engine.eval_node_with_inspection(
+                        &ir,
+                        node_name,
+                        &assertions,
+                        &insp_opts,
+                    )?
                 } else {
-                    self.engine.eval_graph(&ir)?
+                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 };
                 if is_new_source {
                     self.store_session(graph_id.clone(), ir)?;
+                }
+
+                let mut auto_focus_rendered: Option<String> = None;
+                if let Some(af_path) = args.get("auto_focus_path").and_then(Value::as_str)
+                    && let Some(fb) = eval_out.report.primary_focus_bounds()
+                {
+                    let overwrite = args
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let safe_af = self.resolve_sandbox_write_path(af_path, &["png"], overwrite)?;
+                    let af_opts = RenderOptions {
+                        size: 768,
+                        color_mode: RenderColorMode::Clay,
+                        view_preset: RenderViewPreset::Diagnostic,
+                        outlines: true,
+                        show_grid: true,
+                        focus_bounds: Some(Aabb::new(
+                            Vec3::from_array(fb.min),
+                            Vec3::from_array(fb.max),
+                        )),
+                        focus_group: None,
+                    };
+                    render_quad_sheet_to_file(&eval_out.geometry, &safe_af, &af_opts)?;
+                    auto_focus_rendered = Some(safe_af.display().to_string());
                 }
 
                 let sample = if sample_rows > 0 {
@@ -923,13 +1084,15 @@ impl McpServer {
                     json!({
                         "graph_id": graph_id,
                         "report": summarize_report_compact(&eval_out.report),
-                        "spreadsheet_sample": sample
+                        "spreadsheet_sample": sample,
+                        "auto_focus_path": auto_focus_rendered
                     })
                 } else {
                     json!({
                         "graph_id": graph_id,
                         "report": eval_out.report,
-                        "spreadsheet_sample": sample
+                        "spreadsheet_sample": sample,
+                        "auto_focus_path": auto_focus_rendered
                     })
                 };
                 ToolCallOutput::text_with_format(&payload, failed, compact_report)
@@ -947,10 +1110,15 @@ impl McpServer {
                     .unwrap_or(false);
                 let safe_output =
                     self.resolve_sandbox_write_path(output_path, &["png"], overwrite)?;
+                let no_inspect = InspectionOptions {
+                    level: InspectionLevel::None,
+                    ..Default::default()
+                };
                 let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
-                    self.engine.eval_node(&ir, node_name, &[])?
+                    self.engine
+                        .eval_node_with_inspection(&ir, node_name, &[], &no_inspect)?
                 } else {
-                    self.engine.eval_graph(&ir)?
+                    self.engine.eval_graph_with_inspection(&ir, &no_inspect)?
                 };
                 if is_new_source {
                     self.store_session(graph_id.clone(), ir)?;
@@ -1030,10 +1198,23 @@ impl McpServer {
                     overwrite,
                 )?;
 
-                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
-                    self.engine.eval_node(&ir, node_name, &[])?
+                let verify_roundtrip = args
+                    .get("verify_roundtrip")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let insp_opts = if verify_roundtrip {
+                    parse_inspection_options(&args, ir.inspection.as_ref())?
                 } else {
-                    self.engine.eval_graph(&ir)?
+                    InspectionOptions {
+                        level: InspectionLevel::None,
+                        ..Default::default()
+                    }
+                };
+                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
+                    self.engine
+                        .eval_node_with_inspection(&ir, node_name, &[], &insp_opts)?
+                } else {
+                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 };
                 if is_new_source {
                     self.store_session(graph_id.clone(), ir)?;
@@ -1052,7 +1233,39 @@ impl McpServer {
                 let fmt = export_geometry_with_options(&eval_out.geometry, &safe_output, opts)?;
                 let file_bytes = fs::metadata(&safe_output).map(|m| m.len()).unwrap_or(0);
 
-                let summary = json!({
+                let mut roundtrip_health = None;
+                let mut roundtrip_regressed = false;
+                if verify_roundtrip
+                    && safe_output
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            e.eq_ignore_ascii_case("glb")
+                                || e.eq_ignore_ascii_case("gltf")
+                                || e.eq_ignore_ascii_case("obj")
+                        })
+                {
+                    let reimp = import_mesh_file(&safe_output)?;
+                    let rt = inspect_geometry_with_options(
+                        "exported_roundtrip",
+                        &reimp,
+                        None,
+                        0.0,
+                        false,
+                        &[],
+                        &insp_opts,
+                    )?;
+                    let src_h = eval_out.report.topology_health;
+                    let rt_h = rt.topology_health;
+                    roundtrip_regressed = (src_h.is_manifold && !rt_h.is_manifold)
+                        || (src_h.is_watertight && !rt_h.is_watertight)
+                        || rt_h.non_manifold_edges > src_h.non_manifold_edges
+                        || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
+                        || rt_h.degenerate_faces > src_h.degenerate_faces;
+                    roundtrip_health = Some(rt_h);
+                }
+
+                let mut summary = json!({
                     "graph_id": graph_id,
                     "node": eval_out.target,
                     "output_path": safe_output.display().to_string(),
@@ -1063,7 +1276,11 @@ impl McpServer {
                     "bytes": file_bytes,
                     "content_hash": eval_out.report.content_hash
                 });
-                ToolCallOutput::ok_text(&summary)
+                if let Some(rh) = roundtrip_health {
+                    summary["roundtrip_health"] = json!(rh);
+                    summary["roundtrip_regressed"] = json!(roundtrip_regressed);
+                }
+                ToolCallOutput::text_with_format(&summary, roundtrip_regressed, false)
             }
 
             "close_session" => {
@@ -1385,6 +1602,11 @@ fn tool_definitions() -> Vec<Value> {
                     "overwrite": { "type": "boolean", "default": false, "description": "Allow replacing an existing file at export_path/render_path/save_path." },
                     "compact_report": { "type": "boolean", "default": false, "description": "Return compact low-token GeoReport summary JSON." },
                     "allow_failed_assertions": { "type": "boolean", "default": false, "description": "Keep isError=false even when assertions fail." },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"], "description": "Scale-aware inspection tolerance profile." },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"], "description": "Depth of geometry inspection (decoupled from DAG caching)." },
+                    "contact_tolerance": { "type": "number", "description": "Explicit assembly contact tolerance in meters." },
+                    "ground_tolerance": { "type": "number", "description": "Explicit Y=0 ground-seating tolerance in meters." },
+                    "min_triangle_area": { "type": "number", "description": "Explicit minimum non-degenerate triangle area in m^2." },
                     "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"] },
                     "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
@@ -1405,7 +1627,14 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "graph_id": { "type": "string", "default": "default" },
-                    "action": { "type": "string", "enum": ["upsert", "remove", "rename", "set_output", "set_params", "batch"], "default": "upsert" },
+                    "action": { "type": "string", "enum": ["upsert", "remove", "rename", "set_output", "set_params", "batch", "checkpoint", "restore"], "default": "upsert" },
+                    "checkpoint": { "type": "string", "default": "latest", "description": "Named checkpoint label when action is 'checkpoint' or 'restore'." },
+                    "rollback_on_failure": { "type": "boolean", "default": false, "description": "Restore previous session GraphIr automatically if assertions fail." },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
                     "patches": { "type": "array", "description": "Atomic array of patch steps when action='batch' ({action, node, node_def, from, to, params, output}).", "items": { "type": "object" } },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides applied to the active session." },
                     "node": { "type": "string", "description": "Node name to upsert, remove, or rename." },
@@ -1442,7 +1671,14 @@ fn tool_definitions() -> Vec<Value> {
                     "sample_rows": { "type": "integer", "default": 0 },
                     "assertions": { "type": "array", "items": { "type": "string" } },
                     "compact_report": { "type": "boolean", "default": false },
-                    "allow_failed_assertions": { "type": "boolean", "default": false }
+                    "allow_failed_assertions": { "type": "boolean", "default": false },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
+                    "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a close-up diagnostic view around the primary detected anomaly." },
+                    "overwrite": { "type": "boolean", "default": false }
                 }
             }
         }),
@@ -1483,6 +1719,8 @@ fn tool_definitions() -> Vec<Value> {
                     "target": { "type": "string", "enum": ["web", "godot", "unity"], "description": "Engine export preset configuring quantization, GPU instancing, and physics collider naming (-convcolonly for Godot, UCX_ for Unity)." },
                     "quantize": { "type": "boolean", "default": false },
                     "gpu_instancing": { "type": "boolean", "default": false },
+                    "verify_roundtrip": { "type": "boolean", "default": false, "description": "Re-import exported .glb/.gltf/.obj and verify topology health did not regress." },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
                     "overwrite": { "type": "boolean", "default": false }
                 }
             }
@@ -1981,6 +2219,227 @@ mod tests {
             )
             .unwrap();
         assert_eq!(diag["isError"], false);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_supports_checkpoints_rollback_inspection_profiles_report_cache_and_roundtrip_verify() {
+        let tmp = std::env::temp_dir().join(format!(
+            "polyinvoker_mcp_v021_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let mut srv = McpServer::with_root(&tmp).unwrap();
+
+        let toml_src = r#"
+[params]
+gap = 0.0
+
+[nodes.a]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, 0.05, 0.0]
+
+[nodes.b]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, "$eval(0.15 + gap)", 0.0]
+
+[nodes.asm]
+op = "merge"
+inputs = ["a", "b"]
+
+[output]
+target = "asm"
+assertions = ["floating_components == 0"]
+"#;
+
+        // 1. Initial eval with mechanical profile passes and populates report cache
+        let r1 = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "eval_graph",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "graph": toml_src,
+                        "inspection_profile": "mechanical",
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(r1["isError"], false);
+        let j1: Value = serde_json::from_str(r1["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j1["report"]["report_cache_hit"], false);
+
+        // 2. Re-inspecting identical geometry hits GeoReport cache (0.0 ms inspect time)
+        let r_hit = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "inspection_profile": "mechanical",
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(r_hit["isError"], false);
+        let j_hit: Value =
+            serde_json::from_str(r_hit["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j_hit["report"]["report_cache_hit"], true);
+        assert_eq!(j_hit["report"]["inspect_time_ms"], 0.0);
+
+        // 3. Save a checkpoint
+        let cp = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "action": "checkpoint",
+                        "checkpoint": "baseline"
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(cp["isError"], false);
+
+        // 4. Introduce a 2 mm gap with rollback_on_failure=true -> assertion fails AND session rolls back!
+        let bad = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "action": "set_params",
+                        "params": { "gap": 0.002 },
+                        "inspection_profile": "mechanical",
+                        "rollback_on_failure": true,
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad["isError"], true);
+        let j_bad: Value =
+            serde_json::from_str(bad["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j_bad["rolled_back"], true);
+        assert_eq!(j_bad["report"]["topology_health"]["floating_components"], 1);
+
+        // Confirm session stayed at gap=0.0 (rolled back!)
+        let check_after_rb = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "inspection_profile": "mechanical",
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(check_after_rb["isError"], false);
+        let j_after: Value =
+            serde_json::from_str(check_after_rb["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            j_after["report"]["topology_health"]["floating_components"],
+            0
+        );
+
+        // 5. Mutate with allow_failed_assertions=true, render auto_focus_path, then restore checkpoint!
+        let bad_keep = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "action": "set_params",
+                        "params": { "gap": 0.002 },
+                        "inspection_profile": "mechanical",
+                        "allow_failed_assertions": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(bad_keep["isError"], false);
+
+        let af = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "inspect_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "inspection_profile": "mechanical",
+                        "allow_failed_assertions": true,
+                        "auto_focus_path": "anomaly.png",
+                        "overwrite": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(af["isError"], false);
+        assert!(tmp.join("anomaly.png").exists());
+
+        let restored = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "patch_node",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "action": "restore",
+                        "checkpoint": "baseline",
+                        "inspection_profile": "mechanical",
+                        "compact_report": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(restored["isError"], false);
+        let j_rest: Value =
+            serde_json::from_str(restored["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            j_rest["report"]["topology_health"]["floating_components"],
+            0
+        );
+
+        // 6. Export with verify_roundtrip=true verifies exported GLB round-trips cleanly
+        let exp = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "export_asset",
+                    "arguments": {
+                        "graph_id": "mech",
+                        "output_path": "mech.glb",
+                        "quantize": true,
+                        "verify_roundtrip": true,
+                        "inspection_profile": "mechanical",
+                        "overwrite": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(exp["isError"], false, "verify_roundtrip failed: {exp}");
+        let j_exp: Value =
+            serde_json::from_str(exp["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j_exp["roundtrip_regressed"], false);
+        assert_eq!(j_exp["roundtrip_health"]["is_manifold"], true);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use polyinvoker_inspect::InspectionOptions;
 use polyinvoker_ops::{OperatorParams, SubgraphParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,8 @@ pub struct GraphIr {
     pub nodes: BTreeMap<String, NodeDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<OutputSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionOptions>,
     #[serde(skip)]
     pub base_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -110,6 +113,8 @@ struct GraphIrSer<'a> {
     nodes: NodesSerRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<OutputSerRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inspection: Option<&'a InspectionOptions>,
 }
 
 impl Serialize for GraphIr {
@@ -131,6 +136,7 @@ impl Serialize for GraphIr {
             subgraphs: &self.subgraphs,
             nodes,
             output,
+            inspection: self.inspection.as_ref(),
         }
         .serialize(serializer)
     }
@@ -142,6 +148,7 @@ impl PartialEq for GraphIr {
             && self.subgraphs == other.subgraphs
             && self.nodes == other.nodes
             && self.output == other.output
+            && self.inspection == other.inspection
             && self.base_dir == other.base_dir
             && self.sandbox_root == other.sandbox_root
     }
@@ -157,6 +164,8 @@ struct GraphIrWire {
     nodes: BTreeMap<String, Value>,
     #[serde(default)]
     output: Option<Value>,
+    #[serde(default)]
+    inspection: Option<InspectionOptions>,
 }
 
 impl<'de> serde::Deserialize<'de> for GraphIr {
@@ -342,6 +351,12 @@ fn resolve_nodes_and_output_with_params(
 
 impl GraphIr {
     fn from_wire(wire: GraphIrWire) -> Result<Self, DagError> {
+        if let Some(insp) = &wire.inspection {
+            insp.validate().map_err(|source| DagError::Inspect {
+                node: "<graph>".to_string(),
+                source,
+            })?;
+        }
         let has_templates = !wire.params.is_empty()
             || wire.nodes.values().any(value_uses_param_syntax)
             || wire.output.as_ref().is_some_and(value_uses_param_syntax);
@@ -352,6 +367,7 @@ impl GraphIr {
             subgraphs: wire.subgraphs,
             nodes,
             output,
+            inspection: wire.inspection,
             base_dir: None,
             sandbox_root: None,
             raw_nodes: has_templates.then_some(wire.nodes),
@@ -625,6 +641,7 @@ impl GraphIr {
             subgraphs: BTreeMap::new(),
             nodes: expanded_nodes,
             output: self.output.clone(),
+            inspection: self.inspection.clone(),
             base_dir: self.base_dir.clone(),
             sandbox_root: self.sandbox_root.clone(),
             raw_nodes: None,

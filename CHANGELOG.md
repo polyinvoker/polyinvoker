@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-18
+
+### Added
+- **Scale-Aware Spatial Inspector (`InspectionOptions`, Profiles & Fault Localization)**: Added configurable `InspectionProfile` (`standard`, `auto`, `architectural`, `mechanical`, `miniature`), `InspectionLevel` (`none`, `fast`, `standard`, `full`), and explicit `contact_tolerance`, `ground_tolerance`, and `min_triangle_area` overrides via TOML/JSON `[inspection]`, CLI flags (`--profile`, `--level`, `--contact-tolerance`, `--ground-tolerance`, `--min-triangle-area`), and MCP tool arguments; raised floating-component detection ceiling from 512 to 2,048 components; attached `bounds` and padded `suggested_focus_bounds` / `focus_bounds` to `FloatingComponentReport` and `CraftHint` (`micro_floating_gap`, `coplanar_overlapping_faces`); and added `--auto-focus <PNG>` (CLI) / `auto_focus_path` (MCP) for automatic anomaly close-ups.
+- **MCP Session Checkpoints, Transactional Rollback & Round-Trip Export Verification**: Added `patch_node(action="checkpoint"|"restore", checkpoint=...)` named session snapshots (bounded at 16 per session), `patch_node(rollback_on_failure=true)` to restore the prior `GraphIr` when assertions fail, and `--verify-export` (CLI) / `export_asset(verify_roundtrip=true)` (MCP) to re-import written `.glb`/`.gltf`/`.obj` files and detect topology regressions.
+
+### Performance
+- **Decoupled Content-Addressed `GeoReport` LRU Cache**: Added a bounded 1,024-entry `GeoReport` LRU cache keyed by `(ContentHash, InspectionCacheKey)` inside `DagEngine`, eliminating redundant heavy BVH/topology re-inspection on full DAG cache hits (`report_cache_hit: true`, `inspect_time_ms: 0.0`) while still dynamically evaluating assertions; skipped unnecessary geometry inspection on pure `render` / `render_sheet` / non-verified `export_asset` paths.
+
+### Fixed
+- **Manifold-Safe GLB Export/Import Round-Trip**: Added cyclic half-edge pairing (`resolve_non_manifold_welds`) in `import_glb` so distinct watertight shells kissing at corners, edges, or flush coplanar faces remain separate 2-manifolds instead of welding into pinch vertices or 4-face non-manifold edges; added `pt_idx` keying in `glb.rs` `RenderVertexKey` and automatic lossless `FLOAT32` `POSITION` fallback when `i16` `KHR_mesh_quantization` would collapse precision micro-edges.
+- **CI / npm Trusted Publishing (OIDC)**: Fixed `workflow_dispatch` `publish_npm` boolean evaluation, normalized `repository.url` in npm package metadata, and migrated `release.yml` to Node 24 passwordless GitHub Actions OIDC Trusted Publishing with idempotent version checks.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
@@ -30,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI, `$eval`, Schema, Inspect & Preview Ergonomics**: Added interchangeable `--size`/`--render-size` aliases across `polyi eval` and `polyi render`; added `int(x)` to `$eval(...)` and attribute expressions; documented `grid` vertex-count and `curve`/`revolve`/`sweep` orientation rules in schemas and operator references; excluded ground-flush rubble from `floating_components`, added `collapsed_instance_prototype` detection, and always-serialized `craft_hints`; added deterministic Blinn-Phong + Fresnel metallic/roughness specular shading in 4-view `Material` previews; and gated Three.js `leafAlphaTex` strictly on explicit `alphaTest > 0` (`alphaMode: "MASK"`).
 - **Pure-Rust `uv_unwrap` (#43), Dual-UV `TEXCOORD_1` (`@uv2`) Lightmaps & `uv-checker` Inspection**: Added pure-Rust `uv_unwrap` (`unwrap_uv` / `auto_uv` / `uv_atlas` / `lightmap_uv`) with `smart_project` & `conformal` clamped-cotangent relaxation and MaxRects-BSSF packing (`@uv_island`, `@uv` or `@uv2`), extended `uv_project` with `cylindrical` & `spherical` modes, added glTF `TEXCOORD_1` & OpenUSD `primvars:st1` round-trip I/O, added `GeoReport.uv_stats` & `uv.*` assertions (`uv.has_uv`, `uv.has_uv2`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.island_count`, `uv.texel_density_cv`), added `--color-mode uv-checker` 4-view preview and `polyi serve` **UV Checker** toolbar mode, fixed `copy_to_points` empty point clouds and `clip` grazing degenerate triangles, and hardened slider-extreme assertions & geometry on `weathered_shrine_lantern.toml` and `overgrown_astrolabe.toml` (`821 KiB` gzip-9 `wasm32`).
 
-[Unreleased]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/polyinvoker/polyinvoker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/polyinvoker/polyinvoker/releases/tag/v0.1.0

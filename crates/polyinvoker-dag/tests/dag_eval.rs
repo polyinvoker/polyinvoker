@@ -699,3 +699,79 @@ target = "copies"
     let rep_json = serde_json::to_value(&empty_hints_rep).unwrap();
     assert_eq!(rep_json.get("craft_hints"), Some(&serde_json::json!([])));
 }
+
+#[test]
+fn dag_inspection_block_and_report_lru_cache_decouple_cache_hits_from_heavy_inspect() {
+    use polyinvoker_inspect::{InspectionLevel, InspectionOptions, InspectionProfile};
+
+    // Two 100 mm cubes separated by 2 mm vertically:
+    // `[inspection] profile = "mechanical"` (0.5 mm contact tolerance) must detect the 2 mm gap!
+    let toml_src = r#"
+[inspection]
+profile = "mechanical"
+
+[nodes.a]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, 0.05, 0.0]
+
+[nodes.b]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, 0.152, 0.0]
+
+[nodes.asm]
+op = "merge"
+inputs = ["a", "b"]
+
+[output]
+target = "asm"
+assertions = ["floating_components == 1"]
+"#;
+    let ir = GraphIr::from_toml_str(toml_src).unwrap();
+    let engine = DagEngine::new();
+
+    // First eval populates both geometry cache and GeoReport cache
+    let out1 = engine.eval_graph(&ir).unwrap();
+    assert!(!out1.report.cache_hit);
+    assert!(!out1.report.report_cache_hit);
+    assert_eq!(out1.report.topology_health.floating_components, 1);
+    assert!(out1.report.assertions_passed);
+    assert_eq!(engine.report_cache_len(), 1);
+
+    // Second eval hits BOTH geometry cache AND GeoReport cache (zero re-inspection!)
+    let out2 = engine.eval_graph(&ir).unwrap();
+    assert!(out2.report.cache_hit);
+    assert!(out2.report.report_cache_hit);
+    assert_eq!(out2.report.inspect_time_ms, Some(0.0));
+    assert!(out2.report.assertions_passed);
+    assert_eq!(engine.report_cache_len(), 1);
+
+    // Dynamic assertion evaluation still runs on top of cached GeoReport
+    let out_fail = engine
+        .eval_node(&ir, "asm", &["floating_components == 0".to_string()])
+        .unwrap();
+    assert!(out_fail.report.report_cache_hit);
+    assert!(!out_fail.report.assertions_passed);
+
+    // Different inspection options miss the mechanical entry and cache independently
+    let out_std = engine
+        .eval_graph_with_inspection(
+            &ir,
+            &InspectionOptions {
+                profile: InspectionProfile::Standard,
+                level: InspectionLevel::Full,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(out_std.report.cache_hit);
+    assert!(!out_std.report.report_cache_hit);
+    assert_eq!(out_std.report.topology_health.floating_components, 0);
+    assert_eq!(engine.report_cache_len(), 2);
+
+    // GraphIr serialization round-trips `[inspection]` cleanly
+    let serialized = toml::to_string(&ir).unwrap();
+    let reparsed = GraphIr::from_toml_str(&serialized).unwrap();
+    assert_eq!(reparsed.inspection, ir.inspection);
+}

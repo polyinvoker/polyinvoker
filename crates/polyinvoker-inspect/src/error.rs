@@ -33,6 +33,9 @@ pub enum InspectError {
     #[error("render safety budget exceeded: {0}")]
     RenderBudgetExceeded(String),
 
+    #[error("invalid inspection option: {0}")]
+    InvalidInspectionOption(String),
+
     #[error("geometry construction error: {0}")]
     Geo(#[from] polyinvoker_geo::GeoError),
 }

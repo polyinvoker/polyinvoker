@@ -1492,3 +1492,84 @@ fn glb_and_usda_dual_uv_channels_texcoord0_texcoord1_roundtrip_and_split_seams()
     assert!(usda.contains("(0.55000, 0.10000)"));
     assert!(usda.contains("interpolation = \"faceVarying\""));
 }
+
+#[test]
+fn glb_roundtrip_preserves_manifoldness_for_kissing_shells_and_micro_edges() {
+    fn make_box_mesh(min: Vec3, max: Vec3) -> (Vec<Vec3>, Vec<[u32; 4]>) {
+        let pts = vec![
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ];
+        let quads = vec![
+            [0, 3, 2, 1], // -Z
+            [4, 5, 6, 7], // +Z
+            [0, 1, 5, 4], // -Y
+            [2, 3, 7, 6], // +Y
+            [0, 4, 7, 3], // -X
+            [1, 2, 6, 5], // +X
+        ];
+        (pts, quads)
+    }
+
+    fn merge_boxes(a: (Vec<Vec3>, Vec<[u32; 4]>), b: (Vec<Vec3>, Vec<[u32; 4]>)) -> Geometry {
+        let offset = a.0.len() as u32;
+        let mut pts = a.0;
+        pts.extend(b.0);
+        let mut quads = a.1;
+        for q in b.1 {
+            quads.push([q[0] + offset, q[1] + offset, q[2] + offset, q[3] + offset]);
+        }
+        Geometry::from_points_and_polygons(pts, &quads).unwrap()
+    }
+
+    // 1. Two watertight cubes touching corner-to-corner at (1, 1, 1):
+    //    Exporting and re-importing with default welding must NOT fuse the shared corner into a
+    //    non-manifold pinch vertex (so the re-imported mesh keeps 16 distinct points, 8 per cube).
+    let kissing = merge_boxes(
+        make_box_mesh(Vec3::ZERO, Vec3::ONE),
+        make_box_mesh(Vec3::ONE, Vec3::splat(2.0)),
+    );
+    assert_eq!(kissing.point_count(), 16);
+
+    for opts in [GlbExportOptions::default(), GlbExportOptions::quantized()] {
+        let glb = to_glb_bytes_with_options(&kissing, opts).unwrap();
+        let reimp = import_glb_bytes(&glb, 1e-5).unwrap();
+        assert_eq!(
+            reimp.point_count(),
+            16,
+            "kissing shells fused corner into a pinch vertex (quantize={})",
+            opts.quantize_mesh
+        );
+        assert_eq!(reimp.prim_count(), 24);
+    }
+
+    // 2. Precision micro-part (5 µm cube) paired with a 1.0 m body:
+    //    i16 quantization step (~1.8e-5 m) would collapse the micro-part's edges, so quantized export
+    //    must automatically fall back to lossless FLOAT32 POSITION instead of emitting collapsed triangles.
+    let mixed = merge_boxes(
+        make_box_mesh(Vec3::ZERO, Vec3::ONE),
+        make_box_mesh(
+            Vec3::new(0.5, 1.2, 0.5),
+            Vec3::new(0.500005, 1.200005, 0.500005),
+        ),
+    );
+    let q_glb = to_glb_bytes_with_options(&mixed, GlbExportOptions::quantized()).unwrap();
+    let q_jlen = u32::from_le_bytes(q_glb[12..16].try_into().unwrap()) as usize;
+    let q_gltf: serde_json::Value = serde_json::from_slice(&q_glb[20..(20 + q_jlen)]).unwrap();
+    let pos_acc = q_gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        q_gltf["accessors"][pos_acc]["componentType"], 5126,
+        "micro-edge mesh must fall back to FLOAT32 POSITION to prevent edge collapse"
+    );
+    let reimp_mixed = import_glb_bytes(&q_glb, 1e-6).unwrap();
+    assert_eq!(reimp_mixed.point_count(), 16);
+    assert_eq!(reimp_mixed.prim_count(), 24);
+}

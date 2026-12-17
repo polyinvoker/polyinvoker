@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, anyhow, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use glam::Vec3;
 use polyinvoker_dag::{DagEngine, GraphIr};
 use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, RenderColorMode, RenderOptions, RenderViewPreset, inspect_geometry,
+    GeoReport, InspectionLevel, InspectionOptions, InspectionProfile, RenderColorMode,
+    RenderOptions, RenderViewPreset, inspect_geometry_with_options,
     normalize_for_double_blind_clay, render_quad_sheet_to_file,
 };
 use polyinvoker_io::{
@@ -139,6 +140,52 @@ impl From<ViewPresetArg> for RenderViewPreset {
     }
 }
 
+#[derive(Debug, Clone, Args)]
+struct InspectionArgs {
+    /// Scale-aware inspection profile (`standard`, `auto`, `architectural`, `mechanical`, `miniature`)
+    #[arg(long = "profile", value_name = "PROFILE")]
+    inspection_profile: Option<String>,
+
+    /// Inspection depth (`none`, `fast`, `standard`, `full`)
+    #[arg(long = "inspection-level", alias = "level", value_name = "LEVEL")]
+    inspection_level: Option<String>,
+
+    /// Override assembly contact tolerance in meters (e.g. `0.0005` for 0.5 mm)
+    #[arg(long, value_name = "METERS")]
+    contact_tolerance: Option<f32>,
+
+    /// Override ground-seating tolerance in meters around Y = 0
+    #[arg(long, value_name = "METERS")]
+    ground_tolerance: Option<f32>,
+
+    /// Override minimum non-degenerate polygon area in square meters
+    #[arg(long, value_name = "M2")]
+    min_triangle_area: Option<f32>,
+}
+
+impl InspectionArgs {
+    fn resolve_over(&self, base: Option<&InspectionOptions>) -> Result<InspectionOptions> {
+        let mut opts = base.cloned().unwrap_or_default();
+        if let Some(p) = &self.inspection_profile {
+            opts.profile = p.parse::<InspectionProfile>()?;
+        }
+        if let Some(l) = &self.inspection_level {
+            opts.level = l.parse::<InspectionLevel>()?;
+        }
+        if let Some(v) = self.contact_tolerance {
+            opts.contact_tolerance = Some(v);
+        }
+        if let Some(v) = self.ground_tolerance {
+            opts.ground_tolerance = Some(v);
+        }
+        if let Some(v) = self.min_triangle_area {
+            opts.min_triangle_area = Some(v);
+        }
+        opts.validate()?;
+        Ok(opts)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Evaluate a declarative Graph IR (.toml / .json or '-' for stdin), verify assertions, and optionally export assets or 4-view snapshots
@@ -205,6 +252,13 @@ enum Commands {
         /// Return exit code 0 even when geometry assertions fail
         #[arg(long)]
         allow_failed_assertions: bool,
+
+        /// Re-import exported `.glb`/`.gltf`/`.obj` files and verify topology does not regress on round-trip
+        #[arg(long)]
+        verify_export: bool,
+
+        #[command(flatten)]
+        inspection: InspectionArgs,
     },
 
     /// Render a headless multi-view Z-buffer PNG snapshot of a Graph IR (.toml/.json) or mesh (.glb/.gltf/.obj)
@@ -278,9 +332,16 @@ enum Commands {
         #[arg(long)]
         blind_clay: bool,
 
+        /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (floating gap or Z-fighting)
+        #[arg(long, value_name = "PNG_PATH")]
+        auto_focus: Option<PathBuf>,
+
         /// Emit compact single-line JSON output
         #[arg(long)]
         compact: bool,
+
+        #[command(flatten)]
+        inspection: InspectionArgs,
     },
 
     /// Output strict JSON Schema for Graph IR, operators, GeoReport, or concise operator catalog (`list`)
@@ -544,10 +605,13 @@ fn run() -> Result<ExitCode> {
             focus_bounds,
             compact,
             allow_failed_assertions,
+            verify_export,
+            inspection,
         } => {
             let mut ir = load_graph_ir(&graph)?;
             let overrides = parse_param_overrides(&params, &ir)?;
             ir.set_params(&overrides)?;
+            let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
             let engine = DagEngine::new();
 
             let mut combined_assertions: Vec<String> = match (&node, &ir.output) {
@@ -558,11 +622,21 @@ fn run() -> Result<ExitCode> {
             combined_assertions.extend(assertions);
 
             let eval_out = if let Some(target_node) = node {
-                engine.eval_node(&ir, &target_node, &combined_assertions)?
+                engine.eval_node_with_inspection(
+                    &ir,
+                    &target_node,
+                    &combined_assertions,
+                    &insp_opts,
+                )?
             } else if let Some(out_spec) = &ir.output {
-                engine.eval_node(&ir, &out_spec.target, &combined_assertions)?
+                engine.eval_node_with_inspection(
+                    &ir,
+                    &out_spec.target,
+                    &combined_assertions,
+                    &insp_opts,
+                )?
             } else {
-                engine.eval_graph(&ir)?
+                engine.eval_graph_with_inspection(&ir, &insp_opts)?
             };
 
             let mut glb_opts = match target {
@@ -578,6 +652,36 @@ fn run() -> Result<ExitCode> {
             for out_path in &outputs {
                 export_geometry_with_options(&eval_out.geometry, out_path, glb_opts)
                     .with_context(|| format!("failed to export '{}'", out_path.display()))?;
+                if verify_export && is_mesh_asset_path(out_path) {
+                    let reimp = import_mesh_file(out_path).with_context(|| {
+                        format!(
+                            "--verify-export failed to re-import '{}'",
+                            out_path.display()
+                        )
+                    })?;
+                    let rt = inspect_geometry_with_options(
+                        "exported_roundtrip",
+                        &reimp,
+                        None,
+                        0.0,
+                        false,
+                        &[],
+                        &insp_opts,
+                    )?;
+                    let src_h = eval_out.report.topology_health;
+                    let rt_h = rt.topology_health;
+                    let regressed = (src_h.is_manifold && !rt_h.is_manifold)
+                        || (src_h.is_watertight && !rt_h.is_watertight)
+                        || rt_h.non_manifold_edges > src_h.non_manifold_edges
+                        || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
+                        || rt_h.degenerate_faces > src_h.degenerate_faces;
+                    if regressed {
+                        bail!(
+                            "--verify-export detected topology regression after re-importing '{}': source={src_h:?}, roundtrip={rt_h:?}",
+                            out_path.display()
+                        );
+                    }
+                }
             }
 
             if let Some(png_path) = &render {
@@ -627,10 +731,14 @@ fn run() -> Result<ExitCode> {
                 let overrides = parse_param_overrides(&params, &ir)?;
                 ir.set_params(&overrides)?;
                 let engine = DagEngine::new();
+                let no_inspect = InspectionOptions {
+                    level: InspectionLevel::None,
+                    ..Default::default()
+                };
                 let eval_out = if let Some(target_node) = node {
-                    engine.eval_node(&ir, &target_node, &[])?
+                    engine.eval_node_with_inspection(&ir, &target_node, &[], &no_inspect)?
                 } else {
-                    engine.eval_graph(&ir)?
+                    engine.eval_graph_with_inspection(&ir, &no_inspect)?
                 };
                 (*eval_out.geometry).clone()
             };
@@ -671,9 +779,12 @@ fn run() -> Result<ExitCode> {
             all_nodes,
             sample,
             blind_clay,
+            auto_focus,
             compact,
+            inspection,
         } => {
             if is_mesh_asset_path(&graph) {
+                let insp_opts = inspection.resolve_over(None)?;
                 let raw_geo = import_mesh_file(&graph)
                     .with_context(|| format!("failed to import mesh '{}'", graph.display()))?;
                 let geo = if blind_clay {
@@ -681,7 +792,34 @@ fn run() -> Result<ExitCode> {
                 } else {
                     raw_geo
                 };
-                let report = inspect_geometry("imported_mesh", &geo, 0.0, false, &[])?;
+                let report = inspect_geometry_with_options(
+                    "imported_mesh",
+                    &geo,
+                    None,
+                    0.0,
+                    false,
+                    &[],
+                    &insp_opts,
+                )?;
+                if let Some(af_path) = &auto_focus
+                    && let Some(fb) = report.primary_focus_bounds()
+                {
+                    let opts = RenderOptions {
+                        size: 768,
+                        color_mode: RenderColorMode::Clay,
+                        view_preset: RenderViewPreset::Diagnostic,
+                        outlines: true,
+                        show_grid: true,
+                        focus_bounds: Some(Aabb::new(
+                            Vec3::from_array(fb.min),
+                            Vec3::from_array(fb.max),
+                        )),
+                        focus_group: None,
+                    };
+                    render_quad_sheet_to_file(&geo, af_path, &opts).with_context(|| {
+                        format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                    })?;
+                }
                 if sample > 0 {
                     let payload = InspectSinglePayload {
                         report,
@@ -695,30 +833,53 @@ fn run() -> Result<ExitCode> {
                 let mut ir = load_graph_ir(&graph)?;
                 let overrides = parse_param_overrides(&params, &ir)?;
                 ir.set_params(&overrides)?;
+                let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
                 let engine = DagEngine::new();
 
                 if all_nodes {
-                    let eval_out = engine.eval_all_nodes(&ir)?;
+                    let eval_out = engine.eval_all_nodes_with_inspection(&ir, &insp_opts)?;
                     print_json(&eval_out.node_reports, compact)?;
                 } else {
                     let eval_out = if let Some(target_node) = node {
-                        engine.eval_node(&ir, &target_node, &[])?
+                        engine.eval_node_with_inspection(&ir, &target_node, &[], &insp_opts)?
                     } else {
-                        engine.eval_graph(&ir)?
+                        engine.eval_graph_with_inspection(&ir, &insp_opts)?
                     };
                     let (geo, report) = if blind_clay {
                         let b_geo = normalize_for_double_blind_clay(&eval_out.geometry)?;
-                        let b_rep = inspect_geometry(
+                        let b_rep = inspect_geometry_with_options(
                             &eval_out.report.node,
                             &b_geo,
+                            None,
                             eval_out.report.eval_time_ms,
                             eval_out.report.cache_hit,
                             &[],
+                            &insp_opts,
                         )?;
                         (b_geo, b_rep)
                     } else {
                         ((*eval_out.geometry).clone(), eval_out.report)
                     };
+
+                    if let Some(af_path) = &auto_focus
+                        && let Some(fb) = report.primary_focus_bounds()
+                    {
+                        let opts = RenderOptions {
+                            size: 768,
+                            color_mode: RenderColorMode::Clay,
+                            view_preset: RenderViewPreset::Diagnostic,
+                            outlines: true,
+                            show_grid: true,
+                            focus_bounds: Some(Aabb::new(
+                                Vec3::from_array(fb.min),
+                                Vec3::from_array(fb.max),
+                            )),
+                            focus_group: None,
+                        };
+                        render_quad_sheet_to_file(&geo, af_path, &opts).with_context(|| {
+                            format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                        })?;
+                    }
 
                     if sample > 0 {
                         let payload = InspectSinglePayload {
