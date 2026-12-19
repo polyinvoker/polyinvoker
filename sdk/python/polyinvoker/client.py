@@ -69,9 +69,10 @@ def resolve_binary(explicit: str | Path | None = None) -> str:
     for base in roots:
         for parent in (base, *base.parents):
             for profile in ("release", "debug"):
-                cand = parent / "target" / profile / f"polyi{exe_suffix}"
-                if cand.is_file():
-                    return str(cand)
+                for bin_name in ("polyi", "polyinvoker"):
+                    cand = parent / "target" / profile / f"{bin_name}{exe_suffix}"
+                    if cand.is_file():
+                        return str(cand)
 
     raise FileNotFoundError(
         "Could not locate `polyi` binary. Set POLYINVOKER_BIN, install `polyinvoker` "
@@ -126,6 +127,7 @@ class PolyInvoker:
             [self.binary, *args],
             input=stdin_text,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             check=False,
         )
@@ -385,6 +387,7 @@ class PolyInvoker:
             [self.binary, *cmd],
             input=stdin_text,
             text=True,
+            encoding="utf-8",
             capture_output=True,
             check=False,
         )
@@ -448,6 +451,7 @@ class McpClient:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             bufsize=1,
         )
         if self._proc.stderr is not None:
