@@ -613,6 +613,33 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 )
                 self.assertEqual(len(sweeps), 2)
                 self.assertTrue(all(item["validation"]["passed"] for item in sweeps), json.dumps(sweeps, indent=2))
+
+                # Iteration 3 ergonomics regressions:
+                # 1. `g.output` and `g.assertions` properties expose OutputSpec cleanly.
+                self.assertIsNotNone(g.output)
+                self.assertEqual(g.output.target, "tagged")
+                self.assertEqual(g.assertions, g.output.assertions)
+
+                # 2. `mcp.inspect_node(...)` accepts positional `NodeRef` or `str`.
+                ir_ref = mcp.inspect_node(base, compact_report=True)
+                self.assertEqual(ir_ref["report"]["node"], "base")
+                ir_str = mcp.inspect_node("riser", compact_report=True)
+                self.assertEqual(ir_str["report"]["node"], "riser")
+
+                # 3. `eval_graph(..., allow_failed_assertions=True)` returns failed-assertion payload
+                #    cleanly, while `raise_on_error=True` formats failed assertions in McpToolError!
+                g_fail = Graph(inspection=Inspection(profile="mechanical"))
+                b_fail = g_fail.box([0.1, 0.1, 0.1], center=[0.0, 0.5, 0.0], name="floating_box")
+                g_fail.set_output(b_fail, assertions=[assert_grounded(0.001)])
+                rep_fail = mcp.eval_graph(
+                    g_fail, graph_id="fail_check", allow_failed_assertions=True
+                )
+                self.assertFalse(rep_fail["report"]["assertions_passed"])
+                with self.assertRaises(McpToolError) as err_ctx:
+                    mcp.eval_graph(g_fail, graph_id="fail_check_raise")
+                self.assertIn("assertions failed:", str(err_ctx.exception))
+                self.assertIn("bounds.min.y", str(err_ctx.exception))
+
                 mcp.close_session()
 
 

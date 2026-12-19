@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .expr import resolve_ir_value
-from .graph import Graph, Subgraph, _flatten_assertions
+from .graph import Graph, NodeRef, Subgraph, _flatten_assertions
 
 
 class PolyInvokerError(RuntimeError):
@@ -602,8 +602,25 @@ class McpClient:
             elif ctype == "image" and image_block is None:
                 image_block = item
         if is_error and raise_on_error:
+            detail = text_out[:400]
+            if isinstance(parsed, dict):
+                rep = parsed.get("report") if isinstance(parsed.get("report"), dict) else None
+                if rep and rep.get("assertions_passed") is False:
+                    raw_items = rep.get("failed_assertions")
+                    if not isinstance(raw_items, list):
+                        raw_items = rep.get("assertion_results")
+                    if isinstance(raw_items, list):
+                        failed = [
+                            f"{a.get('expr')} ({a.get('detail', 'failed')})"
+                            for a in raw_items
+                            if isinstance(a, dict) and not a.get("passed", False)
+                        ]
+                        if failed:
+                            detail = f"assertions failed: {'; '.join(failed)}"
+                elif isinstance(parsed.get("roundtrip_reasons"), list) and parsed["roundtrip_reasons"]:
+                    detail = f"roundtrip regressed: {'; '.join(str(r) for r in parsed['roundtrip_reasons'])}"
             raise McpToolError(
-                f"MCP tool '{name}' failed: {text_out[:400]}",
+                f"MCP tool '{name}' failed: {detail}",
                 tool_name=name,
                 payload=parsed,
             )
@@ -627,6 +644,7 @@ class McpClient:
         params: Mapping[str, Any] | None = None,
         compact_report: bool = True,
         raise_on_error: bool = True,
+        allow_failed_assertions: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {"graph_id": graph_id, "compact_report": compact_report}
@@ -647,6 +665,8 @@ class McpClient:
             args["path"] = str(path)
         if params is not None:
             args["params"] = dict(params)
+        if allow_failed_assertions:
+            args["allow_failed_assertions"] = True
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("eval_graph", args, raise_on_error=raise_on_error)
 
@@ -695,6 +715,7 @@ class McpClient:
 
     def inspect_node(
         self,
+        node: NodeRef | str | None = None,
         *,
         graph_id: str = "default",
         compact_report: bool = True,
@@ -702,6 +723,8 @@ class McpClient:
         **kwargs: Any,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {"graph_id": graph_id, "compact_report": compact_report}
+        if node is not None:
+            args["node"] = node.name if isinstance(node, NodeRef) else str(node)
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("inspect_node", args, raise_on_error=raise_on_error)
 

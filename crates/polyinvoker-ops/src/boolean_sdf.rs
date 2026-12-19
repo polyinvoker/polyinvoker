@@ -347,10 +347,11 @@ fn manifold_to_geometry_with_provenance(
         1.0
     };
     // Scale-aware double-area threshold (`2 * min_triangle_area`):
-    // matches `standard` (`>= 1e-9` double-area) from ~32cm upward and scales quadratically
-    // down to `2.5e-12` (safely above `mechanical`'s `2e-12` floor) for mm-scale parts.
+    // matches `standard` (`>= 1e-9` double-area) from ~32mm sub-parts upward so sub-parts merged
+    // into larger assemblies pass `standard` validation cleanly, while scaling quadratically down
+    // to `2.5e-12` (safely above `mechanical`'s `2e-12` floor) for mm-scale parts.
     let sliver_double_area: f32 =
-        ((diag as f64) * (diag as f64) * 1e-8).clamp(2.5e-12, 2e-9) as f32;
+        ((diag as f64) * (diag as f64) * 1e-6).clamp(2.5e-12, 2e-9) as f32;
     let sliver_cross_sq: f32 = sliver_double_area * sliver_double_area;
     // Strictly scale-bounded simplify tolerance (`<= 1e-5 * diag`, capped at 0.1mm) so
     // Manifold cleans sub-micron boolean slivers without ever collapsing real mm-scale CAD

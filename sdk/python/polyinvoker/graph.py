@@ -1484,6 +1484,14 @@ class Graph(_GraphBuilder):
     def node_names(self) -> list[str]:
         return list(self._nodes.keys())
 
+    @property
+    def output(self) -> OutputSpec | None:
+        return self._output
+
+    @property
+    def assertions(self) -> list[str]:
+        return list(self._output.assertions) if self._output is not None else []
+
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {}
         if self._params:

@@ -674,7 +674,7 @@ pub(crate) fn import_mesh_for_inspection(
     path: &Path,
     insp_opts: &InspectionOptions,
 ) -> Result<Geometry> {
-    if insp_opts.min_triangle_area.is_none() {
+    if insp_opts.profile == InspectionProfile::Auto && insp_opts.min_triangle_area.is_none() {
         Ok(import_mesh_file_auto_weld(path)?)
     } else {
         let weld_tol = import_weld_tolerance(insp_opts, None);
@@ -759,10 +759,28 @@ pub(crate) fn verify_exported_mesh_roundtrip(
     src_geo: &Geometry,
     src_report: &GeoReport,
     base_insp_opts: &InspectionOptions,
+    quantized: bool,
 ) -> Result<RoundtripVerification> {
     let mut rt_opts = base_insp_opts.clone();
     rt_opts.level = rt_opts.level.at_least(InspectionLevel::Fast);
-    let reimp = if base_insp_opts.min_triangle_area.is_none() {
+    let is_obj = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    let reimp = if !is_obj && !quantized {
+        // Unquantized `.glb`/`.gltf` exports preserve exact IEEE-754 `f32` vertex coordinates:
+        // weld strictly by bit-identical position so split normals/UVs re-unify cleanly without
+        // collapsing distinct sub-micron micro-CAD vertices.
+        polyinvoker_io::import_glb_file_with_options(
+            out_path,
+            &polyinvoker_io::GlbImportOptions {
+                exact_weld: true,
+                ..Default::default()
+            },
+        )
+    } else if base_insp_opts.profile == InspectionProfile::Auto
+        && base_insp_opts.min_triangle_area.is_none()
+    {
         import_mesh_file_auto_weld(out_path)
     } else {
         let weld_tol = match src_report
@@ -795,10 +813,6 @@ pub(crate) fn verify_exported_mesh_roundtrip(
         src_report.topology_health
     };
 
-    let is_obj = out_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
     let (expected_prims, protos_manifold, protos_watertight) =
         count_expected_exported_prims(src_geo, is_obj, 0, &rt_opts);
 
@@ -1467,6 +1481,7 @@ fn run() -> Result<ExitCode> {
                             &eval_out.geometry,
                             &eval_out.report,
                             &insp_opts,
+                            glb_opts.quantize_mesh,
                         )
                         .with_context(|| {
                             format!("--verify-export failed for '{}'", out_path.display())

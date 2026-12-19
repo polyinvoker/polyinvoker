@@ -25,8 +25,13 @@ pub struct GlbImportOptions {
     /// Seam welding tolerance in meters within each imported mesh node (`<= 0.0` disables welding).
     pub weld_distance: f32,
     /// When `true`, derives seam welding tolerance per mesh node from its world-space AABB diagonal
-    /// (`(diag * 2.5e-6).clamp(1e-7, 1e-5)`), preserving sub-millimeter details under `Auto` profile.
+    /// (`(diag * 5e-7).clamp(1e-8, 5e-7)`), preserving sub-millimeter details under `Auto` profile.
     pub auto_weld: bool,
+    /// When `true`, welds vertices strictly by bit-identical canonical `f32` world-space position
+    /// (`distance == 0.0`), taking precedence over `auto_weld` and `weld_distance`. Ideal for
+    /// lossless unquantized `.glb`/`.gltf` roundtrip verification so distinct micro-CAD vertices
+    /// are never collapsed while split-normal/UV seams re-unify cleanly.
+    pub exact_weld: bool,
     /// When non-empty, only nodes whose name starts with any prefix here are imported.
     pub node_prefixes: Vec<String>,
     /// Any node whose name starts with any prefix here is skipped.
@@ -42,6 +47,7 @@ impl Default for GlbImportOptions {
         Self {
             weld_distance: 1e-5,
             auto_weld: false,
+            exact_weld: false,
             node_prefixes: Vec::new(),
             exclude_prefixes: Vec::new(),
             material_filter: Vec::new(),
@@ -1474,6 +1480,7 @@ fn import_gltf_or_glb_bytes(
                 linear
             };
             let mut node_weld_grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+            let mut node_exact_weld: HashMap<(u32, u32, u32), u32> = HashMap::new();
             let mut node_auto_weld: Option<f32> = None;
 
             for prim in &mesh.primitives {
@@ -1593,7 +1600,9 @@ fn import_gltf_or_glb_bytes(
                     None => (0..raw_pos.len() as u32).collect(),
                 };
 
-                let weld_dist = if options.auto_weld {
+                let weld_dist = if options.exact_weld {
+                    0.0
+                } else if options.auto_weld {
                     *node_auto_weld.get_or_insert_with(|| {
                         let mut lo = Vec3::splat(f32::INFINITY);
                         let mut hi = Vec3::splat(f32::NEG_INFINITY);
@@ -1616,13 +1625,42 @@ fn import_gltf_or_glb_bytes(
                                      all_pos: &mut Vec<Vec3>,
                                      welded_flags: &mut Vec<bool>,
                                      remap: &mut [Option<u32>],
-                                     weld_grid: &mut HashMap<(i64, i64, i64), Vec<u32>>|
+                                     weld_grid: &mut HashMap<(i64, i64, i64), Vec<u32>>,
+                                     exact_map: &mut HashMap<(u32, u32, u32), u32>|
                  -> Result<u32, IoError> {
                     if let Some(pt) = remap[rv_idx] {
                         return Ok(pt);
                     }
                     let wp = world_positions[rv_idx];
-                    let pt_idx = if weld_dist > 0.0 {
+                    let pt_idx = if options.exact_weld {
+                        let canon = |v: f32| {
+                            if v == 0.0 {
+                                0.0f32.to_bits()
+                            } else {
+                                v.to_bits()
+                            }
+                        };
+                        let key = (canon(wp.x), canon(wp.y), canon(wp.z));
+                        if let Some(&existing) = exact_map.get(&key) {
+                            welded_flags[existing as usize] = true;
+                            existing
+                        } else {
+                            if all_pos.len().saturating_add(imported_markers.len())
+                                >= MAX_GLB_IMPORT_POINTS
+                            {
+                                return Err(IoError::GlbImport(format!(
+                                    "imported vertex count exceeds safety budget ({MAX_GLB_IMPORT_POINTS})"
+                                )));
+                            }
+                            let new_pt = u32::try_from(all_pos.len()).map_err(|_| {
+                                IoError::GlbImport("imported point count exceeds u32::MAX".into())
+                            })?;
+                            all_pos.push(wp);
+                            welded_flags.push(false);
+                            exact_map.insert(key, new_pt);
+                            new_pt
+                        }
+                    } else if weld_dist > 0.0 {
                         let dist = weld_dist.max(1e-8);
                         let dist_sq = (dist as f64) * (dist as f64);
                         let inv_cell = 1.0 / dist as f64;
@@ -1739,6 +1777,7 @@ fn import_gltf_or_glb_bytes(
                         &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
+                        &mut node_exact_weld,
                     )?;
                     let p1 = resolve_point(
                         r1,
@@ -1746,6 +1785,7 @@ fn import_gltf_or_glb_bytes(
                         &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
+                        &mut node_exact_weld,
                     )?;
                     let p2 = resolve_point(
                         r2,
@@ -1753,6 +1793,7 @@ fn import_gltf_or_glb_bytes(
                         &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
+                        &mut node_exact_weld,
                     )?;
                     if p0 == p1 || p1 == p2 || p2 == p0 {
                         continue; // Skip collapsed degenerate triangles after welding
@@ -1809,7 +1850,9 @@ fn import_gltf_or_glb_bytes(
     // or flush along a shared edge/face (4-face non-manifold edge). Use cyclic half-edge pairing
     // around non-manifold edges and split multi-fan vertices so each kissing shell stays a clean
     // 2-manifold while hard-edge seams within each shell remain watertight.
-    if (options.weld_distance > 0.0 || options.auto_weld) && !all_tris.is_empty() {
+    if (options.exact_weld || options.weld_distance > 0.0 || options.auto_weld)
+        && !all_tris.is_empty()
+    {
         crate::weld::resolve_non_manifold_tris(
             &mut all_positions,
             &mut all_tris,
@@ -2005,4 +2048,57 @@ fn import_gltf_or_glb_bytes(
     }
 
     Ok(geo)
+}
+
+#[cfg(test)]
+mod exact_weld_tests {
+    use super::*;
+    use crate::glb::to_glb_bytes;
+
+    #[test]
+    fn exact_weld_preserves_sub_micron_vertices_while_reunifying_split_normals() {
+        // Two wedges/slabs forming a 10cm watertight prism with a 2e-8m micro-step edge
+        // (`2e-8 < auto_weld = 5e-7 * 0.1 = 5e-8`): `exact_weld: true` must preserve every
+        // triangle bit-identically and reunify hard-edge split-normal vertices!
+        let pts = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.1, 0.0, 0.0),
+            Vec3::new(0.1, 0.0, 0.1),
+            Vec3::new(0.0, 0.0, 0.1),
+            Vec3::new(0.0, 0.02, 0.0),
+            Vec3::new(0.1, 0.02, 0.0),
+            Vec3::new(0.1, 0.02, 0.1),
+            Vec3::new(0.0, 0.02, 0.1),
+            // Micro-offset vertex 2e-8m from point 5 along +Y (would collapse under 5e-8 auto_weld!)
+            Vec3::new(0.1, 0.02 + 2e-8, 0.0),
+        ];
+        let tris: Vec<[u32; 3]> = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 8],
+            [1, 8, 5],
+            [5, 8, 6],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        let geo = Geometry::from_points_and_polygons(pts, &tris).unwrap();
+        let bytes = to_glb_bytes(&geo).unwrap();
+        let reimp = import_glb_bytes_with_options(
+            &bytes,
+            &GlbImportOptions {
+                exact_weld: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(reimp.prim_count(), tris.len());
+        assert_eq!(reimp.point_count(), 9);
+    }
 }

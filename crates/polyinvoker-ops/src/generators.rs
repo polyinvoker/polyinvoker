@@ -971,6 +971,7 @@ pub fn eval_import_glb(params: &ImportGlbParams) -> Result<Geometry, OpError> {
     let opts = polyinvoker_io::GlbImportOptions {
         weld_distance: params.weld_distance,
         auto_weld: false,
+        exact_weld: false,
         node_prefixes,
         exclude_prefixes,
         material_filter: params.material_filter.clone(),
