@@ -409,6 +409,10 @@ class PolyInvoker:
     def schema_operator(self, op: str) -> dict[str, Any]:
         return self._run_json(["schema", "operators", "--op", op, "--compact"])  # type: ignore[return-value]
 
+    def session(self, root: str | Path = ".") -> "McpClient":
+        """Create a persistent `McpClient` bound to this runner's resolved `polyi` binary."""
+        return McpClient(root=root, binary=self.binary)
+
 
 class McpClient:
     """Persistent stdio JSON-RPC client for `polyi mcp --root <DIR>` with in-memory DAG cache."""

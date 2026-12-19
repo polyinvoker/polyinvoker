@@ -246,6 +246,26 @@ class NodeRef:
             name=name,
         )
 
+    def align_ground(self, *, center_xz: bool = False, group: str | None = None, name: str | None = None) -> "NodeRef":
+        """Seat geometry on `Y = 0` (`align="ground"` or `"ground_center"`)."""
+        return self.transform(
+            align="ground_center" if center_xz else "ground",
+            group=group,
+            name=name,
+        )
+
+    def center_origin(self, *, xz_only: bool = False, group: str | None = None, name: str | None = None) -> "NodeRef":
+        """Center geometry around the origin (`align="center"` or `"center_xz"`)."""
+        return self.transform(
+            align="center_xz" if xz_only else "center",
+            group=group,
+            name=name,
+        )
+
+    def fix_winding(self, *, name: str | None = None, **params: Any) -> "NodeRef":
+        """Unify manifold winding outward and recompute normals (`normals(fix_winding=True)`)."""
+        return self.normals(fix_winding=True, name=name, **params)
+
     def tag_material(self, material: Any, *, group: str | None = None, name: str | None = None) -> "NodeRef":
         return self.attrib_create(
             domain="primitive",
@@ -282,6 +302,7 @@ class NodeRef:
         scale: Sequence[Any] | None = None,
         uniform_scale: Any = None,
         pivot: Sequence[Any] | None = None,
+        align: str | None = None,
         group: str | None = None,
         name: str | None = None,
     ) -> "NodeRef":
@@ -292,6 +313,7 @@ class NodeRef:
             scale=scale,
             uniform_scale=uniform_scale,
             pivot=pivot,
+            align=align,
             group=group,
             name=name,
         )
@@ -715,6 +737,7 @@ class _GraphBuilder:
         scale: Any = None,
         uniform_scale: Any = None,
         pivot: Any = None,
+        align: str | None = None,
         group: str | None = None,
         name: str | None = None,
     ) -> NodeRef:
@@ -727,6 +750,7 @@ class _GraphBuilder:
             scale=_vec_or_expr(scale),
             uniform_scale=uniform_scale,
             pivot=_vec_or_expr(pivot),
+            align=align,
             group=group,
         )
 

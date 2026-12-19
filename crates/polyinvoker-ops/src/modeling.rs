@@ -22,6 +22,20 @@ fn default_one() -> f32 {
     1.0
 }
 
+/// Automatic bounding-box alignment mode applied after TRS in `op = "transform"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformAlign {
+    /// Shift along Y so `bounds.min.y == 0.0` (clean grounding).
+    Ground,
+    /// Shift X, Y, Z so bounding-box center sits at `(0.0, 0.0, 0.0)`.
+    Center,
+    /// Shift X and Z so horizontal bounding-box center sits at `(0.0, *, 0.0)` while preserving Y.
+    CenterXz,
+    /// Center X and Z at `0.0` AND seat `bounds.min.y == 0.0`.
+    GroundCenter,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -37,6 +51,9 @@ pub struct TransformParams {
     pub pivot: [f32; 3],
     #[serde(default)]
     pub group: Option<String>,
+    /// Optional post-TRS bounding-box alignment (`ground`, `center`, `center_xz`, `ground_center`).
+    #[serde(default)]
+    pub align: Option<TransformAlign>,
 }
 
 impl Default for TransformParams {
@@ -48,6 +65,7 @@ impl Default for TransformParams {
             uniform_scale: 1.0,
             pivot: default_zero_3(),
             group: None,
+            align: None,
         }
     }
 }
@@ -296,6 +314,52 @@ pub fn eval_transform(input: &Geometry, params: &TransformParams) -> Result<Geom
             param: "scale/translate",
             reason: "transformed point positions overflowed to non-finite values".to_string(),
         });
+    }
+
+    if let Some(align) = params.align {
+        let bounds_pair: Option<(Vec3, Vec3)> = if let Some(mask) = pt_mask.as_deref() {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut any = false;
+            for (idx, &p) in out.positions().iter().enumerate() {
+                if mask[idx] && p.is_finite() {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    any = true;
+                }
+            }
+            any.then_some((lo, hi))
+        } else {
+            out.compute_bounds()
+                .filter(polyinvoker_geo::Aabb::is_finite)
+                .map(|b| (b.min_vec(), b.max_vec()))
+        };
+        if let Some((lo, hi)) = bounds_pair {
+            let center = (lo + hi) * 0.5;
+            let delta = match align {
+                TransformAlign::Ground => Vec3::new(0.0, -lo.y, 0.0),
+                TransformAlign::Center => -center,
+                TransformAlign::CenterXz => Vec3::new(-center.x, 0.0, -center.z),
+                TransformAlign::GroundCenter => Vec3::new(-center.x, -lo.y, -center.z),
+            };
+            if delta.is_finite() && delta.length_squared() > 0.0 {
+                apply_matrix_to_geometry(
+                    &mut out,
+                    Mat4::from_translation(delta),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                    pt_mask.as_deref(),
+                );
+                if out.positions().iter().any(|p| !p.is_finite()) {
+                    return Err(OpError::InvalidParam {
+                        op: "transform",
+                        param: "align",
+                        reason: "aligned point positions overflowed to non-finite values"
+                            .to_string(),
+                    });
+                }
+            }
+        }
     }
     Ok(out)
 }

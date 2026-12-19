@@ -688,3 +688,247 @@ fn parametric_curve_profiles_and_multistep_solid_extrude_are_watertight() {
         9 * 4 * 4
     );
 }
+
+#[test]
+fn transform_align_modes_seat_and_center_geometry_and_groups() {
+    let b = eval_box(&BoxParams {
+        size: [2.0, 1.0, 4.0],
+        center: [3.0, 2.5, -5.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+
+    // 1. `ground`: shifts only Y so min.y == 0, preserving X/Z center.
+    let grounded = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gb = grounded.compute_bounds().unwrap();
+    assert!((gb.min[1] - 0.0).abs() < 1e-5);
+    assert!((gb.max[1] - 1.0).abs() < 1e-5);
+    assert!((gb.centroid_vec().x - 3.0).abs() < 1e-5);
+    assert!((gb.centroid_vec().z - (-5.0)).abs() < 1e-5);
+
+    // 2. `center`: centers full AABB at (0, 0, 0).
+    let centered = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::Center),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cb = centered.compute_bounds().unwrap();
+    assert!(cb.centroid_vec().length() < 1e-5);
+
+    // 3. `center_xz`: centers X/Z while preserving Y bounds.
+    let cxz = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::CenterXz),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let xzb = cxz.compute_bounds().unwrap();
+    assert!(xzb.centroid_vec().x.abs() < 1e-5);
+    assert!(xzb.centroid_vec().z.abs() < 1e-5);
+    assert!((xzb.min[1] - 2.0).abs() < 1e-5);
+
+    // 4. `ground_center`: runs after rotate_deg, seating rotated box at Y=0 and centered in XZ.
+    let gc = eval_transform(
+        &b,
+        &TransformParams {
+            rotate_deg: [0.0, 0.0, 45.0],
+            align: Some(TransformAlign::GroundCenter),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gcb = gc.compute_bounds().unwrap();
+    assert!(gcb.min[1].abs() < 1e-5);
+    assert!(gcb.centroid_vec().x.abs() < 1e-5);
+    assert!(gcb.centroid_vec().z.abs() < 1e-5);
+
+    // 5. Group-scoped align only moves selected group points.
+    let b1 = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let b2 = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [4.0, 3.0, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let merged = eval_merge(&[&b1, &b2]).unwrap();
+    let grouped = eval_group_by_bounds(
+        &merged,
+        &GroupByBoundsParams {
+            group_name: "floating".to_string(),
+            domain: AttributeDomain::Point,
+            min: [3.0, 2.0, -1.0],
+            max: [5.0, 4.0, 1.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let aligned_grp = eval_transform(
+        &grouped,
+        &TransformParams {
+            group: Some("floating".to_string()),
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let agb = aligned_grp.compute_bounds().unwrap();
+    assert!(agb.min[1].abs() < 1e-5);
+    assert!((agb.max[1] - 1.0).abs() < 1e-5);
+
+    // 6. Empty geometry does not error or panic.
+    let empty = Geometry::new();
+    let empty_out = eval_transform(
+        &empty,
+        &TransformParams {
+            align: Some(TransformAlign::GroundCenter),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty_out.point_count(), 0);
+}
+
+#[test]
+fn normals_fix_winding_repairs_flipped_faces_inside_out_solids_sheets_and_nonmanifold() {
+    use polyinvoker_geo::Topology;
+    use std::sync::Arc;
+
+    // 1. Closed box with 1 flipped face -> consistent outward 2-manifold!
+    let mut one_flipped = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let s = one_flipped.topology.prim_offsets[0] as usize;
+    let e = one_flipped.topology.prim_offsets[1] as usize;
+    Arc::make_mut(&mut one_flipped.topology.vertex_to_point)[s..e].reverse();
+    let fixed = eval_normals(
+        &one_flipped,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&fixed, "single_flipped_box");
+    // Verify outward normals on top face (+Y).
+    let pos = fixed.positions();
+    let n_col = fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..fixed.prim_count() {
+        let pts = fixed.topology.prim_points(pi);
+        let centroid: Vec3 = pts.iter().map(|&p| pos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = fixed.topology.prim_offsets[pi] as usize;
+        assert!(
+            n_col[vs].dot(expected_out) > 0.0,
+            "face {pi} normal {:?} points inward relative to {:?}",
+            n_col[vs],
+            expected_out
+        );
+    }
+
+    // 2. Completely inside-out box -> flipped outward by signed volume test!
+    let inside_out = eval_normals(
+        &fixed,
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let repaired = eval_normals(
+        &inside_out,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&repaired, "inside_out_box_repaired");
+    let rpos = repaired.positions();
+    let rn = repaired
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..repaired.prim_count() {
+        let pts = repaired.topology.prim_points(pi);
+        let centroid: Vec3 = pts.iter().map(|&p| rpos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = repaired.topology.prim_offsets[pi] as usize;
+        assert!(rn[vs].dot(expected_out) > 0.0);
+    }
+
+    // 3. Open 2x2 quad grid with 1 flipped quad -> unified to majority (+Y) without flipping the whole sheet!
+    let mut sheet = eval_grid(&GridParams {
+        size: [2.0, 2.0],
+        rows: 3,
+        cols: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let s0 = sheet.topology.prim_offsets[0] as usize;
+    let e0 = sheet.topology.prim_offsets[1] as usize;
+    Arc::make_mut(&mut sheet.topology.vertex_to_point)[s0..e0].reverse();
+    let fixed_sheet = eval_normals(
+        &sheet,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sn = fixed_sheet
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for n in sn {
+        assert!(n.y > 0.99, "expected all sheet normals +Y, got {n:?}");
+    }
+
+    // 4. Non-manifold T-junction (3 triangles sharing edge (0, 1)) does not panic and preserves vertex count.
+    let nm = Geometry::from_raw(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.5, 1.0, 0.0),
+            Vec3::new(0.5, -1.0, 0.0),
+            Vec3::new(0.5, 0.0, 1.0),
+        ],
+        Topology::from_polygons(&[[0u32, 1, 2], [1, 0, 3], [0, 1, 4]]),
+    )
+    .unwrap();
+    let nm_fixed = eval_normals(
+        &nm,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nm_fixed.prim_count(), 3);
+    nm_fixed.validate().unwrap();
+}

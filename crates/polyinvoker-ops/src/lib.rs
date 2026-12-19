@@ -66,8 +66,8 @@ pub use crate::loft_thicken::{
 };
 pub use crate::modeling::{
     BlastParams, DuplicateParams, FuseParams, GroupByBoundsParams, GroupCombineMode,
-    GroupCombineParams, MergeParams, TransformParams, TriangulateParams, eval_blast,
-    eval_duplicate, eval_fuse, eval_group_by_bounds, eval_group_combine, eval_merge,
+    GroupCombineParams, MergeParams, TransformAlign, TransformParams, TriangulateParams,
+    eval_blast, eval_duplicate, eval_fuse, eval_group_by_bounds, eval_group_combine, eval_merge,
     eval_transform, eval_triangulate,
 };
 pub use crate::noise_measure::{

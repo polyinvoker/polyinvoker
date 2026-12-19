@@ -101,6 +101,7 @@ When close-up sculptural or industrial showcase quality is requested (tag `@mate
 - **`revolve` (`lathe`)**: Author profiles in `XY` (`x >= 0`); partial `angle_deg` sweeps **`+X` around `+Y` into `-Z`**. Pass `thickness > 0` on open profiles for 1-node hollow vessels, or pipe open revolved canopies into `thicken(even_thickness = true)`.
 - **2-input `sweep`**: Maps profile `+X` **inward on CCW** closed horizontal paths and **outward on CW** paths. Single-input circular sweep uses `radius`, `sides`, `caps`.
 - **CSG hygiene**: Always `bevel` clean primitives *before* `boolean(union/subtract)` rather than beveling post-CSG triangles; never blindly `fuse` after Manifold `boolean`/`clip`.
+- **Fast seating & winding repair**: Use `transform(align = "ground" | "center" | "center_xz" | "ground_center")` (Python SDK `.align_ground()` / `.center_origin()`) to seat or center imported/merged assets without manual bounding-box math, and `normals(fix_winding = true)` (Python SDK `.fix_winding()`) to unify inconsistent or inverted triangle winding outward on external meshes before export/validation.
 - **Exact field names**: `duplicate.radial_axis` and `uv_project.axis` take `[f32; 3]` (e.g. `[0.0, 1.0, 0.0]`, not `"y"`); `fuse` uses `distance`; `resample` uses `segment_length`; `attrib_expr` constructs sub-vectors as `vec3(@Cd.x, @Cd.y, @Cd.z)` (no `.xyz` swizzle).
 
 ---
@@ -110,7 +111,7 @@ When close-up sculptural or industrial showcase quality is requested (tag `@mate
 ### Preferred for Complex / Parametric Assets: Zero-Dependency Python Graph Builder SDK (`sdk/python/`)
 When building multi-part mechanical, modular, or parametric assemblies (especially `> 12` nodes or repeated bolt/flange/linkage patterns), author a concise Python script using `polyinvoker` (`Graph`, `Subgraph`, `Inspection`, `McpClient`, `PolyInvoker`) instead of hand-writing verbose raw TOML.
 
-**IMPORTANT PERFORMANCE RULE**: Whenever inspecting multiple intermediate nodes, iterating edits, or testing parameter sweeps, ALWAYS use a single persistent `with McpClient(root=".") as mcp:` session (sub-millisecond in-memory DAG & `GeoReport` cache) rather than calling cold `PolyInvoker.eval`/`inspect` inside a Python loop!
+**IMPORTANT PERFORMANCE RULE**: Whenever inspecting multiple intermediate nodes, iterating edits, or testing parameter sweeps, ALWAYS use a single persistent `with McpClient(root=".") as mcp:` (or `with polyi.session(root=".") as mcp:`) session (sub-millisecond in-memory DAG & `GeoReport` cache) rather than calling cold `PolyInvoker.eval`/`inspect` inside a Python loop!
 
 ```python
 from polyinvoker import (

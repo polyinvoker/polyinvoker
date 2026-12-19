@@ -56,6 +56,9 @@ pub struct NormalsParams {
     /// Reverse polygon vertex winding (and polyline point order) and flip resulting normals.
     #[serde(default)]
     pub reverse: bool,
+    /// Repair inconsistent or inverted polygon winding per connected component (orients closed shells outward via signed volume).
+    #[serde(default)]
+    pub fix_winding: bool,
 }
 
 impl Default for NormalsParams {
@@ -67,6 +70,7 @@ impl Default for NormalsParams {
             hard_group: None,
             group: None,
             reverse: false,
+            fix_winding: false,
         }
     }
 }
@@ -256,6 +260,148 @@ fn reverse_selected_primitives(
     Ok(out)
 }
 
+fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<Geometry, OpError> {
+    let prim_count = geo.prim_count();
+    let mut is_target_poly = vec![false; prim_count];
+    let mut edge_inc: HashMap<(u32, u32), Vec<(usize, bool)>> = HashMap::new();
+    let mut any_poly = false;
+
+    for p_idx in 0..prim_count {
+        if geo.topology.prim_kind(p_idx) != PrimKind::Polygon {
+            continue;
+        }
+        if sel_mask.is_some_and(|m| !m[p_idx]) {
+            continue;
+        }
+        let pts = geo.topology.prim_points(p_idx);
+        if pts.len() < 3 {
+            continue;
+        }
+        is_target_poly[p_idx] = true;
+        any_poly = true;
+        for i in 0..pts.len() {
+            let u = pts[i];
+            let v = pts[(i + 1) % pts.len()];
+            if u == v {
+                continue;
+            }
+            let (ekey, is_fwd) = if u < v {
+                ((u, v), true)
+            } else {
+                ((v, u), false)
+            };
+            edge_inc.entry(ekey).or_default().push((p_idx, is_fwd));
+        }
+    }
+    if !any_poly {
+        return Ok(geo.clone());
+    }
+
+    // Build manifold 2-face adjacency list (ignoring non-manifold >2-face edges for safety).
+    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); prim_count];
+    for inc in edge_inc.values() {
+        if inc.len() == 2 && inc[0].0 != inc[1].0 {
+            let (f0, d0) = inc[0];
+            let (f1, d1) = inc[1];
+            // Adjacent faces are consistently oriented iff their shared edge runs in opposite directions.
+            let same_dir = d0 == d1;
+            adj[f0].push((f1, same_dir));
+            adj[f1].push((f0, same_dir));
+        }
+    }
+
+    let positions = geo.positions();
+    let mut visited = vec![false; prim_count];
+    let mut flip = vec![false; prim_count];
+    let mut queue = std::collections::VecDeque::new();
+    let mut comp_faces = Vec::new();
+
+    for seed in 0..prim_count {
+        if !is_target_poly[seed] || visited[seed] {
+            continue;
+        }
+        visited[seed] = true;
+        flip[seed] = false;
+        queue.clear();
+        comp_faces.clear();
+        queue.push_back(seed);
+
+        while let Some(cur) = queue.pop_front() {
+            comp_faces.push(cur);
+            for &(nbr, same_dir) in &adj[cur] {
+                if !visited[nbr] {
+                    visited[nbr] = true;
+                    flip[nbr] = flip[cur] ^ same_dir;
+                    queue.push_back(nbr);
+                }
+            }
+        }
+
+        // Check whether this component is closed and consistently 2-manifold after `flip`.
+        let mut is_closed_consistent = true;
+        'closed_check: for &fi in &comp_faces {
+            let pts = geo.topology.prim_points(fi);
+            for i in 0..pts.len() {
+                let u = pts[i];
+                let v = pts[(i + 1) % pts.len()];
+                if u == v {
+                    continue;
+                }
+                let ekey = sorted_edge(u, v);
+                let Some(inc) = edge_inc.get(&ekey) else {
+                    is_closed_consistent = false;
+                    break 'closed_check;
+                };
+                if inc.len() != 2 || inc[0].0 == inc[1].0 {
+                    is_closed_consistent = false;
+                    break 'closed_check;
+                }
+                let (f0, d0) = inc[0];
+                let (f1, d1) = inc[1];
+                if (d0 ^ flip[f0]) == (d1 ^ flip[f1]) {
+                    is_closed_consistent = false;
+                    break 'closed_check;
+                }
+            }
+        }
+
+        if is_closed_consistent {
+            let seed_pts = geo.topology.prim_points(seed);
+            let origin = positions[seed_pts[0] as usize].as_dvec3();
+            let mut vol6 = 0.0f64;
+            for &fi in &comp_faces {
+                let pts = geo.topology.prim_points(fi);
+                let a = positions[pts[0] as usize].as_dvec3() - origin;
+                let sign = if flip[fi] { -1.0 } else { 1.0 };
+                for k in 1..(pts.len() - 1) {
+                    let b = positions[pts[k] as usize].as_dvec3() - origin;
+                    let c = positions[pts[k + 1] as usize].as_dvec3() - origin;
+                    vol6 += sign * a.dot(b.cross(c));
+                }
+            }
+            if vol6.is_finite() && vol6 < -1e-17 {
+                for &fi in &comp_faces {
+                    flip[fi] = !flip[fi];
+                }
+            }
+        } else {
+            // For open sheets, preserve the majority input orientation so only minority flipped faces reverse.
+            let flipped_cnt = comp_faces.iter().filter(|&&fi| flip[fi]).count();
+            if flipped_cnt * 2 > comp_faces.len() {
+                for &fi in &comp_faces {
+                    flip[fi] = !flip[fi];
+                }
+            }
+        }
+    }
+
+    if flip.iter().any(|&f| f) {
+        reverse_selected_primitives(geo, Some(&flip))
+    } else {
+        Ok(geo.clone())
+    }
+}
+
 /// Evaluates `op = "normals"` (`autosmooth` / `facet` / `cusp_normals`).
 pub fn eval_normals(input: &Geometry, params: &NormalsParams) -> Result<Geometry, OpError> {
     let crease_deg = crate::limits::EvalLimits::require_range_f32(
@@ -274,10 +420,15 @@ pub fn eval_normals(input: &Geometry, params: &NormalsParams) -> Result<Geometry
     )?;
 
     let prim_sel = resolve_prim_selection(input, params.group.as_deref())?;
-    let mut work = if params.reverse {
-        reverse_selected_primitives(input, prim_sel.as_deref())?
+    let wound = if params.fix_winding {
+        fix_consistent_winding(input, prim_sel.as_deref())?
     } else {
         input.clone()
+    };
+    let mut work = if params.reverse {
+        reverse_selected_primitives(&wound, prim_sel.as_deref())?
+    } else {
+        wound
     };
 
     let hard_edges = resolve_hard_edges(&work, params.hard_group.as_deref())?;

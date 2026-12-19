@@ -456,6 +456,40 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 self.assertEqual(rs_inline.get("mime_type"), "image/png")
                 mcp.close_session()
 
+    def test_v04_align_fix_winding_and_session_helpers(self) -> None:
+        g = Graph(inspection=Inspection(profile="mechanical"))
+        raw = g.box([0.10, 0.08, 0.06], center=[0.30, 0.25, -0.40], name="raw")
+        seated = raw.align_ground(center_xz=True, name="seated")
+        # Intentionally invert winding, then repair via fluent `.fix_winding()`
+        inverted = seated.normals(reverse=True, name="inverted")
+        repaired = inverted.fix_winding(name="repaired")
+        g.set_output(repaired, assertions=[*default_solid_assertions(), assert_grounded(0.0002)])
+
+        # Unit check on emitted IR fields
+        nodes = g.to_dict()["nodes"]
+        self.assertEqual(nodes["seated"]["align"], "ground_center")
+        self.assertTrue(nodes["repaired"]["fix_winding"])
+        centered = raw.center_origin(name="centered")
+        self.assertEqual(g.to_dict()["nodes"]["centered"]["align"], "center")
+        self.assertIsNotNone(centered)
+
+        # End-to-end via `PolyInvoker.session(root=...)`
+        with tempfile.TemporaryDirectory(prefix="polyi_sdk_v04_") as tmp:
+            with self.polyi.session(root=tmp) as mcp:
+                res = mcp.eval_graph(g, compact_report=True)
+                rep = res["report"]
+                self.assertTrue(rep["assertions_passed"], json.dumps(rep, indent=2))
+                self.assertTrue(rep["topology_health"]["is_manifold"])
+                self.assertTrue(rep["topology_health"]["is_watertight"])
+                self.assertAlmostEqual(rep["bounds"]["min"][1], 0.0, places=4)
+                cx = 0.5 * (rep["bounds"]["min"][0] + rep["bounds"]["max"][0])
+                cz = 0.5 * (rep["bounds"]["min"][2] + rep["bounds"]["max"][2])
+                self.assertAlmostEqual(cx, 0.0, places=4)
+                self.assertAlmostEqual(cz, 0.0, places=4)
+                val = mcp.validate_asset(inspection_profile="mechanical", strict=True)
+                self.assertTrue(val["strict_passed"], json.dumps(val, indent=2))
+                mcp.close_session()
+
 
 if __name__ == "__main__":
     unittest.main()

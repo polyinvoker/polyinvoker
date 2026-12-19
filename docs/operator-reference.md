@@ -27,7 +27,7 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `transform` | — | CoW TRS & normal transform (supports `group` point mask & `@orient`) | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group` |
+| `transform` | — | CoW TRS, auto-alignment (`ground`, `center`, `center_xz`, `ground_center`), & normal transform (supports `group` point mask & `@orient`) | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group`, `align` |
 | `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults & unioning prototypes | *(none)* |
 | `duplicate` | `array` | Linear, **fitted** (`total_translate`), **radial** (`radial_total_deg`), or spiral array writing `@copynum` & `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
 | `triangulate` | — | Fan-triangulates n-gon polygons while preserving all attributes & groups | *(none)* |
@@ -35,7 +35,7 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `blast` | `delete`, `filter` | Deletes or isolates (`keep_selected`) elements with full attribute/group/topology compaction | `group`, `expr`, `domain`, `keep_selected`, `remove_unused_points` |
 | `extrude` | — | Watertight polygon shell or closed-polyline solid prism extrusion with multi-step molding `steps = [[inset, distance], ...]`, `extrude_front` & `extrude_side` groups, and per-face/point field modulation | `group`, `mode`, `distance`, `distance_attrib`, `inset`, `inset_attrib`, `divisions`, `direction`, `individual_faces`, `steps` |
 | `subdivide` | — | Linear or Catmull-Clark quad surface subdivision with OpenSubdiv semi-sharp creases (`crease_angle_deg`, `crease_weight`, `crease_group`, `crease_attrib`) | `mode`, `iterations`, `crease_boundaries`, `crease_angle_deg`, `crease_weight`, `crease_group`, `crease_attrib` |
-| `normals` | `autosmooth`, `facet`, `cusp_normals` | Face-Weighted (FWN `area^weight_power`), angle-weighted, smooth, or flat `@N` recomputation with dihedral creases, `hard_group` seams, and winding `reverse` | `mode`, `crease_angle_deg`, `weight_power`, `hard_group`, `group`, `reverse` |
+| `normals` | `autosmooth`, `facet`, `cusp_normals` | Face-Weighted (FWN `area^weight_power`), angle-weighted, smooth, or flat `@N` recomputation with dihedral creases, `hard_group` seams, `fix_winding` outward repair, and winding `reverse` | `mode`, `crease_angle_deg`, `weight_power`, `hard_group`, `group`, `reverse`, `fix_winding` |
 | `deform` | `spatial_deform`, `curve_deform`, `spline_deform` | Spatial nonlinear `bend`, `twist`, `taper` (with classical `entasis`), `bulge`, `shear`, or 2-input Bishop-frame `curve` spline-wrap transporting `@N` & instances | `mode`, `axis`, `up_axis`, `origin`, `span`, `angle_deg`, `curve_twist_deg`, `scale_start`, `scale_end`, `taper_profile`, `entasis`, `factor`, `stretch_to_fit`, `curve_offset`, `group` |
 | `mirror` | `symmetry` | Symmetry-plane half-space slicing, outward-CCW winding reflection, and centerline seam welding into a watertight manifold (`mirrored_prims`, `mirror_seam`) | `axis`, `origin`, `normal`, `keep_positive`, `clip_plane`, `merge_original`, `weld_seam`, `tolerance` |
 | `group_by_bounds` | `select_by_bounds`, `select_box` | Spatial AABB selection group (`point`, `vertex`, `primitive`) | `group_name`, `domain`, `min`, `max`, `invert` |
