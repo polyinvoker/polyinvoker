@@ -43,7 +43,7 @@ from .graph import (
 )
 from .toml_writer import dumps_graph_toml
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 __all__ = [
     "EvalExpr",

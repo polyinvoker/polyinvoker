@@ -468,7 +468,7 @@ class McpClient:
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "polyinvoker-python-sdk", "version": "0.2.1"},
+                    "clientInfo": {"name": "polyinvoker-python-sdk", "version": "0.3.0"},
                 },
             )
             self._notify("notifications/initialized", {})
