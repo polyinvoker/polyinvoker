@@ -22,12 +22,15 @@ TURN_SCHEMA = {
 
 
 def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
+    # Keep quality-gate instructions 100% identical across ALL arms so B vs E isolates the
+    # Spatial Inspector tool without confounding differences in mandatory-fix prompt wording.
     common_isolation = (
         f"CRITICAL SANDBOX ISOLATION RULE:\n"
         f"- Your exclusive working directory is `{sdir}`.\n"
         f"- Do NOT read, search, or access `{REPO_ROOT}` or any path outside `{sdir}` under any circumstances.\n"
         f"- Coordinate convention: Right-handed Y-up meters (+Y up, +Z front, -Z rear, +X right, ground at Y = 0.0).\n"
         f"- Pure white-model geometry benchmark: 100% of visual quality is judged under monochrome matte warm-plaster Clay lighting across 6 views (`F, B, T, L, R, ISO`) and normal diagnostics. Focus purely on 3D form, silhouette, crisp chamfers, proportions, watertight manifold topology, exact grounding, and zero floating/interpenetrating parts.\n"
+        f"- Mandatory QA bar (all arms): Before calling `finish`, use your available sandbox tools and verification checks to confirm `turn_N.glb` is watertight, manifold, grounded at Y = 0.0, with zero floating components and zero interpenetrating parts, and fix ALL errors and warnings you detect.\n"
         f"- Keep scripts clean, modular, and deterministic; finish each turn promptly once your deliverable is verified.\n"
     )
 
@@ -37,7 +40,7 @@ def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
             f"\nPARAMETRIC SWEEP CLI CONTRACT:\n"
             f"- Your script `{sdir}/model_turn_N.py` MUST support CLI flags:\n"
             f"  `--out <output.glb> --arm_reach <float> --lift_y <float> --tilt_deg <float>` via `argparse`\n"
-            f"  (with defaults `0.42`, `0.36`, `0.0`), so automated sweep evaluation can generate variants!\n"
+            f"  (with defaults `0.42`, `0.36`, `0.0`), so automated sweep evaluation can generate and kinematically verify variants!\n"
         )
 
     if arm == "arm_b_py_trimesh":
@@ -46,12 +49,12 @@ def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
             + f"\nMODELING ENVIRONMENT (Python + Trimesh / Manifold3D / Shapely + Universal Skill):\n"
             + f"1. FIRST read `{sdir}/SKILL_3D.md` using `read_file`.\n"
             + f"2. Write clean procedural Python 3 modeling scripts inside `{sdir}` (`model_turn_1.py`, `model_turn_2.py`, `model_turn_3.py`) "
-            + f"and execute them using `{sdir}/py3d model_turn_N.py` (which provides `numpy`, `trimesh`, `manifold3d`, `shapely`, `scipy`, `mapbox_earcut`).\n"
+            + f"and execute them using `{sdir}/py3d model_turn_N.py` (provides `numpy`, `trimesh`, `manifold3d`, `shapely`, `scipy`, `mapbox_earcut`).\n"
             + f"3. Export binary glTF deliverables to `{sdir}/turn_1.glb`, `{sdir}/turn_2.glb`, `{sdir}/turn_3.glb`.\n"
             + f"4. Render a 6-view Clay preview PNG and check basic counts/bounds via:\n"
             + f"   `{sdir}/preview_mesh {sdir}/turn_N.glb {sdir}/preview_tN.png`\n"
             + f"   and visually inspect `{sdir}/preview_tN.png` with `read_file`.\n"
-            + f"5. Verify `{sdir}/turn_N.glb` exists and is non-empty before calling `finish`."
+            + f"5. Verify `{sdir}/turn_N.glb` exists, is non-empty, and satisfies the mandatory QA bar before calling `finish`."
             + param_cli_note
         )
 
@@ -60,14 +63,14 @@ def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
         return (
             common_isolation
             + f"\nMODELING ENVIRONMENT (Python + Trimesh / Manifold3D / Shapely + Spatial Inspector):\n"
-            + f"1. FIRST read BOTH `{sdir}/SKILL_3D.md` and `{sdir}/SPATIAL_INSPECTOR.md` using `read_file`.\n"
+            + f"1. FIRST read `{sdir}/SKILL_3D.md` and `{sdir}/SPATIAL_INSPECTOR.md` using `read_file`.\n"
             + f"2. Write clean procedural Python 3 modeling scripts inside `{sdir}` (`model_turn_1.py`, `model_turn_2.py`, `model_turn_3.py`) "
             + f"and execute them using `{sdir}/py3d model_turn_N.py` (provides `numpy`, `trimesh`, `manifold3d`, `shapely`, `scipy`, `mapbox_earcut`).\n"
             + f"3. Export binary glTF deliverables to `{sdir}/turn_1.glb`, `{sdir}/turn_2.glb`, `{sdir}/turn_3.glb`.\n"
-            + f"4. Run Spatial Inspector QA on inputs and outputs via:\n"
+            + f"4. Render a 6-view Clay preview PNG via `{sdir}/preview_mesh {sdir}/turn_N.glb {sdir}/preview_tN.png`, and inspect geometry quality via:\n"
             + f"   `{sdir}/validate_asset {sdir}/turn_N.glb --profile {prof} --detect-intersections --strict --auto-focus {sdir}/anomaly_tN.png`\n"
-            + f"   and render 6-view Clay sheets via `{sdir}/preview_mesh {sdir}/turn_N.glb {sdir}/preview_tN.png` (inspect both PNGs with `read_file`).\n"
-            + f"5. Fix ALL reported errors and warnings so `strict_passed == true` before calling `finish`."
+            + f"   (inspect generated PNGs with `read_file`).\n"
+            + f"5. Verify `{sdir}/turn_N.glb` exists, is non-empty, and satisfies the mandatory QA bar before calling `finish`."
             + param_cli_note
         )
 
@@ -78,10 +81,10 @@ def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
         + f"\nMODELING ENVIRONMENT (PolyInvoker Python Graph Builder SDK + Spatial Inspector + MCP):\n"
         + f"1. FIRST read `{sdir}/SKILL.md` and `{sdir}/SDK_README.md` using `read_file`.\n"
         + f"2. Author concise, parametric Python scripts inside `{sdir}` (`model_turn_1.py`, `model_turn_2.py`, `model_turn_3.py`) "
-        + f"using the pure-Python `polyinvoker` package already installed in `{sdir}/polyinvoker/` (`Graph`, `Subgraph`, `Inspection`, `PolyInvoker`, `McpClient`, `default_solid_assertions`, `assert_no_floating`, `assert_no_intersections`).\n"
+        + f"using the pure-Python `polyinvoker` package already installed in `{sdir}/polyinvoker/` (`Graph`, `Subgraph`, `Inspection`, `PolyInvoker`, `McpClient`, `default_solid_assertions`, `assert_grounded`, `assert_no_floating`, `assert_no_intersections`).\n"
         + f"3. Run your scripts via `{sdir}/py_sdk model_turn_N.py` (sets `PYTHONPATH` and `POLYINVOKER_BIN` automatically).\n"
         + f"4. Prefer a single persistent `with McpClient(root='.') as mcp:` session for iterative inspection, parameter sweeps (`mcp.verify_sweeps(...)`), and strict validation (`mcp.validate_asset(inspection_profile='{prof}', detect_intersections=True, strict=True, auto_focus_path='anomaly_tN.png', overwrite=True)`) so the in-memory DAG cache stays warm instead of spawning repeated cold `polyi` subprocesses.\n"
-        + f"5. Save BOTH `{sdir}/turn_N.glb` (with `verify_roundtrip=True` / `verify_export=True`) AND `{sdir}/turn_N.toml` (`g.save('turn_N.toml')`), and inspect your rendered `orbit6` PNG via `read_file` before calling `finish`.\n"
+        + f"5. Save BOTH `{sdir}/turn_N.glb` (with `verify_roundtrip=True` / `verify_export=True`) AND `{sdir}/turn_N.toml` (`g.save('turn_N.toml')`), inspect your rendered `orbit6` PNG via `read_file`, and satisfy the mandatory QA bar before calling `finish`.\n"
         + f"6. For external `.glb` inspection/repair, you can inspect/validate `input_broken.glb` via `mcp.validate_asset(path='input_broken.glb', inspection_profile='{prof}', detect_intersections=True, strict=True)` / `PolyInvoker().inspect('input_broken.glb', sample=5)` and either repair or cleanly reconstruct its exact parametric geometry in `Graph`."
         + param_cli_note
     )

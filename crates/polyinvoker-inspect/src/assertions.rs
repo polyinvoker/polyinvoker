@@ -258,6 +258,9 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
         "intersecting_pairs" | "topology_health.intersecting_pairs" => {
             Ok(Val::Num(report.topology_health.intersecting_pairs as f64))
         }
+        "intersections_truncated" | "topology_health.intersections_truncated" => {
+            Ok(Val::Bool(report.topology_health.intersections_truncated))
+        }
         "degenerate_faces" | "topology_health.degenerate_faces" => {
             Ok(Val::Num(report.topology_health.degenerate_faces as f64))
         }

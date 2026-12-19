@@ -149,7 +149,10 @@ pub fn effective_options_for_assertions(
                 "floating_components" | "topology_health.floating_components" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
                 }
-                "intersecting_pairs" | "topology_health.intersecting_pairs" => {
+                "intersecting_pairs"
+                | "topology_health.intersecting_pairs"
+                | "intersections_truncated"
+                | "topology_health.intersections_truncated" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
                     effective.detect_intersections = true;
                 }
@@ -387,6 +390,8 @@ pub struct TopologyHealth {
     pub floating_components: usize,
     #[serde(default)]
     pub intersecting_pairs: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub intersections_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -913,7 +918,7 @@ fn aabb_contains(outer: &Aabb, inner: &Aabb, eps: f32) -> bool {
 fn detect_component_intersections(
     comps: &[CompGeometry],
     resolved: ResolvedInspectionOptions,
-) -> Vec<IntersectingPairReport> {
+) -> (Vec<IntersectingPairReport>, bool) {
     const MAX_INTERSECTING_PAIRS: usize = 64;
     const MAX_HITS_PER_EDGE: usize = 16;
     let ov_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
@@ -1138,6 +1143,9 @@ fn detect_component_intersections(
             }
 
             if hit_count > 0 && hit_min.is_finite() && hit_max.is_finite() {
+                if pairs.len() >= MAX_INTERSECTING_PAIRS {
+                    return (pairs, true);
+                }
                 let ib = BoundsReport {
                     min: hit_min.to_array(),
                     max: hit_max.to_array(),
@@ -1152,13 +1160,10 @@ fn detect_component_intersections(
                     intersection_bounds: ib,
                     suggested_focus_bounds: focus,
                 });
-                if pairs.len() >= MAX_INTERSECTING_PAIRS {
-                    return pairs;
-                }
             }
         }
     }
-    pairs
+    (pairs, false)
 }
 
 fn detect_floating_and_intersections(
@@ -1168,12 +1173,16 @@ fn detect_floating_and_intersections(
     resolved: ResolvedInspectionOptions,
     run_floating: bool,
     run_intersections: bool,
-) -> (Vec<FloatingComponentReport>, Vec<IntersectingPairReport>) {
+) -> (
+    Vec<FloatingComponentReport>,
+    Vec<IntersectingPairReport>,
+    bool,
+) {
     if !(2..=2048).contains(&comp_count)
         || geo.has_nan_or_inf()
         || (!run_floating && !run_intersections)
     {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), false);
     }
 
     let positions = geo.positions();
@@ -1292,13 +1301,13 @@ fn detect_floating_and_intersections(
         });
     }
 
-    let intersecting_pairs = if run_intersections {
+    let (intersecting_pairs, intersections_truncated) = if run_intersections {
         detect_component_intersections(&comps, resolved)
     } else {
-        Vec::new()
+        (Vec::new(), false)
     };
     if !run_floating {
-        return (Vec::new(), intersecting_pairs);
+        return (Vec::new(), intersecting_pairs, intersections_truncated);
     }
 
     let contact_tol = resolved.contact_tolerance.max(0.0);
@@ -1328,7 +1337,7 @@ fn detect_floating_and_intersections(
         cluster_members.entry(root).or_default().push(i);
     }
     if cluster_members.len() <= 1 {
-        return (Vec::new(), intersecting_pairs);
+        return (Vec::new(), intersecting_pairs, intersections_truncated);
     }
 
     let overall_min_y = comps
@@ -1365,7 +1374,7 @@ fn detect_floating_and_intersections(
                 (a_grounded, a_prims, a_pts).cmp(&(b_grounded, b_prims, b_pts))
             })
     else {
-        return (Vec::new(), intersecting_pairs);
+        return (Vec::new(), intersecting_pairs, intersections_truncated);
     };
 
     let main_set = &cluster_members[&main_root];
@@ -1411,7 +1420,7 @@ fn detect_floating_and_intersections(
         });
     }
 
-    (floating, intersecting_pairs)
+    (floating, intersecting_pairs, intersections_truncated)
 }
 
 pub fn analyze_topology_health_with_details(
@@ -1647,18 +1656,19 @@ fn analyze_topology_health_resolved(
     });
 
     let run_floating = resolved.level != InspectionLevel::Fast;
-    let (floating_details, intersecting_pairs) = if run_floating || resolved.detect_intersections {
-        detect_floating_and_intersections(
-            geo,
-            &pt_comp_id,
-            connected_components,
-            resolved,
-            run_floating,
-            resolved.detect_intersections,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (floating_details, intersecting_pairs, intersections_truncated) =
+        if run_floating || resolved.detect_intersections {
+            detect_floating_and_intersections(
+                geo,
+                &pt_comp_id,
+                connected_components,
+                resolved,
+                run_floating,
+                resolved.detect_intersections,
+            )
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
 
     let is_manifold = polygon_count > 0
         && !has_nan
@@ -1678,6 +1688,7 @@ fn analyze_topology_health_resolved(
         boundary_edges,
         floating_components: floating_details.len(),
         intersecting_pairs: intersecting_pairs.len(),
+        intersections_truncated,
     };
     (
         health,
@@ -2922,6 +2933,23 @@ pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
             suggested_focus_bounds: Some(p.suggested_focus_bounds),
         });
     }
+    if h.intersections_truncated {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "intersections_truncated".to_string(),
+            message: format!(
+                "more than {} intersecting component pairs exist (report truncated at cap)",
+                h.intersecting_pairs
+            ),
+            suggestion: "Resolve the reported component intersections and re-validate to inspect remaining pairs."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
     if h.boundary_edges > 0 {
         warnings.push(ValidationIssue {
             severity: ValidationSeverity::Warning,
@@ -3165,6 +3193,7 @@ pub fn inspect_geometry_with_options(
                 boundary_edges: 0,
                 floating_components: 0,
                 intersecting_pairs: 0,
+                intersections_truncated: false,
             };
             (
                 health,
@@ -4778,5 +4807,45 @@ mod tests {
         assert!(assertions::eval_single_assertion(&rep_math, "1 / 0 == 0").is_err());
         assert!(assertions::eval_single_assertion(&rep_math, "bogus(1) == 1").is_err());
         assert!(assertions::eval_single_assertion(&rep_math, "sqrt(-1) == 0").is_err());
+
+        // 8. Regression PR#2 P1: Intersection detection reports explicit `intersections_truncated: true`
+        //    when intersecting component pairs exceed `MAX_INTERSECTING_PAIRS` (64), and omits it when <= 64.
+        assert!(!rep_ov.topology_health.intersections_truncated);
+
+        let mut many_pts = Vec::new();
+        let mut many_polys: Vec<Vec<u32>> = Vec::new();
+        for idx in 0..15usize {
+            let off = Vec3::new(idx as f32 * 0.004, idx as f32 * 0.002, 0.0);
+            let (bp, bf) = box_mesh(off, off + Vec3::splat(0.10));
+            let base = many_pts.len() as u32;
+            many_pts.extend(bp);
+            for poly in bf {
+                many_polys.push(poly.into_iter().map(|v| v + base).collect());
+            }
+        }
+        let many_geo = Geometry::from_points_and_polygons(many_pts, &many_polys).unwrap();
+        let rep_many = inspect_geometry_with_options(
+            "many_overlaps",
+            &many_geo,
+            None,
+            0.0,
+            false,
+            &[
+                "intersecting_pairs == 64".to_string(),
+                "intersections_truncated == true".to_string(),
+            ],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_many.topology_health.intersecting_pairs, 64);
+        assert!(rep_many.topology_health.intersections_truncated);
+        assert!(rep_many.assertions_passed);
+        let many_val = build_validation_report(&rep_many);
+        assert!(
+            many_val
+                .warnings
+                .iter()
+                .any(|w| w.code == "intersections_truncated")
+        );
     }
 }

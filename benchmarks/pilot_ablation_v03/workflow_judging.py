@@ -2,9 +2,13 @@ import json
 from pathlib import Path
 
 RUN_DIR = Path(args["run_dir"]).resolve()
+BLIND_DIR = RUN_DIR / "blind_pool"
 MODEL_TIER = args.get("model", "flash")
-PAIR_JOBS = json.loads((RUN_DIR / "results/pairwise_jobs.json").read_text(encoding="utf-8"))
-PROG_JOBS = json.loads((RUN_DIR / "results/progression_jobs.json").read_text(encoding="utf-8"))
+
+# Read strictly public, fully anonymized manifests from `blind_pool/` (secret arm/turn mappings
+# live separately under `results/secret_matchup_keys.json` and are never exposed to judges).
+PAIR_JOBS = json.loads((BLIND_DIR / "judge_pairwise_public.json").read_text(encoding="utf-8"))
+PROG_JOBS = json.loads((BLIND_DIR / "judge_progression_public.json").read_text(encoding="utf-8"))
 
 SCORE_OBJ_SCHEMA = {
     "type": "object",
@@ -48,11 +52,12 @@ PROGRESSION_SCHEMA = {
 }
 
 
-def make_pairwise_agent(job: dict):
+def make_pairwise_agent(idx: int, job: dict):
     prompt = (
         f"You are an impartial Double-Blind 3D Engineering & Spatial Asset Judge.\n"
         f"Both candidates were rendered through the EXACT SAME neutral headless warm-plaster Clay renderer.\n"
-        f"Do NOT access any files other than the 4 anonymized PNG paths listed below.\n\n"
+        f"STRICT ISOLATION: Read ONLY the 4 anonymized PNG paths listed below using `read_file`. "
+        f"Do NOT list directories, search files, or inspect any other path.\n\n"
         f"### Target Specification (`{job['archetype']}` archetype)\n"
         f"{job['task_prompt']}\n"
         f"{job['extra_factual_telemetry']}\n\n"
@@ -74,18 +79,19 @@ def make_pairwise_agent(job: dict):
     return agent(
         prompt,
         schema=PAIRWISE_SCHEMA,
-        role=f"Pair {job['job_id']}",
-        type_name="self",
+        role=f"BlindPair #{idx + 1}",
+        type_name="research",
         workspace="inherit",
         model=MODEL_TIER,
     )
 
 
-def make_progression_agent(job: dict):
+def make_progression_agent(idx: int, job: dict):
     prompt = (
         f"You are an impartial Chronology-Blinded 3D Revision Auditor.\n"
         f"You are given two anonymized snapshots (`Version Alpha` and `Version Beta`) from the SAME modeling trajectory in RANDOMIZED order (you are NOT told which came later).\n"
-        f"Do NOT access any files other than the 2 anonymized PNG paths below.\n\n"
+        f"STRICT ISOLATION: Read ONLY the 2 anonymized PNG paths listed below using `read_file`. "
+        f"Do NOT list directories, search files, or inspect any other path.\n\n"
         f"### Base Asset Brief\n{job['base_prompt']}\n\n"
         f"### Target Refinement / Change Requirement Being Audited\n{job['revision_goal']}\n\n"
         f"### Anonymized 6-View Clay Renders (Read BOTH with `read_file`!)\n"
@@ -96,18 +102,19 @@ def make_progression_agent(job: dict):
     return agent(
         prompt,
         schema=PROGRESSION_SCHEMA,
-        role=f"Prog {job['job_id']}",
-        type_name="self",
+        role=f"BlindProg #{idx + 1}",
+        type_name="research",
         workspace="inherit",
         model=MODEL_TIER,
     )
 
 
-async def run_pairwise_item(job: dict):
+async def run_pairwise_item(item: tuple[int, dict]):
+    idx, job = item
     last_err = None
     for _ in range(2):
         try:
-            res = await make_pairwise_agent(job)
+            res = await make_pairwise_agent(idx, job)
             return {**res, "job_id": job["job_id"]}
         except Exception as e:
             last_err = e
@@ -115,11 +122,12 @@ async def run_pairwise_item(job: dict):
     return {"job_id": job["job_id"], "error": str(last_err)}
 
 
-async def run_progression_item(job: dict):
+async def run_progression_item(item: tuple[int, dict]):
+    idx, job = item
     last_err = None
     for _ in range(2):
         try:
-            res = await make_progression_agent(job)
+            res = await make_progression_agent(idx, job)
             return {**res, "job_id": job["job_id"]}
         except Exception as e:
             last_err = e
@@ -129,8 +137,9 @@ async def run_progression_item(job: dict):
 
 BATCH_SIZE = 24
 pair_results = []
-for start in range(0, len(PAIR_JOBS), BATCH_SIZE):
-    batch = PAIR_JOBS[start : start + BATCH_SIZE]
+indexed_pairs = list(enumerate(PAIR_JOBS))
+for start in range(0, len(indexed_pairs), BATCH_SIZE):
+    batch = indexed_pairs[start : start + BATCH_SIZE]
     phase(f"Blind Pairwise Arena ({start + 1}..{start + len(batch)} of {len(PAIR_JOBS)})")
     bres = await parallel(batch, run_pairwise_item)
     pair_results.extend([r for r in bres if "winner" in r])
@@ -140,8 +149,9 @@ for start in range(0, len(PAIR_JOBS), BATCH_SIZE):
 )
 
 prog_results = []
-for start in range(0, len(PROG_JOBS), BATCH_SIZE):
-    batch = PROG_JOBS[start : start + BATCH_SIZE]
+indexed_progs = list(enumerate(PROG_JOBS))
+for start in range(0, len(indexed_progs), BATCH_SIZE):
+    batch = indexed_progs[start : start + BATCH_SIZE]
     phase(f"Chronology-Blinded Progression Audit ({start + 1}..{start + len(batch)} of {len(PROG_JOBS)})")
     pres = await parallel(batch, run_progression_item)
     prog_results.extend([r for r in pres if "better_version" in r])
