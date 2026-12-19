@@ -164,18 +164,15 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
 
     let num_faces = polys.len();
     let mut face_normals: Vec<Vec3> = Vec::with_capacity(num_faces);
-    let mut face_centroids: Vec<Vec3> = Vec::with_capacity(num_faces);
     for poly in &polys {
         let mut n = Vec3::ZERO;
-        let mut c = Vec3::ZERO;
         let k = poly.len();
+        let origin = positions[poly[0] as usize];
         for i in 0..k {
-            let p0 = positions[poly[i] as usize];
-            let p1 = positions[poly[(i + 1) % k] as usize];
-            c += p0;
+            let p0 = positions[poly[i] as usize] - origin;
+            let p1 = positions[poly[(i + 1) % k] as usize] - origin;
             n += p0.cross(p1);
         }
-        face_centroids.push(c / k as f32);
         let nn = n.normalize_or_zero();
         face_normals.push(if nn == Vec3::ZERO { Vec3::Y } else { nn });
     }
@@ -467,7 +464,9 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         // Find outgoing edge separating cyclic_faces[i] -> cyclic_faces[(i+1)%m]
         let m = cyclic_faces.len();
         let mut boundary_beveled: Vec<bool> = Vec::with_capacity(m);
-        let mut min_inc_len = f32::MAX;
+        let mut min_inc_len = f32::INFINITY;
+        let mut min_unbeveled_len = f32::INFINITY;
+        let mut min_bev_len = f32::INFINITY;
         for &fi in &cyclic_faces {
             let poly = &polys[fi];
             let pos = poly
@@ -480,9 +479,22 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
                 })?;
             let prev_v = poly[(pos + poly.len() - 1) % poly.len()];
             let next_v = poly[(pos + 1) % poly.len()];
-            min_inc_len = min_inc_len.min(positions[v_usize].distance(positions[prev_v as usize]));
-            min_inc_len = min_inc_len.min(positions[v_usize].distance(positions[next_v as usize]));
-            boundary_beveled.push(beveled_edges.contains(&sorted_u32_pair(v, prev_v)));
+            let d_prev = positions[v_usize].distance(positions[prev_v as usize]);
+            let d_next = positions[v_usize].distance(positions[next_v as usize]);
+            min_inc_len = min_inc_len.min(d_prev).min(d_next);
+            let prev_is_bev = beveled_edges.contains(&sorted_u32_pair(v, prev_v));
+            let next_is_bev = beveled_edges.contains(&sorted_u32_pair(v, next_v));
+            if prev_is_bev {
+                min_bev_len = min_bev_len.min(d_prev);
+            } else {
+                min_unbeveled_len = min_unbeveled_len.min(d_prev);
+            }
+            if next_is_bev {
+                min_bev_len = min_bev_len.min(d_next);
+            } else {
+                min_unbeveled_len = min_unbeveled_len.min(d_next);
+            }
+            boundary_beveled.push(prev_is_bev);
         }
 
         let Some(first_sep) = boundary_beveled.iter().position(|&b| b) else {
@@ -503,8 +515,39 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             }
         }
 
-        let max_offset = if params.clamp_overlap {
-            min_inc_len * 0.42
+        let p_v = positions[v_usize];
+        // On a smooth curved rim (2 beveled edges nearly collinear along a subdivided arc/circle),
+        // bevel displacement runs perpendicular to the rim along unbeveled wall/cap edges, not along
+        // the tiny chord segment between arc samples. Bound by both `min_unbeveled_len` and the
+        // discrete curvature diameter (`min_bev_len / tan(turn/2) ≈ 2*R`) so curved rims keep a
+        // uniform bevel width without inverting caps when `width > R`.
+        let clamp_ref_len = if runs.len() == 2 && min_unbeveled_len.is_finite() {
+            let f0 = runs[0][0];
+            let f1 = *runs[0].last().unwrap();
+            let p0 = &polys[f0];
+            let p1 = &polys[f1];
+            let idx0 = p0.iter().position(|&p| p == v).unwrap_or(0);
+            let idx1 = p1.iter().position(|&p| p == v).unwrap_or(0);
+            let e_in = (positions[p0[(idx0 + 1) % p0.len()] as usize] - p_v).normalize_or_zero();
+            let e_out = (positions[p1[(idx1 + p1.len() - 1) % p1.len()] as usize] - p_v)
+                .normalize_or_zero();
+            if e_in.dot(e_out) < -0.5 {
+                let cos_turn = (-e_in.dot(e_out)).clamp(-1.0, 1.0);
+                let rim_diam = if cos_turn < 1.0 - 1e-6 && min_bev_len.is_finite() {
+                    let tan_half = ((1.0 - cos_turn) / (1.0 + cos_turn).max(1e-6)).sqrt();
+                    min_bev_len / tan_half.max(1e-6)
+                } else {
+                    f32::INFINITY
+                };
+                min_unbeveled_len.min(rim_diam)
+            } else {
+                min_inc_len
+            }
+        } else {
+            min_inc_len
+        };
+        let max_offset = if params.clamp_overlap && clamp_ref_len.is_finite() {
+            clamp_ref_len * 0.42
         } else {
             f32::MAX
         };
@@ -515,7 +558,6 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             Some(ws) => (params.width * ws[v_usize]).clamp(min_active_width, max_offset),
             None => params.width.min(max_offset),
         };
-        let p_v = positions[v_usize];
 
         let mut slots = Vec::with_capacity(runs.len());
         if runs.len() == 1 {
@@ -529,82 +571,78 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             slots.push((runs[0].clone(), new_idx));
         } else {
             for run in &runs {
-                let offset_pos = if run.len() == 1 {
-                    // Single face F flanked by 2 beveled edges -> intersect two offset edge lines in F's plane
-                    let fi = run[0];
-                    let poly = &polys[fi];
-                    let k = poly.len();
-                    let pos =
-                        poly.iter()
-                            .position(|&p| p == v)
-                            .ok_or_else(|| OpError::InvalidParam {
-                                op: "bevel",
-                                param: "inputs",
-                                reason: format!("vertex {v} missing from polygon {fi}"),
-                            })?;
-                    let prev_v = poly[(pos + k - 1) % k];
-                    let next_v = poly[(pos + 1) % k];
-                    let e_prev = (positions[prev_v as usize] - p_v).normalize_or_zero();
-                    let e_next = (positions[next_v as usize] - p_v).normalize_or_zero();
-                    let fn_v = face_normals[fi];
-                    let to_c = (face_centroids[fi] - p_v).normalize_or_zero();
+                let f_first = run[0];
+                let f_last = *run.last().unwrap();
+                let fn_v = face_normals[f_first];
+                let run_all_coplanar =
+                    run.len() == 1 || run.iter().all(|&fi| face_normals[fi].dot(fn_v) >= 0.999);
 
-                    let mut in1 = fn_v.cross(e_prev).normalize_or_zero();
-                    if in1.dot(to_c) < 0.0 {
-                        in1 = -in1;
-                    }
-                    let mut in2 = fn_v.cross(e_next).normalize_or_zero();
-                    if in2.dot(to_c) < 0.0 {
-                        in2 = -in2;
-                    }
-
-                    let w = local_width;
-                    // Solve p_off in tangent span(e_prev, e_next): dot(p_off, in1) = w and dot(p_off, in2) = w
-                    // Basis vectors (in1, in2) inside plane perpendicular to fn_v:
-                    let b_ortho = fn_v.cross(in1).normalize_or_zero();
-                    let c1 = in2.dot(in1);
-                    let c2 = in2.dot(b_ortho);
-                    let raw_disp = if c2.abs() > 1e-4 {
-                        in1 * w + b_ortho * (w * (1.0 - c1) / c2)
-                    } else {
-                        let bis = (e_prev + e_next).normalize_or_zero();
-                        let denom = bis.dot(in1).abs().max(0.25);
-                        bis * (w / denom)
-                    };
-                    let clamped_len = raw_disp.length().min(max_offset);
-                    p_v + raw_disp.normalize_or_zero() * clamped_len
-                } else {
-                    // Run of >= 2 faces connected by un-beveled edge(s): slide cleanly along shared interior edge
-                    let f0 = *run.first().ok_or_else(|| OpError::InvalidParam {
-                        op: "bevel",
-                        param: "inputs",
-                        reason: "empty bevel face run".to_string(),
-                    })?;
-                    let poly0 = &polys[f0];
-                    let k0 = poly0.len();
-                    let pos0 = poly0.iter().position(|&p| p == v).ok_or_else(|| {
-                        OpError::InvalidParam {
-                            op: "bevel",
-                            param: "inputs",
-                            reason: format!("vertex {v} missing from polygon {f0}"),
-                        }
-                    })?;
-                    let shared_prev = poly0[(pos0 + k0 - 1) % k0];
-                    let slide_dir = (positions[shared_prev as usize] - p_v).normalize_or_zero();
-
-                    // Angle with preceding beveled face edge determines exact miter offset w / sin(alpha)
-                    let f_first = run[0];
-                    let poly_f = &polys[f_first];
-                    let kf = poly_f.len();
-                    let pf_pos = poly_f.iter().position(|&p| p == v).ok_or_else(|| {
+                let offset_pos = if run_all_coplanar {
+                    // Single face OR coplanar triangulated face run (e.g. extruded closed curves /
+                    // perforated plates) flanked by 2 beveled edges: intersect the two offset
+                    // beveled edge lines inside the shared plane using exact CCW half-edge normals!
+                    let poly_first = &polys[f_first];
+                    let k_first = poly_first.len();
+                    let pos_first = poly_first.iter().position(|&p| p == v).ok_or_else(|| {
                         OpError::InvalidParam {
                             op: "bevel",
                             param: "inputs",
                             reason: format!("vertex {v} missing from polygon {f_first}"),
                         }
                     })?;
+                    let poly_last = &polys[f_last];
+                    let k_last = poly_last.len();
+                    let pos_last = poly_last.iter().position(|&p| p == v).ok_or_else(|| {
+                        OpError::InvalidParam {
+                            op: "bevel",
+                            param: "inputs",
+                            reason: format!("vertex {v} missing from polygon {f_last}"),
+                        }
+                    })?;
+
+                    // Entering beveled edge is `(v -> next_v)` on `f_first`; interior lies to its LEFT (`fn x e_next`).
+                    let next_v = poly_first[(pos_first + 1) % k_first];
+                    // Leaving beveled edge is `(prev_v -> v)` on `f_last`; interior lies to LEFT of `(prev_v -> v)` = `e_prev x fn`.
+                    let prev_v = poly_last[(pos_last + k_last - 1) % k_last];
+                    let e_next = (positions[next_v as usize] - p_v).normalize_or_zero();
+                    let e_prev = (positions[prev_v as usize] - p_v).normalize_or_zero();
+
+                    let in1 = fn_v.cross(e_next).normalize_or_zero();
+                    let in2 = e_prev.cross(fn_v).normalize_or_zero();
+
+                    let w = local_width;
+                    let b_ortho = fn_v.cross(in1).normalize_or_zero();
+                    let c1 = in2.dot(in1);
+                    let c2 = in2.dot(b_ortho);
+                    let raw_disp = if c2.abs() > 1e-4 {
+                        in1 * w + b_ortho * (w * (1.0 - c1) / c2)
+                    } else if c1 >= 0.0 {
+                        // Collinear 180-deg straight/subdivided beveled edge: offset straight inward!
+                        in1 * w
+                    } else {
+                        let bis = (e_prev + e_next).normalize_or_zero();
+                        let signed_bis = if c2 > 0.0 { -bis } else { bis };
+                        let denom = signed_bis.dot(in1).abs().max(0.25);
+                        signed_bis * (w / denom)
+                    };
+                    let clamped_len = raw_disp.length().min(max_offset);
+                    p_v + raw_disp.normalize_or_zero() * clamped_len
+                } else {
+                    // Non-coplanar run of >= 2 faces (e.g. smooth curved cylinder wall quads meeting
+                    // a beveled cap rim): slide cleanly along the shared interior ridge/generator edge.
+                    let poly0 = &polys[f_first];
+                    let k0 = poly0.len();
+                    let pos0 = poly0.iter().position(|&p| p == v).ok_or_else(|| {
+                        OpError::InvalidParam {
+                            op: "bevel",
+                            param: "inputs",
+                            reason: format!("vertex {v} missing from polygon {f_first}"),
+                        }
+                    })?;
+                    let shared_prev = poly0[(pos0 + k0 - 1) % k0];
+                    let slide_dir = (positions[shared_prev as usize] - p_v).normalize_or_zero();
                     let e_bev =
-                        (positions[poly_f[(pf_pos + 1) % kf] as usize] - p_v).normalize_or_zero();
+                        (positions[poly0[(pos0 + 1) % k0] as usize] - p_v).normalize_or_zero();
                     let sin_ang = slide_dir.cross(e_bev).length().clamp(0.25, 1.0);
                     let dist = (local_width / sin_ang).min(max_offset);
                     p_v + slide_dir * dist
@@ -807,27 +845,14 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             continue;
         }
 
-        // Verify CCW winding outward away from corner center / face normals sum
-        let approx_out_n: Vec3 = cdata
-            .slots
-            .iter()
-            .flat_map(|(run, _)| run.iter().map(|&fi| face_normals[fi]))
-            .sum::<Vec3>()
-            .normalize_or_zero();
+        // `cdata.slots` is ordered cyclically around `orig_v` so `ring_loop` always traverses
+        // each perimeter arc as the exact opposite twin half-edge of its adjacent bevel strip
+        // (preserving 2-manifoldness across convex, concave, and overhanging saddle corners).
         let center: Vec3 = ring_loop
             .iter()
             .map(|&pi| new_positions[pi as usize])
             .sum::<Vec3>()
             / ring_loop.len() as f32;
-        let mut patch_norm = Vec3::ZERO;
-        for i in 0..ring_loop.len() {
-            let a = new_positions[ring_loop[i] as usize] - center;
-            let b = new_positions[ring_loop[(i + 1) % ring_loop.len()] as usize] - center;
-            patch_norm += a.cross(b);
-        }
-        if patch_norm.dot(approx_out_n) < 0.0 {
-            ring_loop.reverse();
-        }
 
         let Some(src_face) = cdata
             .slots

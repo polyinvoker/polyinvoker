@@ -1457,3 +1457,578 @@ fn v05_coplanar_fwn_merge_normals_and_hole_punched_extrude() {
         );
     }
 }
+
+#[test]
+fn v05_iter2_bevel_coplanar_and_scale_bounded_boolean_preservation() {
+    // 1. Extruded triangular gusset -> bevel(segments=1 & 3):
+    //    Triangulated flat caps have `run.len() >= 2` coplanar faces meeting corner vertices.
+    //    All hypotenuse bevel quads must stay strictly planar (zero diagonal bow-tie twist)
+    //    and watertight 2-manifold.
+    let gusset_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: true,
+        points: vec![[0.0, 0.0, 0.0], [0.08, 0.0, 0.0], [0.0, 0.08, 0.0]],
+        ..Default::default()
+    })
+    .unwrap();
+    let gusset_ext = eval_extrude(
+        &gusset_curve,
+        &ExtrudeParams {
+            direction: [0.0, 0.0, 1.0],
+            distance: 0.012,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gusset_ch = eval_bevel(
+        &gusset_ext,
+        &BevelParams {
+            width: 0.002,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gusset_ch, "v05_iter2_gusset_chamfer");
+    // Every hypotenuse bevel polygon (centroid x>0.01, y>0.01, normal x>0.2, y>0.2, |z|>0.2)
+    // must have symmetric nx ≈ ny (tolerance < 0.01), proving zero bow-tie diagonal twisting!
+    let gp = gusset_ch.positions();
+    let mut hyp_count = 0usize;
+    for pi in 0..gusset_ch.prim_count() {
+        let pts = gusset_ch.topology.prim_points(pi);
+        if pts.len() < 3 {
+            continue;
+        }
+        let a = gp[pts[0] as usize];
+        let b = gp[pts[1] as usize];
+        let c = gp[pts[2] as usize];
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n.x > 0.2 && n.y > 0.2 && n.z.abs() > 0.2 {
+            hyp_count += 1;
+            assert!(
+                (n.x - n.y).abs() < 0.01,
+                "gusset hypotenuse bevel face twisted: normal={n:?}"
+            );
+            // Also verify quad planarity when 4 vertices!
+            if pts.len() == 4 {
+                let d = gp[pts[3] as usize];
+                let n2 = (c - a).cross(d - a).normalize_or_zero();
+                assert!(
+                    n.dot(n2) > 0.999,
+                    "gusset hypotenuse bevel quad non-planar: n1={n:?}, n2={n2:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        hyp_count >= 2,
+        "expected >=2 hypotenuse bevel faces, got {hyp_count}"
+    );
+
+    let gusset_fillet = eval_bevel(
+        &gusset_ext,
+        &BevelParams {
+            width: 0.002,
+            segments: 3,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gusset_fillet, "v05_iter2_gusset_fillet");
+
+    // 2. Concave L-bracket (polyline -> extrude -> bevel segments=1 & 2):
+    //    Exact inward miter at the concave 90-deg inner corner, watertight 2-manifold,
+    //    zero flipped or zero-area faces.
+    let l_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: true,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [0.08, 0.0, 0.0],
+            [0.08, 0.0, 0.025],
+            [0.025, 0.0, 0.025],
+            [0.025, 0.0, 0.08],
+            [0.0, 0.0, 0.08],
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let l_ext = eval_extrude(
+        &l_curve,
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for segs in [1u32, 2] {
+        let l_bev = eval_bevel(
+            &l_ext,
+            &BevelParams {
+                width: 0.002,
+                segments: segs,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&l_bev, &format!("v05_iter2_concave_l_seg{segs}"));
+        let lp = l_bev.positions();
+        // Verify exact inward concave miter vertex exists on top cap `(0.023, 0.02, 0.023)` and zero degenerate faces.
+        let has_concave_miter = lp.iter().any(|p| {
+            (p.x - 0.023).abs() < 1e-4 && (p.y - 0.02).abs() < 1e-4 && (p.z - 0.023).abs() < 1e-4
+        });
+        assert!(
+            has_concave_miter,
+            "concave L-bracket seg={segs} missing exact inward miter vertex at (0.023, 0.02, 0.023)"
+        );
+        for pi in 0..l_bev.prim_count() {
+            let pts = l_bev.topology.prim_points(pi);
+            let a = lp[pts[0] as usize];
+            let b = lp[pts[1] as usize];
+            let c = lp[pts[2] as usize];
+            let area = 0.5 * (b - a).cross(c - a).length();
+            assert!(area > 1e-12, "concave L seg={segs} degenerate face {pi}");
+        }
+    }
+
+    // 3. Perforated mounting ear (outer rounded_rect + inner rounded_rect slot -> extrude -> bevel):
+    //    Curved arc rims must retain uniform bevel width without chord-length waving.
+    let ear_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.08,
+        depth: 0.04,
+        corner_radius: 0.008,
+        samples: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_slot = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.03,
+        depth: 0.01,
+        corner_radius: 0.0049,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_ext = eval_extrude_with_holes(
+        &[&ear_outer, &ear_slot],
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.01,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for segs in [1u32, 2] {
+        let ear_bev = eval_bevel(
+            &ear_ext,
+            &BevelParams {
+                width: 0.0015,
+                segments: segs,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&ear_bev, &format!("v05_iter2_perforated_ear_bevel_s{segs}"));
+        // Outer top cap vertices (`y ≈ 0.01`) must be uniformly inset by ~0.0015 from `x = ±0.04, z = ±0.02`.
+        let ep = ear_bev.positions();
+        let top_max_x = ep
+            .iter()
+            .filter(|p| (p.y - 0.01).abs() < 1e-4)
+            .map(|p| p.x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (top_max_x - (0.04 - 0.0015)).abs() < 2e-4,
+            "perforated ear seg={segs} outer bevel width non-uniform: top_max_x={top_max_x}"
+        );
+    }
+
+    // 4. Subdivided 180-deg collinear beveled box (`divisions = [2, 1, 2]`):
+    //    Mid-edge collinear vertices must offset straight inward instead of pinching at 0.
+    let sbox = eval_box(&BoxParams {
+        size: [0.08, 0.04, 0.06],
+        center: [0.0, 0.02, 0.0],
+        divisions: [2, 1, 2],
+    })
+    .unwrap();
+    let sbox_bev = eval_bevel(
+        &sbox,
+        &BevelParams {
+            width: 0.003,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&sbox_bev, "v05_iter2_subdiv_box_bevel");
+    // Top face vertices (y == 0.04) must ALL be inset from x = ±0.04 and z = ±0.03!
+    let sp = sbox_bev.positions();
+    for &p in sp {
+        if (p.y - 0.04).abs() < 1e-4 {
+            assert!(
+                p.x.abs() <= 0.04 - 0.0025 && p.z.abs() <= 0.03 - 0.0025,
+                "collinear mid-edge vertex failed to offset inward: {p:?}"
+            );
+        }
+    }
+
+    // 5. Scale-bounded boolean simplify preserves mm-scale M3 hex socket cap screw:
+    //    Revolved 5mm-diameter bolt head minus 2.9mm-diameter × 1.1mm-deep hex cutter must NOT
+    //    collapse the socket floor onto the cap rim (old blind `simplify(2e-3)` destroyed it!).
+    let r_head = 0.00250f32;
+    let r_shank = 0.00140f32;
+    let head_len = 0.00280f32;
+    let shank_len = 0.01200f32;
+    let bolt_prof = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: false,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [r_head - 0.0004, 0.0, 0.0],
+            [r_head, 0.0004, 0.0],
+            [r_head, head_len - 0.0002, 0.0],
+            [r_shank, head_len, 0.0],
+            [r_shank, head_len + shank_len - 0.0003, 0.0],
+            [r_shank - 0.0003, head_len + shank_len, 0.0],
+            [0.0, head_len + shank_len, 0.0],
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let bolt_rev = eval_revolve(
+        &bolt_prof,
+        &RevolveParams {
+            segments: 24,
+            caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bolt_body = eval_transform(
+        &eval_normals(
+            &bolt_rev,
+            &NormalsParams {
+                fix_winding: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            rotate_deg: [-90.0, 0.0, 0.0],
+            translate: [0.0, 0.0, head_len],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hex_c = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        sides: 6,
+        radius: 0.00145,
+        ..Default::default()
+    })
+    .unwrap();
+    let hex_ext = eval_extrude(
+        &hex_c,
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.0026,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hex_cut = eval_transform(
+        &eval_normals(
+            &hex_ext,
+            &NormalsParams {
+                fix_winding: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            rotate_deg: [90.0, 0.0, 0.0],
+            translate: [0.0, 0.0, 0.0017],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shcs = eval_boolean(
+        &[&bolt_body, &hex_cut],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&shcs, "v05_iter2_m3_shcs_socket");
+    // Socket floor at z = 0.0017 must exist as flat +Z triangles (`n.z > 0.99`) with total area
+    // matching a regular hexagon of radius 0.00145 (`3*sqrt(3)/2 * r^2 ≈ 5.46e-6 m²`)!
+    let bp = shcs.positions();
+    let mut socket_floor_area = 0.0f32;
+    let mut interior_tent_tris = 0usize;
+    for pi in 0..shcs.prim_count() {
+        let pts = shcs.topology.prim_points(pi);
+        let a = bp[pts[0] as usize];
+        let b = bp[pts[1] as usize];
+        let c = bp[pts[2] as usize];
+        let cross = (b - a).cross(c - a);
+        let area = 0.5 * cross.length();
+        assert!(
+            area > 1e-12,
+            "SHCS boolean emitted degenerate triangle area={area:.3e}"
+        );
+        let n = cross.normalize_or_zero();
+        let ctr = (a + b + c) / 3.0;
+        let r = ctr.x.hypot(ctr.y);
+        if (ctr.z - 0.0017).abs() < 1e-4 && r < 0.0015 && n.z > 0.99 {
+            socket_floor_area += area;
+        }
+        // Any tilted non-wall/non-floor triangle spanning inside the socket cavity (`0.0017 < z < 0.0028`)
+        // indicates destructive `simplify` collapse!
+        if ctr.z > 0.00175 && ctr.z < 0.00275 && r < 0.0013 && n.z.abs() > 0.2 && n.z.abs() < 0.9 {
+            interior_tent_tris += 1;
+        }
+    }
+    let expected_hex_area = 1.5 * 3.0f32.sqrt() * 0.00145 * 0.00145;
+    assert!(
+        (socket_floor_area - expected_hex_area).abs() < expected_hex_area * 0.08,
+        "M3 hex socket floor collapsed or missing: got area={socket_floor_area:.3e}, expected≈{expected_hex_area:.3e}"
+    );
+    assert_eq!(
+        interior_tent_tris, 0,
+        "M3 hex socket has {interior_tent_tris} collapsed interior tent triangles!"
+    );
+
+    // 6. Micro-chamfered stepped ear union: must yield 0 degenerate faces (`area > 1e-12`).
+    let pad_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.0086,
+        depth: 0.0180,
+        corner_radius: 0.0034,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let micro_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.014,
+        depth: 0.025,
+        corner_radius: 0.0042,
+        samples: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let micro_slot = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.0046,
+        depth: 0.0135,
+        corner_radius: 0.0023,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_base = eval_bevel(
+        &eval_extrude_with_holes(
+            &[&micro_outer, &micro_slot],
+            &ExtrudeParams {
+                direction: [0.0, 1.0, 0.0],
+                distance: 0.0076,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &BevelParams {
+            width: 0.0005,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ear_pad = eval_transform(
+        &eval_bevel(
+            &eval_extrude_with_holes(
+                &[&pad_outer, &micro_slot],
+                &ExtrudeParams {
+                    direction: [0.0, 1.0, 0.0],
+                    distance: 0.0014,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            &BevelParams {
+                width: 0.0003,
+                segments: 1,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            translate: [0.0, 0.0072, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ear_union = eval_boolean(
+        &[&ear_base, &ear_pad],
+        &BooleanParams {
+            mode: BooleanMode::Union,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&ear_union, "v05_iter2_micro_ear_union");
+    let ep = ear_union.positions();
+    for pi in 0..ear_union.prim_count() {
+        let pts = ear_union.topology.prim_points(pi);
+        let area = 0.5
+            * (ep[pts[1] as usize] - ep[pts[0] as usize])
+                .cross(ep[pts[2] as usize] - ep[pts[0] as usize])
+                .length();
+        assert!(
+            area > 1e-12,
+            "micro ear boolean union emitted degenerate sliver face {pi} with area={area:.3e}"
+        );
+    }
+
+    // 7. Review P1 #1 Regression: Cylinder `eval_bevel(width > radius, clamp_overlap = true)`
+    //    must clamp to `< radius` via discrete rim curvature diameter and NEVER invert caps!
+    let slender_cyl = eval_cylinder(&CylinderParams {
+        radius: 0.005,
+        height: 0.05,
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let cyl_bev = eval_bevel(
+        &slender_cyl,
+        &BevelParams {
+            width: 0.008,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&cyl_bev, "v05_iter2_cylinder_oversized_bevel");
+    let cp = cyl_bev.positions();
+    let mut found_top_cap = false;
+    let mut found_bot_cap = false;
+    for pi in 0..cyl_bev.prim_count() {
+        let pts = cyl_bev.topology.prim_points(pi);
+        if pts.len() >= 12 {
+            // Compute outward Newell normal of cap N-gon centered at pts[0].
+            let o = cp[pts[0] as usize];
+            let mut n = Vec3::ZERO;
+            let mut avg_y = 0.0f32;
+            for i in 0..pts.len() {
+                let p0 = cp[pts[i] as usize] - o;
+                let p1 = cp[pts[(i + 1) % pts.len()] as usize] - o;
+                n += p0.cross(p1);
+                avg_y += cp[pts[i] as usize].y;
+            }
+            avg_y /= pts.len() as f32;
+            let nn = n.normalize_or_zero();
+            if avg_y > 0.0 {
+                found_top_cap = true;
+                assert!(nn.y > 0.99, "cylinder top cap inverted! normal={nn:?}");
+            } else {
+                found_bot_cap = true;
+                assert!(nn.y < -0.99, "cylinder bottom cap inverted! normal={nn:?}");
+            }
+        }
+    }
+    assert!(
+        found_top_cap && found_bot_cap,
+        "expected both cylinder caps intact after clamped bevel"
+    );
+
+    // 8. Review P1 #2 Regression: Overhanging dovetail boss rising from flat base (concave saddle)
+    //    beveled must stay strictly 2-manifold (corner patches never reverse twin orientation!).
+    let base_slab = eval_box(&BoxParams {
+        size: [0.08, 0.015, 0.08],
+        center: [0.0, 0.0075, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    // Inverted 4-sided frustum flared outward (`radius_top > radius_bottom`) creates 4 overhanging
+    // concave saddle corners where the flared walls meet the flat base slab.
+    let dovetail_flared = eval_cylinder(&CylinderParams {
+        radius: 0.014,
+        radius_top: Some(0.032),
+        height: 0.020,
+        segments: 4,
+        center: [0.0, 0.022, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    let overhang_union = eval_boolean(
+        &[&base_slab, &dovetail_flared],
+        &BooleanParams {
+            mode: BooleanMode::Union,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let overhang_bev = eval_bevel(
+        &overhang_union,
+        &BevelParams {
+            width: 0.001,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&overhang_bev, "v05_iter2_overhanging_dovetail_bevel");
+
+    // 9. Review P1 #3/#4 & P2 #4 Regression: 1mm micro-part boolean far from origin (10, 10, 10)
+    //    must preserve its 0.25mm recess without `eval_fuse(2e-5)` collapse or Newell cancellation.
+    let micro_outer = eval_box(&BoxParams {
+        size: [0.001, 0.001, 0.001],
+        center: [10.0, 10.0, 10.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let micro_cut = eval_box(&BoxParams {
+        size: [0.0005, 0.0005, 0.0005],
+        center: [10.0, 10.00035, 10.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let micro_res = eval_boolean(
+        &[&micro_outer, &micro_cut],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&micro_res, "v05_iter2_1mm_far_from_origin_boolean");
+    let mp = micro_res.positions();
+    let mut vol6 = 0.0f64;
+    let o = mp[0];
+    for pi in 0..micro_res.prim_count() {
+        let pts = micro_res.topology.prim_points(pi);
+        let a = mp[pts[0] as usize] - o;
+        let b = mp[pts[1] as usize] - o;
+        let c = mp[pts[2] as usize] - o;
+        vol6 += (a.x as f64) * ((b.y as f64) * (c.z as f64) - (b.z as f64) * (c.y as f64))
+            + (a.y as f64) * ((b.z as f64) * (c.x as f64) - (b.x as f64) * (c.z as f64))
+            + (a.z as f64) * ((b.x as f64) * (c.y as f64) - (b.y as f64) * (c.x as f64));
+    }
+    let vol = vol6 / 6.0;
+    // Expected volume = 1e-9 - (0.0005 * 0.0005 * 0.0004) = 9.0e-10 m³
+    assert!(
+        (vol - 9.0e-10).abs() < 5e-11,
+        "1mm boolean far from origin lost volume precision: got {vol:.3e}, expected ~9.0e-10"
+    );
+}

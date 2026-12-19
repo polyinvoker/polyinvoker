@@ -324,8 +324,53 @@ fn manifold_to_geometry_with_provenance(
     keep_group_name: Option<&'static str>,
     crease_angle_deg: f32,
 ) -> Result<Geometry, OpError> {
-    let base_tol = (result.get_tolerance() * 64.0).max(5e-5);
-    for pass_tol in [base_tol, (base_tol * 8.0).max(5e-4), 2e-3, 5e-3] {
+    let init_gl = result.get_mesh_gl(-1);
+    let init_stride = init_gl.num_prop as usize;
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+    for v in 0..init_gl.num_vert() {
+        let off = v * init_stride;
+        let p = Vec3::new(
+            init_gl.vert_properties[off],
+            init_gl.vert_properties[off + 1],
+            init_gl.vert_properties[off + 2],
+        );
+        if p.is_finite() {
+            bmin = bmin.min(p);
+            bmax = bmax.max(p);
+        }
+    }
+    let diag = if bmin.x <= bmax.x {
+        let d = (bmax - bmin).length();
+        if d.is_finite() && d > 1e-4 { d } else { 1.0 }
+    } else {
+        1.0
+    };
+    // Scale-aware double-area threshold (`2 * min_triangle_area`):
+    // matches `standard` (`>= 1e-9` double-area) from ~32cm upward and scales quadratically
+    // down to `2.5e-12` (safely above `mechanical`'s `2e-12` floor) for mm-scale parts.
+    let sliver_double_area: f32 =
+        ((diag as f64) * (diag as f64) * 1e-8).clamp(2.5e-12, 2e-9) as f32;
+    let sliver_cross_sq: f32 = sliver_double_area * sliver_double_area;
+    // Strictly scale-bounded simplify tolerance (`<= 1e-5 * diag`, capped at 0.1mm) so
+    // Manifold cleans sub-micron boolean slivers without ever collapsing real mm-scale CAD
+    // features (such as M3 hex sockets, threads, or 0.3mm chamfers).
+    let max_simplify_tol = ((diag as f64) * 1e-5).clamp(1e-7, 1e-4);
+    let base_tol = (result.get_tolerance() * 8.0)
+        .max((diag as f64) * 1e-7)
+        .min(max_simplify_tol);
+    let pass_tols = [
+        base_tol,
+        ((diag as f64) * 1e-6).clamp(base_tol, max_simplify_tol),
+        ((diag as f64) * 5e-6).clamp(base_tol, max_simplify_tol),
+        max_simplify_tol,
+    ];
+    let mut prev_tol = -1.0f64;
+    for pass_tol in pass_tols {
+        if (pass_tol - prev_tol).abs() <= 1e-12 {
+            continue;
+        }
+        prev_tol = pass_tol;
         let simplified = result.simplify(pass_tol);
         if simplified.status() == MError::NoError && !simplified.is_empty() {
             result = simplified;
@@ -353,7 +398,7 @@ fn manifold_to_geometry_with_provenance(
                 gl_check.vert_properties[c + 1],
                 gl_check.vert_properties[c + 2],
             );
-            (pb - pa).cross(pc - pa).length_squared() <= 1e-16
+            (pb - pa).cross(pc - pa).length_squared() <= sliver_cross_sq
         });
         if !has_sliver {
             break;
@@ -414,7 +459,13 @@ fn manifold_to_geometry_with_provenance(
 
     // Repair any zero-area degenerate sliver triangles emitted during Manifold's f64->f32
     // MeshGL quantization via exact manifold-preserving longest-edge flips or link-safe edge collapses.
-    repair_degenerate_triangles_manifold(&mut out_positions, &mut out_tris, &mut tri_provenance);
+    repair_degenerate_triangles_manifold(
+        &mut out_positions,
+        &mut out_tris,
+        &mut tri_provenance,
+        sliver_double_area,
+        diag,
+    );
 
     let is_cut_mask: Vec<bool> = tri_provenance
         .iter()
@@ -493,21 +544,24 @@ fn manifold_to_geometry_with_provenance(
         out_geo.insert_attrib(AttributeDomain::Point, attr_name, col)?;
     }
 
-    // Weld any sub-0.02mm rounding duplicates produced when Manifold exports f64 -> f32 MeshGL
-    // so collapsed sliver triangles drop cleanly, while rolling back if coordinate welding
-    // would pinch a tight manifold feature into non-manifold edges, non-manifold vertices, or boundary edges.
-    let (raw_deg, raw_nm_e, raw_nm_v, raw_bnd) = manifold_mesh_defects(&out_geo);
+    // Weld any sub-epsilon rounding duplicates produced when Manifold exports f64 -> f32 MeshGL
+    // so collapsed sliver triangles drop cleanly, while scaling weld distances to mesh size and
+    // rolling back if welding would pinch a tight manifold feature into defects.
+    let (raw_deg, raw_nm_e, raw_nm_v, raw_bnd) =
+        manifold_mesh_defects(&out_geo, sliver_double_area);
     let mut final_geo = out_geo;
     let mut fused_changed = false;
     if raw_deg > 0 || raw_nm_e > 0 || raw_nm_v > 0 || raw_bnd > 0 {
         let mut best_score = (raw_nm_e + raw_nm_v + raw_bnd, raw_deg);
         let raw_geo = final_geo.clone();
-        for dist in [2e-5, 1e-6] {
+        let fuse_hi = (diag * 2e-5).clamp(1e-7, 2e-5);
+        let fuse_lo = (diag * 1e-6).clamp(1e-8, 1e-6);
+        for dist in [fuse_hi, fuse_lo] {
             let cand = crate::modeling::eval_fuse(
                 &raw_geo,
                 &crate::modeling::FuseParams { distance: dist },
             )?;
-            let (deg, nm_e, nm_v, bnd) = manifold_mesh_defects(&cand);
+            let (deg, nm_e, nm_v, bnd) = manifold_mesh_defects(&cand, sliver_double_area);
             let cand_score = (nm_e + nm_v + bnd, deg);
             if cand_score < best_score {
                 final_geo = cand;
@@ -546,46 +600,56 @@ fn tri_double_area_robust(pos: &[Vec3], [a, b, c]: [u32; 3]) -> f32 {
     let pa = pos[a as usize];
     let pb = pos[b as usize];
     let pc = pos[c as usize];
-    let cross_len = (pb - pa).cross(pc - pa).length();
-    let newell = Vec3::new(
-        (pa.y - pb.y) * (pa.z + pb.z)
-            + (pb.y - pc.y) * (pb.z + pc.z)
-            + (pc.y - pa.y) * (pc.z + pa.z),
-        (pa.z - pb.z) * (pa.x + pb.x)
-            + (pb.z - pc.z) * (pb.x + pc.x)
-            + (pc.z - pa.z) * (pc.x + pa.x),
-        (pa.x - pb.x) * (pa.y + pb.y)
-            + (pb.x - pc.x) * (pb.y + pc.y)
-            + (pc.x - pa.x) * (pc.y + pa.y),
-    )
-    .length();
-    if !cross_len.is_finite() || !newell.is_finite() {
-        return 0.0;
-    }
-    cross_len.min(newell)
+    let abx = pb.x as f64 - pa.x as f64;
+    let aby = pb.y as f64 - pa.y as f64;
+    let abz = pb.z as f64 - pa.z as f64;
+    let acx = pc.x as f64 - pa.x as f64;
+    let acy = pc.y as f64 - pa.y as f64;
+    let acz = pc.z as f64 - pa.z as f64;
+    let cx = aby * acz - abz * acy;
+    let cy = abz * acx - abx * acz;
+    let cz = abx * acy - aby * acx;
+    let da = (cx * cx + cy * cy + cz * cz).sqrt();
+    if !da.is_finite() { 0.0 } else { da as f32 }
 }
 
 fn repair_degenerate_triangles_manifold(
     positions: &mut Vec<Vec3>,
     tris: &mut Vec<[u32; 3]>,
     provenance: &mut Vec<(usize, usize)>,
+    area_eps: f32,
+    mesh_diag: f32,
 ) {
-    const AREA_EPS: f32 = 2e-9;
+    let area_eps = area_eps.max(2.5e-12);
+    let safe_diag = if mesh_diag.is_finite() && mesh_diag > 0.0 {
+        mesh_diag
+    } else {
+        1.0
+    };
+    let max_collapse_len_sq = (safe_diag * 1e-3).clamp(1e-6, 5e-3).powi(2);
     if !tris
         .iter()
-        .any(|&t| tri_double_area_robust(positions, t) <= AREA_EPS)
+        .any(|&t| tri_double_area_robust(positions, t) <= area_eps)
     {
         return;
     }
 
     let mut collapsed_any = false;
-    for _pass in 0..64 {
-        let Some(t_idx) = tris
+    for _pass in 0..256 {
+        // Collect ALL degenerate triangles and sort ascending by area so true zero-area needles
+        // are always repaired first (and one unfixable small triangle never starves the rest!).
+        let mut candidates: Vec<(usize, f32)> = tris
             .iter()
-            .position(|&t| tri_double_area_robust(positions, t) <= AREA_EPS)
-        else {
+            .enumerate()
+            .filter_map(|(ti, &t)| {
+                let da = tri_double_area_robust(positions, t);
+                (da <= area_eps).then_some((ti, da))
+            })
+            .collect();
+        if candidates.is_empty() {
             break;
-        };
+        }
+        candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         // Build halfedge map and vertex neighbor sets for the current mesh.
         let mut he_map: BTreeMap<(u32, u32), Option<usize>> = BTreeMap::new();
@@ -611,163 +675,216 @@ fn repair_degenerate_triangles_manifold(
             vert_tris[c as usize].push(ti);
         }
 
-        let [a, b, c] = tris[t_idx];
-        let mut edges = [
-            (
-                a,
-                b,
-                c,
-                (positions[a as usize] - positions[b as usize]).length_squared(),
-            ),
-            (
-                b,
-                c,
-                a,
-                (positions[b as usize] - positions[c as usize]).length_squared(),
-            ),
-            (
-                c,
-                a,
-                b,
-                (positions[c as usize] - positions[a as usize]).length_squared(),
-            ),
-        ];
-
-        // Strategy 1: Longest-edge diagonal flip (eliminates collinear/obtuse cap slivers with zero displacement).
-        edges.sort_by(|x, y| y.3.total_cmp(&x.3));
         let mut fixed = false;
-        for &(u, v, w, _) in &edges {
-            if let Some(Some(t_opp)) = he_map.get(&(v, u)).copied()
-                && t_opp != t_idx
-            {
+        for (t_idx, _) in candidates {
+            let [a, b, c] = tris[t_idx];
+            let mut edges = [
+                (
+                    a,
+                    b,
+                    c,
+                    (positions[a as usize] - positions[b as usize]).length_squared(),
+                ),
+                (
+                    b,
+                    c,
+                    a,
+                    (positions[b as usize] - positions[c as usize]).length_squared(),
+                ),
+                (
+                    c,
+                    a,
+                    b,
+                    (positions[c as usize] - positions[a as usize]).length_squared(),
+                ),
+            ];
+
+            // Strategy 1: Longest-edge diagonal flip (eliminates collinear/obtuse cap slivers with zero displacement).
+            edges.sort_by(|x, y| y.3.total_cmp(&x.3));
+            for &(u, v, w, _) in &edges {
+                if he_map.get(&(u, v)).copied() != Some(Some(t_idx)) {
+                    continue;
+                }
+                if let Some(Some(t_opp)) = he_map.get(&(v, u)).copied()
+                    && t_opp != t_idx
+                {
+                    let opp = tris[t_opp];
+                    let d = if opp[0] != u && opp[0] != v {
+                        opp[0]
+                    } else if opp[1] != u && opp[1] != v {
+                        opp[1]
+                    } else {
+                        opp[2]
+                    };
+                    if d == w || d == u || d == v {
+                        continue;
+                    }
+                    let diag_key = if w < d { (w, d) } else { (d, w) };
+                    if undirected_edges.contains(&diag_key) {
+                        continue;
+                    }
+                    let t1 = [u, d, w];
+                    let t2 = [d, v, w];
+                    if tri_double_area_robust(positions, t1) > area_eps
+                        && tri_double_area_robust(positions, t2) > area_eps
+                    {
+                        // Guard against flipping across a sharp non-coplanar dihedral crease or folding into a fin.
+                        let opp_da = tri_double_area_robust(positions, opp);
+                        let opp_n = (positions[opp[1] as usize] - positions[opp[0] as usize])
+                            .cross(positions[opp[2] as usize] - positions[opp[0] as usize])
+                            .normalize_or_zero();
+                        let n1 = (positions[t1[1] as usize] - positions[t1[0] as usize])
+                            .cross(positions[t1[2] as usize] - positions[t1[0] as usize])
+                            .normalize_or_zero();
+                        let n2 = (positions[t2[1] as usize] - positions[t2[0] as usize])
+                            .cross(positions[t2[2] as usize] - positions[t2[0] as usize])
+                            .normalize_or_zero();
+                        if (opp_da > area_eps && (opp_n.dot(n1) < 0.25 || opp_n.dot(n2) < 0.25))
+                            || (opp_da <= area_eps && n1.dot(n2) < 0.25)
+                        {
+                            continue;
+                        }
+                        tris[t_idx] = t1;
+                        tris[t_opp] = t2;
+                        fixed = true;
+                        break;
+                    }
+                }
+            }
+            if fixed {
+                break;
+            }
+
+            // Strategy 2: Link-safe shortest-edge collapse (eliminates tiny-edge slivers while preserving 2-manifoldness).
+            edges.reverse();
+            for &(u, v, w1, edge_len_sq) in &edges {
+                if edge_len_sq > max_collapse_len_sq
+                    || he_map.get(&(u, v)).copied() != Some(Some(t_idx))
+                {
+                    continue;
+                }
+                let Some(Some(t_opp)) = he_map.get(&(v, u)).copied() else {
+                    continue;
+                };
+                if t_opp == t_idx {
+                    continue;
+                }
                 let opp = tris[t_opp];
-                let d = if opp[0] != u && opp[0] != v {
+                let w2 = if opp[0] != u && opp[0] != v {
                     opp[0]
                 } else if opp[1] != u && opp[1] != v {
                     opp[1]
                 } else {
                     opp[2]
                 };
-                if d == w || d == u || d == v {
+                if w1 == w2 || w2 == u || w2 == v {
                     continue;
                 }
-                let diag_key = if w < d { (w, d) } else { (d, w) };
-                if undirected_edges.contains(&diag_key) {
-                    continue;
-                }
-                let t1 = [u, d, w];
-                let t2 = [d, v, w];
-                if tri_double_area_robust(positions, t1) > AREA_EPS
-                    && tri_double_area_robust(positions, t2) > AREA_EPS
+                // Exact topological link condition: N(u) ∩ N(v) == {w1, w2}, and both w1/w2 have degree >= 4.
+                let common_count = vert_nbrs[u as usize]
+                    .intersection(&vert_nbrs[v as usize])
+                    .count();
+                if common_count != 2
+                    || !vert_nbrs[u as usize].contains(&w1)
+                    || !vert_nbrs[u as usize].contains(&w2)
+                    || !vert_nbrs[v as usize].contains(&w1)
+                    || !vert_nbrs[v as usize].contains(&w2)
+                    || vert_nbrs[w1 as usize].len() < 4
+                    || vert_nbrs[w2 as usize].len() < 4
                 {
-                    tris[t_idx] = t1;
-                    tris[t_opp] = t2;
+                    continue;
+                }
+
+                // Collect all triangles incident to u or v except the two being collapsed.
+                let mut inc_tris: Vec<usize> = Vec::new();
+                for &ti in &vert_tris[u as usize] {
+                    if ti != t_idx && ti != t_opp {
+                        inc_tris.push(ti);
+                    }
+                }
+                for &ti in &vert_tris[v as usize] {
+                    if ti != t_idx && ti != t_opp {
+                        inc_tris.push(ti);
+                    }
+                }
+                inc_tris.sort_unstable();
+                inc_tris.dedup();
+
+                let old_metrics: Vec<(f32, Vec3)> = inc_tris
+                    .iter()
+                    .map(|&ti| {
+                        let t = tris[ti];
+                        let da = tri_double_area_robust(positions, t);
+                        let n = (positions[t[1] as usize] - positions[t[0] as usize])
+                            .cross(positions[t[2] as usize] - positions[t[0] as usize])
+                            .normalize_or_zero();
+                        (da, n)
+                    })
+                    .collect();
+
+                let pu = positions[u as usize];
+                let pv = positions[v as usize];
+                let candidates_p = [pv, pu, (pu + pv) * 0.5];
+                let mut best_p: Option<(f32, Vec3)> = None;
+
+                for cand_p in candidates_p {
+                    let old_pv = positions[v as usize];
+                    positions[v as usize] = cand_p;
+                    let mut min_healthy_area = f32::INFINITY;
+                    let mut ok = true;
+                    for (idx_in_inc, &ti) in inc_tris.iter().enumerate() {
+                        let old_t = tris[ti];
+                        let (old_da, old_n) = old_metrics[idx_in_inc];
+                        let new_t = [
+                            if old_t[0] == u { v } else { old_t[0] },
+                            if old_t[1] == u { v } else { old_t[1] },
+                            if old_t[2] == u { v } else { old_t[2] },
+                        ];
+                        let new_da = tri_double_area_robust(positions, new_t);
+                        if old_da > area_eps {
+                            let new_n = (positions[new_t[1] as usize]
+                                - positions[new_t[0] as usize])
+                                .cross(positions[new_t[2] as usize] - positions[new_t[0] as usize])
+                                .normalize_or_zero();
+                            if new_da <= area_eps || old_n.dot(new_n) < 0.25 {
+                                ok = false;
+                                break;
+                            }
+                            min_healthy_area = min_healthy_area.min(new_da);
+                        } else if new_da < old_da * 0.5 {
+                            // Neighbor was already a sliver (to be cleaned on the next pass);
+                            // only reject if this collapse shrinks it further.
+                            ok = false;
+                            break;
+                        }
+                    }
+                    positions[v as usize] = old_pv;
+                    if ok && best_p.is_none_or(|(ba, _)| min_healthy_area > ba) {
+                        best_p = Some((min_healthy_area, cand_p));
+                    }
+                }
+
+                if let Some((_, cand_p)) = best_p {
+                    positions[v as usize] = cand_p;
+                    for tri in tris.iter_mut() {
+                        for idx in tri.iter_mut() {
+                            if *idx == u {
+                                *idx = v;
+                            }
+                        }
+                    }
+                    let hi = t_idx.max(t_opp);
+                    let lo = t_idx.min(t_opp);
+                    tris.swap_remove(hi);
+                    provenance.swap_remove(hi);
+                    tris.swap_remove(lo);
+                    provenance.swap_remove(lo);
+                    collapsed_any = true;
                     fixed = true;
                     break;
                 }
             }
-        }
-        if fixed {
-            continue;
-        }
-
-        // Strategy 2: Link-safe shortest-edge collapse (eliminates tiny-edge slivers while preserving 2-manifoldness).
-        edges.reverse();
-        for &(u, v, w1, _) in &edges {
-            let Some(Some(t_opp)) = he_map.get(&(v, u)).copied() else {
-                continue;
-            };
-            if t_opp == t_idx {
-                continue;
-            }
-            let opp = tris[t_opp];
-            let w2 = if opp[0] != u && opp[0] != v {
-                opp[0]
-            } else if opp[1] != u && opp[1] != v {
-                opp[1]
-            } else {
-                opp[2]
-            };
-            if w1 == w2 || w2 == u || w2 == v {
-                continue;
-            }
-            // Exact topological link condition: N(u) ∩ N(v) == {w1, w2}, and both w1/w2 have degree >= 4.
-            let common_count = vert_nbrs[u as usize]
-                .intersection(&vert_nbrs[v as usize])
-                .count();
-            if common_count != 2
-                || !vert_nbrs[u as usize].contains(&w1)
-                || !vert_nbrs[u as usize].contains(&w2)
-                || !vert_nbrs[v as usize].contains(&w1)
-                || !vert_nbrs[v as usize].contains(&w2)
-                || vert_nbrs[w1 as usize].len() < 4
-                || vert_nbrs[w2 as usize].len() < 4
-            {
-                continue;
-            }
-
-            // Collect all triangles incident to u or v except the two being collapsed.
-            let mut inc_tris: Vec<usize> = Vec::new();
-            for &ti in &vert_tris[u as usize] {
-                if ti != t_idx && ti != t_opp {
-                    inc_tris.push(ti);
-                }
-            }
-            for &ti in &vert_tris[v as usize] {
-                if ti != t_idx && ti != t_opp {
-                    inc_tris.push(ti);
-                }
-            }
-            inc_tris.sort_unstable();
-            inc_tris.dedup();
-
-            let pu = positions[u as usize];
-            let pv = positions[v as usize];
-            let candidates = [pv, pu, (pu + pv) * 0.5];
-            let mut best_p: Option<(f32, Vec3)> = None;
-
-            for cand_p in candidates {
-                let old_pv = positions[v as usize];
-                positions[v as usize] = cand_p;
-                let mut min_area = f32::INFINITY;
-                let mut ok = true;
-                for &ti in &inc_tris {
-                    let old_t = tris[ti];
-                    let new_t = [
-                        if old_t[0] == u { v } else { old_t[0] },
-                        if old_t[1] == u { v } else { old_t[1] },
-                        if old_t[2] == u { v } else { old_t[2] },
-                    ];
-                    let area = tri_double_area_robust(positions, new_t);
-                    if area <= AREA_EPS {
-                        ok = false;
-                        break;
-                    }
-                    min_area = min_area.min(area);
-                }
-                positions[v as usize] = old_pv;
-                if ok && best_p.is_none_or(|(ba, _)| min_area > ba) {
-                    best_p = Some((min_area, cand_p));
-                }
-            }
-
-            if let Some((_, cand_p)) = best_p {
-                positions[v as usize] = cand_p;
-                for tri in tris.iter_mut() {
-                    for idx in tri.iter_mut() {
-                        if *idx == u {
-                            *idx = v;
-                        }
-                    }
-                }
-                let hi = t_idx.max(t_opp);
-                let lo = t_idx.min(t_opp);
-                tris.swap_remove(hi);
-                provenance.swap_remove(hi);
-                tris.swap_remove(lo);
-                provenance.swap_remove(lo);
-                collapsed_any = true;
-                fixed = true;
+            if fixed {
                 break;
             }
         }
@@ -809,7 +926,7 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-fn manifold_mesh_defects(geo: &Geometry) -> (usize, usize, usize, usize) {
+fn manifold_mesh_defects(geo: &Geometry, double_area_eps: f32) -> (usize, usize, usize, usize) {
     let pos = geo.positions();
     let pt_count = geo.point_count();
     let mut deg = 0usize;
@@ -829,7 +946,10 @@ fn manifold_mesh_defects(geo: &Geometry) -> (usize, usize, usize, usize) {
             continue;
         }
         let mut has_dup_adj = false;
-        let mut newell = Vec3::ZERO;
+        let p0 = pos[pts[0] as usize];
+        let mut newell_x = 0.0f64;
+        let mut newell_y = 0.0f64;
+        let mut newell_z = 0.0f64;
         for k in 0..n {
             let u = pts[k];
             let v = pts[(k + 1) % n];
@@ -854,11 +974,18 @@ fn manifold_mesh_defects(geo: &Geometry) -> (usize, usize, usize, usize) {
 
             let pu = pos[u as usize];
             let pv = pos[v as usize];
-            newell.x += (pu.y - pv.y) * (pu.z + pv.z);
-            newell.y += (pu.z - pv.z) * (pu.x + pv.x);
-            newell.z += (pu.x - pv.x) * (pu.y + pv.y);
+            let ux = pu.x as f64 - p0.x as f64;
+            let uy = pu.y as f64 - p0.y as f64;
+            let uz = pu.z as f64 - p0.z as f64;
+            let vx = pv.x as f64 - p0.x as f64;
+            let vy = pv.y as f64 - p0.y as f64;
+            let vz = pv.z as f64 - p0.z as f64;
+            newell_x += (uy - vy) * (uz + vz);
+            newell_y += (uz - vz) * (ux + vx);
+            newell_z += (ux - vx) * (uy + vy);
         }
-        if has_dup_adj || !newell.is_finite() || newell.length() <= 1e-9 {
+        let newell_len = (newell_x * newell_x + newell_y * newell_y + newell_z * newell_z).sqrt();
+        if has_dup_adj || !newell_len.is_finite() || newell_len <= double_area_eps as f64 {
             deg += 1;
         }
     }
@@ -2057,7 +2184,7 @@ fn try_partitioned_halfspace_clip(
     if n_straddle == 0 && n_discard == 0 {
         // Every single component is strictly on the kept side — verify input is manifold-valid only if small,
         // or check zero boundary/non-manifold defects so non-watertight inputs still error consistently!
-        let (_, nm_e, _, bnd) = manifold_mesh_defects(input);
+        let (_, nm_e, _, bnd) = manifold_mesh_defects(input, 2.5e-12);
         if nm_e > 0 || bnd > 0 {
             return Ok(None);
         }
@@ -2082,7 +2209,7 @@ fn try_partitioned_halfspace_clip(
     let mut pieces: Vec<Geometry> = Vec::with_capacity(2);
     if n_untouched > 0 {
         let mut untouched_geo = subset_polygon_primitives(input, &untouched_mask)?;
-        let (_, nm_e, _, bnd) = manifold_mesh_defects(&untouched_geo);
+        let (_, nm_e, _, bnd) = manifold_mesh_defects(&untouched_geo, 2.5e-12);
         if nm_e > 0 || bnd > 0 {
             // Fall back to full Manifold path so `from_mesh_gl_robust` or error reporting runs identically
             return Ok(None);
@@ -2190,7 +2317,13 @@ fn eval_clip_manifold_core(
                 }
             }
         };
-        let (deg, nm_e, nm_v, bnd) = manifold_mesh_defects(&out);
+        let clip_diag = out
+            .compute_bounds()
+            .map(|b| (b.max_vec() - b.min_vec()).length())
+            .filter(|d| d.is_finite() && *d > 1e-4)
+            .unwrap_or(1.0);
+        let clip_eps = ((clip_diag as f64) * (clip_diag as f64) * 1e-8).clamp(2.5e-12, 2e-9) as f32;
+        let (deg, nm_e, nm_v, bnd) = manifold_mesh_defects(&out, clip_eps);
         Ok((out, (nm_e + nm_v + bnd, deg)))
     };
 
