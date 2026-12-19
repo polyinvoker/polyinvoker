@@ -1448,7 +1448,7 @@ impl McpServer {
                     (exp_t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
                 let file_bytes = fs::metadata(&safe_output).map(|m| m.len()).unwrap_or(0);
 
-                let mut roundtrip_health = None;
+                let mut roundtrip_ver: Option<crate::RoundtripVerification> = None;
                 let mut roundtrip_regressed = false;
                 if verify_roundtrip
                     && safe_output
@@ -1460,14 +1460,14 @@ impl McpServer {
                                 || e.eq_ignore_ascii_case("obj")
                         })
                 {
-                    let (rt_h, regressed) = crate::verify_exported_mesh_roundtrip(
+                    let rt = crate::verify_exported_mesh_roundtrip(
                         &safe_output,
                         &eval_out.geometry,
                         &eval_out.report,
                         &insp_opts,
                     )?;
-                    roundtrip_regressed = regressed;
-                    roundtrip_health = Some(rt_h);
+                    roundtrip_regressed = rt.regressed;
+                    roundtrip_ver = Some(rt);
                 }
 
                 let mut summary = json!({
@@ -1484,9 +1484,14 @@ impl McpServer {
                     "export_time_ms": export_time_ms,
                     "content_hash": eval_out.report.content_hash
                 });
-                if let Some(rh) = roundtrip_health {
-                    summary["roundtrip_health"] = json!(rh);
-                    summary["roundtrip_regressed"] = json!(roundtrip_regressed);
+                if let Some(rt) = roundtrip_ver {
+                    summary["roundtrip_health"] = json!(rt.health);
+                    summary["roundtrip_regressed"] = json!(rt.regressed);
+                    summary["expected_primitives"] = json!(rt.expected_primitives);
+                    summary["actual_primitives"] = json!(rt.actual_primitives);
+                    if !rt.reasons.is_empty() {
+                        summary["roundtrip_reasons"] = json!(rt.reasons);
+                    }
                 }
                 ToolCallOutput::text_with_format(&summary, roundtrip_regressed, false)
             }

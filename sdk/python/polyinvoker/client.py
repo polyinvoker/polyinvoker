@@ -677,6 +677,7 @@ class McpClient:
         self,
         *,
         graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
         path: str | Path | None = None,
         strict: bool = False,
         compact_report: bool = True,
@@ -688,10 +689,59 @@ class McpClient:
             "strict": strict,
             "compact_report": compact_report,
         }
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dict(graph)
+            elif isinstance(graph, str):
+                args["graph"] = graph
+            else:
+                raise TypeError(
+                    f"Unsupported `graph` type {type(graph).__name__}; expected Graph, Subgraph, Mapping, or str"
+                )
         if path is not None:
             args["path"] = str(path)
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("validate_asset", args, raise_on_error=raise_on_error)
+
+    def verify_sweeps(
+        self,
+        param_sets: Sequence[Mapping[str, Any]],
+        *,
+        graph_id: str = "default",
+        inspection_profile: str | None = None,
+        detect_intersections: bool = True,
+        strict: bool = True,
+        restore_after: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Runs multiple parameter presets over the warm in-memory DAG and validates each one."""
+        ckpt = "__sdk_sweep_base"
+        if restore_after:
+            self.checkpoint(ckpt, graph_id=graph_id)
+        results: list[dict[str, Any]] = []
+        try:
+            for preset in param_sets:
+                self.set_params(
+                    preset,
+                    graph_id=graph_id,
+                    inspection_level="fast",
+                    compact_report=True,
+                    raise_on_error=False,
+                )
+                val = self.validate_asset(
+                    graph_id=graph_id,
+                    inspection_profile=inspection_profile,
+                    detect_intersections=detect_intersections,
+                    strict=strict,
+                    compact_report=True,
+                    raise_on_error=False,
+                )
+                results.append({"params": dict(preset), "validation": val})
+        finally:
+            if restore_after:
+                self.restore(ckpt, graph_id=graph_id, inspection_level="none", compact_report=True)
+        return results
 
     def render_sheet(
         self,

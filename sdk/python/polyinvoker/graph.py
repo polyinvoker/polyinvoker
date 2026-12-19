@@ -99,6 +99,10 @@ def assert_no_intersections() -> str:
     return "intersecting_pairs == 0"
 
 
+def assert_grounded(tol: float = 0.0005) -> str:
+    return f"abs(bounds.min.y) <= {tol}"
+
+
 def assert_clean_uv(min_coverage: float | None = None) -> list[str]:
     rules = [
         "uv.has_uv == true",

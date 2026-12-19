@@ -1730,5 +1730,59 @@ assertions = ["attrib.wear.mean >= 0.4", "bbox.size.x <= 0.3"]
         String::from_utf8_lossy(&tree_out.stderr)
     );
 
+    // Regression P3: Standard-profile GLB `--verify-export` & `inspect` preserve 3um micro-edges
+    // (typical Manifold boolean/bevel slivers) without dropping triangles, and `abs()` works in assertions!
+    let micro_graph = r#"
+[nodes.a]
+op = "box"
+size = [0.4, 0.2, 0.3]
+center = [0.0, 0.1, 0.0]
+
+[nodes.b]
+op = "box"
+size = [0.4, 0.2, 0.3]
+center = [0.000003, 0.100003, 0.05]
+
+[nodes.u]
+op = "boolean"
+inputs = ["a", "b"]
+mode = "union"
+
+[output]
+target = "u"
+assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y) <= 0.00025"]
+"#;
+    let micro_toml = tmp_dir.join("micro_bool.toml");
+    let micro_glb = tmp_dir.join("micro_bool.glb");
+    fs::write(&micro_toml, micro_graph).unwrap();
+    let micro_eval = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "eval",
+            micro_toml.to_str().unwrap(),
+            "--out",
+            micro_glb.to_str().unwrap(),
+            "--verify-export",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        micro_eval.status.success(),
+        "standard-profile 3um boolean --verify-export failed: {}",
+        String::from_utf8_lossy(&micro_eval.stderr)
+    );
+    let micro_eval_json: serde_json::Value = serde_json::from_slice(&micro_eval.stdout).unwrap();
+    let micro_insp = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args(["inspect", micro_glb.to_str().unwrap(), "--compact"])
+        .output()
+        .unwrap();
+    assert!(micro_insp.status.success());
+    let micro_insp_json: serde_json::Value = serde_json::from_slice(&micro_insp.stdout).unwrap();
+    assert_eq!(
+        micro_insp_json["counts"]["primitives"], micro_eval_json["counts"]["primitives"],
+        "standard-profile GLB inspect must not collapse 3um boolean triangles"
+    );
+    assert_eq!(micro_insp_json["topology_health"]["is_manifold"], true);
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

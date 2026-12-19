@@ -4740,5 +4740,43 @@ mod tests {
         ];
         let mixed_val = build_validation_report(&mixed_rep);
         assert_eq!(mixed_val.primary_focus_bounds, Some(warn_fb));
+
+        // 7. Regression P3: Assertion DSL supports abs(), min/max, floor/ceil/round/sqrt, and + - * / arithmetic!
+        let grounded_box = Geometry::from_points_and_polygons(
+            box_mesh(Vec3::new(-0.5, -0.0001, -0.5), Vec3::new(0.5, 0.9999, 0.5)).0,
+            &box_mesh(Vec3::new(-0.5, -0.0001, -0.5), Vec3::new(0.5, 0.9999, 0.5)).1,
+        )
+        .unwrap();
+        let math_assertions = vec![
+            "abs(bounds.min.y) <= 0.00025".to_string(),
+            "abs(bbox.centroid.x) + abs(bbox.centroid.z) <= 1e-6".to_string(),
+            "bbox.max.y - bbox.min.y == 1.0".to_string(),
+            "min(bbox.size.x, bbox.size.y, bbox.size.z) >= 0.99".to_string(),
+            "max(bbox.size.x, bbox.size.y) <= 1.01".to_string(),
+            "sqrt(4.0) == 2.0 && floor(1.9) == 1.0 && ceil(1.1) == 2.0 && round(1.6) == 2.0"
+                .to_string(),
+            "-bbox.min.y >= 0.0 && (bbox.size.x + bbox.size.z) * 0.5 == 1.0".to_string(),
+            "!(false && (1 / 0 == 0))".to_string(),
+        ];
+        let rep_math = inspect_geometry(
+            "math_assertions",
+            &grounded_box,
+            0.0,
+            false,
+            &math_assertions,
+        )
+        .unwrap();
+        assert!(
+            rep_math.assertions_passed,
+            "{:?}",
+            rep_math.assertion_results
+        );
+        assert_eq!(
+            assertions::referenced_metrics("abs(bounds.min.y) <= 0.00025"),
+            vec!["bounds.min.y".to_string()]
+        );
+        assert!(assertions::eval_single_assertion(&rep_math, "1 / 0 == 0").is_err());
+        assert!(assertions::eval_single_assertion(&rep_math, "bogus(1) == 1").is_err());
+        assert!(assertions::eval_single_assertion(&rep_math, "sqrt(-1) == 0").is_err());
     }
 }

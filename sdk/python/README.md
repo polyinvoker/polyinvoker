@@ -13,6 +13,7 @@ from polyinvoker import (
     Inspection,
     McpClient,
     PolyInvoker,
+    assert_grounded,
     assert_no_floating,
     assert_no_intersections,
     default_solid_assertions,
@@ -32,20 +33,22 @@ part = body - bore  # CSG boolean subtract (`|` union, `&` intersect, `+` merge)
 
 g.set_output(
     part,
-    assertions=[*default_solid_assertions(), assert_no_floating(), assert_no_intersections()],
+    assertions=[*default_solid_assertions(), assert_grounded(0.0005), assert_no_floating(), assert_no_intersections()],
 )
 
-# Stateless CLI runner (auto-detects `polyi` on PATH, POLYINVOKER_BIN, or repo target/)
+# Recommended for iterative editing, multi-node inspection, and parameter sweeps:
+# persistent stdio MCP client with sub-millisecond in-memory DAG & GeoReport caching
+with McpClient(root=".") as mcp:
+    mcp.eval_graph(g, compact_report=True, render_path="part.png", views="orbit6", overwrite=True)
+    sweeps = mcp.verify_sweeps([{"width": 0.16}, {"width": 0.24}], inspection_profile="mechanical")
+    mcp.checkpoint("v1")
+    mcp.set_params({"width": 0.24}, rollback_on_failure=True)
+    mcp.export_asset("part_wide.glb", verify_roundtrip=True, overwrite=True)
+
+# One-shot stateless CLI runner (auto-detects `polyi` on PATH, POLYINVOKER_BIN, or repo target/)
 polyi = PolyInvoker()
 report = polyi.eval(g, out="part.glb", verify_export=True)
 validation = polyi.validate("part.glb", profile="mechanical", detect_intersections=True, strict=True)
-
-# Persistent stdio MCP client with sub-millisecond in-memory DAG caching
-with McpClient(root=".") as mcp:
-    mcp.eval_graph(g, compact_report=True)
-    mcp.checkpoint("v1")
-    mcp.set_params({"width": 0.24}, rollback_on_failure=True)
-    mcp.export_asset("part_wide.glb", verify_roundtrip=True)
 ```
 
 Or install in editable mode:

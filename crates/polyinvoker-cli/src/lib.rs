@@ -645,16 +645,14 @@ pub(crate) fn import_weld_tolerance(
     bounds: Option<&polyinvoker_inspect::BoundsReport>,
 ) -> f32 {
     let resolved = insp_opts.resolve(bounds);
-    (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5)
+    (resolved.min_triangle_area.sqrt() * 0.025).clamp(1e-8, 5e-7)
 }
 
 pub(crate) fn import_mesh_for_inspection(
     path: &Path,
     insp_opts: &InspectionOptions,
 ) -> Result<Geometry> {
-    if insp_opts.profile == polyinvoker_inspect::InspectionProfile::Auto
-        && insp_opts.min_triangle_area.is_none()
-    {
+    if insp_opts.min_triangle_area.is_none() {
         Ok(import_mesh_file_auto_weld(path)?)
     } else {
         let weld_tol = import_weld_tolerance(insp_opts, None);
@@ -726,23 +724,35 @@ fn count_expected_exported_prims(
     (expected, all_manifold, all_watertight)
 }
 
+pub(crate) struct RoundtripVerification {
+    pub(crate) health: polyinvoker_inspect::TopologyHealth,
+    pub(crate) regressed: bool,
+    pub(crate) reasons: Vec<String>,
+    pub(crate) expected_primitives: usize,
+    pub(crate) actual_primitives: usize,
+}
+
 pub(crate) fn verify_exported_mesh_roundtrip(
     out_path: &Path,
     src_geo: &Geometry,
     src_report: &GeoReport,
     base_insp_opts: &InspectionOptions,
-) -> Result<(polyinvoker_inspect::TopologyHealth, bool)> {
+) -> Result<RoundtripVerification> {
     let mut rt_opts = base_insp_opts.clone();
     rt_opts.level = rt_opts.level.at_least(InspectionLevel::Fast);
-    let weld_tol = match src_report
-        .inspection
-        .filter(|i| i.level.rank() >= InspectionLevel::Fast.rank())
-    {
-        Some(resolved) => (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5),
-        None => import_weld_tolerance(&rt_opts, src_report.bounds.as_ref()),
-    };
-    let reimp = import_mesh_file_with_weld(out_path, weld_tol)
-        .with_context(|| format!("failed to re-import '{}'", out_path.display()))?;
+    let reimp = if base_insp_opts.min_triangle_area.is_none() {
+        import_mesh_file_auto_weld(out_path)
+    } else {
+        let weld_tol = match src_report
+            .inspection
+            .filter(|i| i.level.rank() >= InspectionLevel::Fast.rank())
+        {
+            Some(resolved) => (resolved.min_triangle_area.sqrt() * 0.025).clamp(1e-8, 5e-7),
+            None => import_weld_tolerance(&rt_opts, src_report.bounds.as_ref()),
+        };
+        import_mesh_file_with_weld(out_path, weld_tol)
+    }
+    .with_context(|| format!("failed to re-import '{}'", out_path.display()))?;
     let rt = inspect_geometry_with_options(
         "exported_roundtrip",
         &reimp,
@@ -786,24 +796,63 @@ pub(crate) fn verify_exported_mesh_roundtrip(
         src_h.is_watertight && protos_watertight
     };
 
-    let regressed = if src_has_instances && !src_has_surface {
-        prims_lost
-            || rt_h.has_nan
-            || (expect_manifold && !rt_h.is_manifold)
-            || (expect_watertight && !rt_h.is_watertight)
-            || rt_h.degenerate_faces > 0
-            || rt_h.non_manifold_edges > 0
-            || rt_h.non_manifold_vertices > 0
-    } else {
-        prims_lost
-            || rt_h.has_nan
-            || (expect_manifold && !rt_h.is_manifold)
-            || (expect_watertight && !rt_h.is_watertight)
-            || (expect_manifold && rt_h.non_manifold_edges > src_h.non_manifold_edges)
-            || (expect_manifold && rt_h.non_manifold_vertices > src_h.non_manifold_vertices)
-            || (expect_manifold && rt_h.degenerate_faces > src_h.degenerate_faces)
-    };
-    Ok((rt_h, regressed))
+    let mut reasons = Vec::new();
+    if prims_lost {
+        reasons.push(format!(
+            "primitive_count_dropped (expected {expected_prims}, got {})",
+            rt.counts.primitives
+        ));
+    }
+    if rt_h.has_nan {
+        reasons.push("reimported_mesh_has_nan".to_string());
+    }
+    if expect_manifold && !rt_h.is_manifold {
+        reasons.push("lost_manifoldness".to_string());
+    }
+    if expect_watertight && !rt_h.is_watertight {
+        reasons.push("lost_watertightness".to_string());
+    }
+    if src_has_instances && !src_has_surface {
+        if rt_h.degenerate_faces > 0 {
+            reasons.push(format!("degenerate_faces ({})", rt_h.degenerate_faces));
+        }
+        if rt_h.non_manifold_edges > 0 {
+            reasons.push(format!("non_manifold_edges ({})", rt_h.non_manifold_edges));
+        }
+        if rt_h.non_manifold_vertices > 0 {
+            reasons.push(format!(
+                "non_manifold_vertices ({})",
+                rt_h.non_manifold_vertices
+            ));
+        }
+    } else if expect_manifold {
+        if rt_h.non_manifold_edges > src_h.non_manifold_edges {
+            reasons.push(format!(
+                "non_manifold_edges_increased ({} -> {})",
+                src_h.non_manifold_edges, rt_h.non_manifold_edges
+            ));
+        }
+        if rt_h.non_manifold_vertices > src_h.non_manifold_vertices {
+            reasons.push(format!(
+                "non_manifold_vertices_increased ({} -> {})",
+                src_h.non_manifold_vertices, rt_h.non_manifold_vertices
+            ));
+        }
+        if rt_h.degenerate_faces > src_h.degenerate_faces {
+            reasons.push(format!(
+                "degenerate_faces_increased ({} -> {})",
+                src_h.degenerate_faces, rt_h.degenerate_faces
+            ));
+        }
+    }
+
+    Ok(RoundtripVerification {
+        health: rt_h,
+        regressed: !reasons.is_empty(),
+        reasons,
+        expected_primitives: expected_prims,
+        actual_primitives: rt.counts.primitives,
+    })
 }
 
 fn run() -> Result<ExitCode> {
@@ -878,7 +927,7 @@ fn run() -> Result<ExitCode> {
                     total_exp_ms += export_t0.elapsed().as_secs_f64() * 1000.0;
 
                     if verify_export && is_mesh_asset_path(out_path) {
-                        let (rt_h, regressed) = verify_exported_mesh_roundtrip(
+                        let rt = verify_exported_mesh_roundtrip(
                             out_path,
                             &eval_out.geometry,
                             &eval_out.report,
@@ -887,11 +936,15 @@ fn run() -> Result<ExitCode> {
                         .with_context(|| {
                             format!("--verify-export failed for '{}'", out_path.display())
                         })?;
-                        if regressed {
+                        if rt.regressed {
                             bail!(
-                                "--verify-export detected topology or primitive-count regression after re-importing '{}': source={:?}, roundtrip={rt_h:?}",
+                                "--verify-export detected regression after re-importing '{}': reasons=[{}], expected_primitives={}, actual_primitives={}, source={:?}, roundtrip={:?}",
                                 out_path.display(),
-                                eval_out.report.topology_health
+                                rt.reasons.join("; "),
+                                rt.expected_primitives,
+                                rt.actual_primitives,
+                                eval_out.report.topology_health,
+                                rt.health
                             );
                         }
                     }

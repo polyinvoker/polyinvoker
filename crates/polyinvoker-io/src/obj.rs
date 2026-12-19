@@ -753,9 +753,9 @@ fn import_obj_str_impl(
             0.0
         };
         if diag.is_finite() && diag > 0.0 {
-            (diag * 2.5e-6).clamp(1e-7, 1e-5)
+            (diag * 5e-7).clamp(1e-8, 5e-7)
         } else {
-            1e-7
+            1e-8
         }
     } else {
         weld_distance

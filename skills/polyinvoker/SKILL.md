@@ -105,8 +105,44 @@ When close-up sculptural or industrial showcase quality is requested (tag `@mate
 
 ---
 
-## Fast Low-Token MCP Iteration Workflow
+## Fast Low-Token Iteration Workflows (Python SDK & MCP)
 
+### Preferred for Complex / Parametric Assets: Zero-Dependency Python Graph Builder SDK (`sdk/python/`)
+When building multi-part mechanical, modular, or parametric assemblies (especially `> 12` nodes or repeated bolt/flange/linkage patterns), author a concise Python script using `polyinvoker` (`Graph`, `Subgraph`, `Inspection`, `McpClient`, `PolyInvoker`) instead of hand-writing verbose raw TOML.
+
+**IMPORTANT PERFORMANCE RULE**: Whenever inspecting multiple intermediate nodes, iterating edits, or testing parameter sweeps, ALWAYS use a single persistent `with McpClient(root=".") as mcp:` session (sub-millisecond in-memory DAG & `GeoReport` cache) rather than calling cold `PolyInvoker.eval`/`inspect` inside a Python loop!
+
+```python
+from polyinvoker import (
+    Graph, Inspection, McpClient,
+    default_solid_assertions, assert_grounded, assert_no_floating, assert_no_intersections,
+)
+
+g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+w = g.param("width", 0.08)
+base = g.box([w, 0.02, 0.06], grounded=True, name="base").bevel(width=0.001, segments=1)
+bore = g.cylinder(radius=0.008, height=0.04, center=[0.0, 0.01, 0.0], name="bore")
+part = base - bore  # `+` merge, `|` union, `-` subtract, `&` intersect
+g.set_output(
+    part,
+    assertions=[*default_solid_assertions(), assert_grounded(0.00025), assert_no_floating(), assert_no_intersections()],
+)
+g.save("part.toml")
+
+with McpClient(root=".") as mcp:
+    rep = mcp.eval_graph(g, compact_report=True, render_path="part.png", views="orbit6", overwrite=True)
+    # Inspect any intermediate node at 0.4ms from the warm DAG cache:
+    # mcp.inspect_node(node="base", compact_report=True)
+    # Test multiple parameter presets cleanly over the warm DAG:
+    # sweeps = mcp.verify_sweeps([{"width": 0.06}, {"width": 0.12}], inspection_profile="mechanical")
+    val = mcp.validate_asset(inspection_profile="mechanical", detect_intersections=True, strict=True)
+    exp = mcp.export_asset("part.glb", verify_roundtrip=True, overwrite=True)
+```
+- Arithmetic on `ParamRef` (`w * 0.5`, `expr_clamp(...)`, `expr_min(...)`, `expr_max(...)`, `expr_vec3(...)`) compiles directly to safe `$eval(...)` expressions; attribute operators accept `attr_name=` (never colliding with node `name=`).
+- Assertions natively support `abs(...)`, `min(...)`, `max(...)`, `floor(...)`, `ceil(...)`, `round(...)`, `sqrt(...)`, and `+ - * /` arithmetic (e.g. `abs(bounds.min.y) <= 0.00025` or `assert_grounded(0.00025)`).
+- Use `Subgraph("name", input_ports=["base"], params={...})` for reusable sub-assemblies, and `PolyInvoker()` only for simple one-shot CLI evaluation/rendering/validation.
+
+### Direct MCP JSON-RPC Workflow
 1. **Discover**: `list_operators(category="...")` → `get_operator_schema(op="...")`.
 2. **Build, Checkpoint & Batch-Patch**:
    - Create session via `eval_graph(graph={...}, inspection_profile="auto", compact_report=true, render_path="stage1.png", views="orbit6", overwrite=true)`.

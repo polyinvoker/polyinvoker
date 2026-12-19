@@ -24,6 +24,7 @@ from polyinvoker import (  # noqa: E402
     PolyInvoker,
     PolyInvokerError,
     Subgraph,
+    assert_grounded,
     assert_manifold,
     assert_no_floating,
     assert_no_intersections,
@@ -411,10 +412,33 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
-            # P-H6: McpClient accepts dict graph, rejects invalid type, and returns inline_base64 images.
+            # P-H6 + P3: McpClient accepts dict graph, validates inline graph, runs warm verify_sweeps,
+            # rejects invalid types, and returns inline_base64 images.
             with McpClient(root=tmp_dir, binary=self.polyi.binary) as mcp:
                 res_dict = mcp.eval_graph(caller.to_dict(), compact_report=True)
                 self.assertTrue(res_dict["report"]["topology_health"]["is_manifold"])
+                val_inline = mcp.validate_asset(graph=caller, inspection_profile="mechanical", strict=True)
+                self.assertTrue(val_inline["strict_passed"])
+
+                # Test assert_grounded + warm verify_sweeps restoring base parameter state
+                sg_g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+                w_p = sg_g.param("w", 0.10)
+                sg_g.set_output(
+                    sg_g.box([w_p, 0.05, 0.05], grounded=True, name="b"),
+                    assertions=[*default_solid_assertions(), assert_grounded(0.00025)],
+                )
+                mcp.eval_graph(sg_g, graph_id="sweep_test", compact_report=True)
+                sweeps = mcp.verify_sweeps(
+                    [{"w": 0.06}, {"w": 0.14}],
+                    graph_id="sweep_test",
+                    inspection_profile="mechanical",
+                    strict=True,
+                )
+                self.assertEqual(len(sweeps), 2)
+                self.assertTrue(all(item["validation"]["strict_passed"] for item in sweeps))
+                restored = mcp.inspect_node(graph_id="sweep_test", compact_report=True)
+                self.assertAlmostEqual(restored["report"]["bounds"]["size"][0], 0.10, places=4)
+
                 with self.assertRaises(TypeError):
                     mcp.eval_graph(123)  # type: ignore[arg-type]
                 rs_inline = mcp.render_sheet("inline.png", views="quad", inline_base64=True, overwrite=True)
