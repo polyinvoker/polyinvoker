@@ -54,6 +54,9 @@ pub struct SubgraphDef {
     pub nodes: BTreeMap<String, Value>,
     /// Target output node of this subgraph.
     pub output: OutputSpec,
+    /// Optional inspection policy declared inside a reusable `.toml` subgraph file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionOptions>,
 }
 
 impl SubgraphDef {

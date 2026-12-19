@@ -182,6 +182,21 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, InspectError> {
     Ok(tokens)
 }
 
+/// Extracts unique metric identifier tokens referenced by an assertion expression
+/// (ignoring string literals so e.g. `groups.foo.domain == "attrib.x"` never triggers promotion).
+pub(crate) fn referenced_metrics(expr: &str) -> Vec<String> {
+    let Ok(tokens) = tokenize(expr) else {
+        return Vec::new();
+    };
+    tokens
+        .into_iter()
+        .filter_map(|t| match t {
+            Token::Ident(name) => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
 fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, InspectError> {
     let axis_idx = |a: &str| -> Option<usize> {
         match a {
@@ -219,6 +234,9 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
         }
         "floating_components" | "topology_health.floating_components" => {
             Ok(Val::Num(report.topology_health.floating_components as f64))
+        }
+        "intersecting_pairs" | "topology_health.intersecting_pairs" => {
+            Ok(Val::Num(report.topology_health.intersecting_pairs as f64))
         }
         "degenerate_faces" | "topology_health.degenerate_faces" => {
             Ok(Val::Num(report.topology_health.degenerate_faces as f64))

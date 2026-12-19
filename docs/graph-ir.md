@@ -8,7 +8,7 @@ polyi schema graph
 
 ## Top-Level Structure
 
-A Graph IR file contains four optional top-level sections:
+A Graph IR file contains five optional top-level sections (`[params]`, `[subgraphs.*]`, `[nodes.*]`, `[output]`, and `[inspection]`):
 
 ```toml
 [params]
@@ -81,10 +81,24 @@ Subgraphs enable modular parameterized kits and utility channels without touchin
 ### 4. `[output]` & Verification Assertions
 
 - `target`: Default node name evaluated by `eval`, `inspect`, `render`, and `serve`.
-- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`, `attrib.<name>.<stat>`, and UV quality metrics `uv.has_uv`, `uv.has_uv2`, `uv.island_count`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.texel_density_cv`).
+- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `intersecting_pairs`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`, `attrib.<name>.<stat>`, and UV quality metrics `uv.has_uv`, `uv.has_uv2`, `uv.island_count`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.texel_density_cv`).
   - Note: `is_manifold` requires a non-empty polygon surface (`polygon_count > 0`) free of degenerate faces, non-manifold edges, pinch vertices, and NaNs; point clouds and polylines report `is_manifold = false`.
   - UV assertions evaluate against `GeoReport.uv_stats` (alias `uv_stats.*`): e.g. `"uv.has_uv == true"`, `"uv.has_uv2 == true"`, `"uv.out_of_bounds_ratio == 0"`, `"uv.flipped_faces == 0"`, `"uv.coverage > 0.35"`, `"uv.island_count >= 1"`.
   - Failing assertions exit with status `2` on CLI (unless `--allow-failed-assertions` is set) and return `"isError": true` alongside the full `GeoReport` JSON payload in MCP `eval_graph` / `patch_node` / `inspect_node` (unless `allow_failed_assertions: true` is set).
+
+### 5. `[inspection]` Scale-Aware Quality Policy
+
+Optional `[inspection]` block configures scale-aware tolerances and inspection depth for `eval`, `inspect`, `validate`, and MCP sessions (overridable via CLI `--profile` / `--level` / `--contact-tolerance` / `--ground-tolerance` / `--min-triangle-area` / `--detect-intersections` or MCP arguments):
+
+```toml
+[inspection]
+profile = "mechanical"      # "standard" | "auto" | "architectural" | "mechanical" | "miniature"
+level = "full"              # "none" | "fast" | "standard" | "full"
+contact_tolerance = 0.0005  # optional override in meters
+ground_tolerance = 0.0005   # optional override in meters
+min_triangle_area = 1e-12   # optional override in m^2
+detect_intersections = true # optional BVH inter-component penetration check
+```
 
 ## Standard Attributes & Generic Engine Pass-Through
 

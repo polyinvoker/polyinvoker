@@ -13,8 +13,8 @@ fn elapsed_ms_since(start: std::time::Instant) -> f64 {
 
 use polyinvoker_geo::{ContentHash, ContentHasher, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, HotNodeReport, InspectionCacheKey, InspectionLevel, InspectionOptions,
-    evaluate_assertions_on_report, inspect_geometry_with_options,
+    GeoReport, HotNodeReport, InspectionCacheKey, InspectionOptions,
+    effective_options_for_assertions, evaluate_assertions_on_report, inspect_geometry_with_options,
 };
 use polyinvoker_ops::{OperatorParams, execute_op};
 
@@ -35,6 +35,8 @@ pub struct DagEvalOutput {
 const MAX_CACHE_ENTRIES: usize = 1024;
 const MAX_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const MAX_REPORT_CACHE_ENTRIES: usize = 1024;
+const MAX_REPORT_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EXTRAS_MEMO_ENTRIES: usize = 64;
 
 #[derive(Debug, Clone)]
 struct DagCacheEntry {
@@ -44,8 +46,57 @@ struct DagCacheEntry {
 
 #[derive(Debug, Clone)]
 struct ReportCacheEntry {
-    report: GeoReport,
+    report: Arc<GeoReport>,
+    estimated_bytes: usize,
     last_used_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ExtrasMemoEntry {
+    geo: Arc<Geometry>,
+    content_hash: ContentHash,
+    last_used_seq: u64,
+}
+
+fn estimate_report_bytes(report: &GeoReport) -> usize {
+    let mut bytes = std::mem::size_of::<GeoReport>();
+    bytes = bytes.saturating_add(report.node.len());
+    bytes = bytes.saturating_add(report.content_hash.len());
+    for (k, _) in report
+        .attributes
+        .point
+        .iter()
+        .chain(report.attributes.vertex.iter())
+        .chain(report.attributes.primitive.iter())
+        .chain(report.attributes.detail.iter())
+    {
+        bytes = bytes.saturating_add(k.len() + 32);
+    }
+    for k in report.attribute_stats.keys() {
+        bytes = bytes.saturating_add(
+            k.len() + std::mem::size_of::<polyinvoker_inspect::AttributeFieldStats>(),
+        );
+    }
+    bytes = bytes.saturating_add(
+        report.floating_details.len()
+            * std::mem::size_of::<polyinvoker_inspect::FloatingComponentReport>(),
+    );
+    bytes = bytes.saturating_add(
+        report.intersecting_pairs.len()
+            * std::mem::size_of::<polyinvoker_inspect::IntersectingPairReport>(),
+    );
+    for hint in &report.craft_hints {
+        bytes =
+            bytes.saturating_add(hint.code.len() + hint.message.len() + hint.suggestion.len() + 64);
+    }
+    for m in &report.markers {
+        bytes = bytes.saturating_add(m.len() + 24);
+    }
+    for k in report.groups.keys() {
+        bytes = bytes
+            .saturating_add(k.len() + std::mem::size_of::<polyinvoker_inspect::GroupSummary>());
+    }
+    bytes
 }
 
 #[derive(Debug, Default)]
@@ -57,7 +108,11 @@ struct DagCacheState {
     /// Content-addressed LRU cache of assertion-free [`GeoReport`] values keyed by
     /// `(geometry_content_hash, InspectionCacheKey)`, decoupling geometry cache hits from heavy inspection.
     report_entries: HashMap<(ContentHash, InspectionCacheKey), ReportCacheEntry>,
+    /// Memoized `[output.extras]` clones `(base_hash, extras_json) -> (Arc<Geometry>, full_content_hash)`
+    /// so cache-hit evaluations never deep-clone or re-hash large meshes just to attach root extras.
+    extras_memo: HashMap<ContentHash, ExtrasMemoEntry>,
     total_bytes: usize,
+    report_bytes: usize,
     next_seq: u64,
 }
 
@@ -136,23 +191,36 @@ impl DagEngine {
         guard.entries.clear();
         guard.arc_bytes_refs.clear();
         guard.report_entries.clear();
+        guard.extras_memo.clear();
         guard.total_bytes = 0;
+        guard.report_bytes = 0;
     }
 
-    fn report_cache_get(&self, key: &(ContentHash, InspectionCacheKey)) -> Option<GeoReport> {
+    fn report_cache_get(&self, key: &(ContentHash, InspectionCacheKey)) -> Option<Arc<GeoReport>> {
         let mut guard = self.lock_cache();
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
         let entry = guard.report_entries.get_mut(key)?;
         entry.last_used_seq = seq;
-        Some(entry.report.clone())
+        Some(Arc::clone(&entry.report))
     }
 
     fn report_cache_insert(&self, key: (ContentHash, InspectionCacheKey), report: GeoReport) {
+        let estimated_bytes = estimate_report_bytes(&report);
+        if estimated_bytes > MAX_REPORT_CACHE_BYTES {
+            return;
+        }
+        let arc_report = Arc::new(report);
         let mut guard = self.lock_cache();
         guard.next_seq = guard.next_seq.saturating_add(1);
         let seq = guard.next_seq;
-        while guard.report_entries.len() >= MAX_REPORT_CACHE_ENTRIES {
+        if let Some(prev) = guard.report_entries.remove(&key) {
+            guard.report_bytes = guard.report_bytes.saturating_sub(prev.estimated_bytes);
+        }
+        while !guard.report_entries.is_empty()
+            && (guard.report_entries.len() >= MAX_REPORT_CACHE_ENTRIES
+                || guard.report_bytes.saturating_add(estimated_bytes) > MAX_REPORT_CACHE_BYTES)
+        {
             let Some(&oldest_key) = guard
                 .report_entries
                 .iter()
@@ -161,12 +229,16 @@ impl DagEngine {
             else {
                 break;
             };
-            guard.report_entries.remove(&oldest_key);
+            if let Some(removed) = guard.report_entries.remove(&oldest_key) {
+                guard.report_bytes = guard.report_bytes.saturating_sub(removed.estimated_bytes);
+            }
         }
+        guard.report_bytes = guard.report_bytes.saturating_add(estimated_bytes);
         guard.report_entries.insert(
             key,
             ReportCacheEntry {
-                report,
+                report: arc_report,
+                estimated_bytes,
                 last_used_seq: seq,
             },
         );
@@ -183,16 +255,12 @@ impl DagEngine {
         assertions: &[String],
         inspection: &InspectionOptions,
     ) -> Result<GeoReport, DagError> {
-        // If `level == Standard` but assertions query `attrib.*`, promote to `Full` so cached
-        // base reports stay deterministic and assertion-independent.
-        let mut effective = inspection.clone();
-        if effective.level == InspectionLevel::Standard
-            && assertions.iter().any(|a| a.contains("attrib."))
-        {
-            effective.level = InspectionLevel::Full;
-        }
+        // Promote effective inspection depth/flags based on metrics referenced in `assertions`
+        // so cached base reports stay assertion-independent and never crash or false-fail.
+        let effective = effective_options_for_assertions(inspection, assertions);
         let cache_key = (geo_hash, effective.cache_key());
-        let mut report = if let Some(mut cached) = self.report_cache_get(&cache_key) {
+        let mut report = if let Some(cached_arc) = self.report_cache_get(&cache_key) {
+            let mut cached = (*cached_arc).clone();
             cached.node = node_name.to_string();
             cached.eval_time_ms = (eval_time_ms * 1000.0).round() / 1000.0;
             cached.inspect_time_ms = Some(0.0);
@@ -393,6 +461,10 @@ impl DagEngine {
         assertions: &[String],
         inspection: &InspectionOptions,
     ) -> Result<DagEvalOutput, DagError> {
+        inspection.validate().map_err(|source| DagError::Inspect {
+            node: target.to_string(),
+            source,
+        })?;
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_start = std::time::Instant::now();
 
@@ -482,6 +554,10 @@ impl DagEngine {
         graph: &GraphIr,
         inspection: &InspectionOptions,
     ) -> Result<DagEvalOutput, DagError> {
+        inspection.validate().map_err(|source| DagError::Inspect {
+            node: "<graph>".to_string(),
+            source,
+        })?;
         #[cfg(not(target_arch = "wasm32"))]
         let pipeline_start = std::time::Instant::now();
 
@@ -620,27 +696,66 @@ impl DagEngine {
             evaluated.insert(node_name.clone(), geo);
         }
 
-        // Inspect target node ONCE (applying root glTF extras if declared), reusing the
-        // content-addressed GeoReport LRU cache whenever the target geometry hash matches!
+        // Inspect target node ONCE (applying root glTF extras if declared), reusing both
+        // memoized extras geometry and the content-addressed GeoReport LRU cache!
         let base_target_geo = evaluated
             .get(target)
             .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))?;
-        let mut inspect_geo = Arc::clone(base_target_geo);
-        let mut extras_mutated = false;
-        if let Some(out_spec) = &graph.output
+        let base_hash = self.content_hash_of(base_target_geo);
+        let (inspect_geo, target_hash) = if let Some(out_spec) = &graph.output
             && out_spec.target == target
             && let Some(extras) = &out_spec.extras
             && !extras.is_empty()
         {
             let extras_json = serde_json::to_string(extras)?;
-            Arc::make_mut(&mut inspect_geo).set_gltf_extras_json(extras_json);
-            extras_mutated = true;
-        }
+            let mut hasher = ContentHasher::new();
+            hasher.update(base_hash.as_bytes());
+            hasher.update(extras_json.as_bytes());
+            let memo_key = hasher.finalize();
 
-        let target_hash = if extras_mutated {
-            inspect_geo.content_hash()
+            let hit = {
+                let mut guard = self.lock_cache();
+                guard.next_seq = guard.next_seq.saturating_add(1);
+                let seq = guard.next_seq;
+                guard.extras_memo.get_mut(&memo_key).map(|entry| {
+                    entry.last_used_seq = seq;
+                    (Arc::clone(&entry.geo), entry.content_hash)
+                })
+            };
+            if let Some(pair) = hit {
+                pair
+            } else {
+                let mut g = (**base_target_geo).clone();
+                g.set_gltf_extras_json(extras_json);
+                let full_hash = g.content_hash();
+                let arc_g = Arc::new(g);
+                {
+                    let mut guard = self.lock_cache();
+                    guard.next_seq = guard.next_seq.saturating_add(1);
+                    let seq = guard.next_seq;
+                    if !guard.extras_memo.contains_key(&memo_key)
+                        && guard.extras_memo.len() >= MAX_EXTRAS_MEMO_ENTRIES
+                        && let Some(&oldest_key) = guard
+                            .extras_memo
+                            .iter()
+                            .min_by_key(|(_, e)| e.last_used_seq)
+                            .map(|(k, _)| k)
+                    {
+                        guard.extras_memo.remove(&oldest_key);
+                    }
+                    guard.extras_memo.insert(
+                        memo_key,
+                        ExtrasMemoEntry {
+                            geo: Arc::clone(&arc_g),
+                            content_hash: full_hash,
+                            last_used_seq: seq,
+                        },
+                    );
+                }
+                (arc_g, full_hash)
+            }
         } else {
-            self.content_hash_of(&inspect_geo)
+            (Arc::clone(base_target_geo), base_hash)
         };
         let mut report = self.inspect_or_cached(
             target,

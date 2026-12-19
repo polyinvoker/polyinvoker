@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use glam::Vec3;
@@ -9,8 +10,8 @@ use polyinvoker_dag::{DagEngine, GraphIr, OutputSpec};
 use polyinvoker_geo::{Aabb, AttributeDomain, AttributeValue, Geometry};
 use polyinvoker_inspect::{
     GeoReport, InspectionLevel, InspectionOptions, InspectionProfile, RenderColorMode,
-    RenderOptions, RenderViewPreset, inspect_geometry_with_options, render_quad_sheet_png,
-    render_quad_sheet_to_file,
+    RenderOptions, RenderViewPreset, build_validation_report, inspect_geometry_with_options,
+    render_quad_sheet_png, render_quad_sheet_to_file,
 };
 use polyinvoker_io::{
     EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
@@ -24,6 +25,7 @@ const MAX_MCP_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_MCP_HEADER_LINES: usize = 32;
 const MAX_MCP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_MCP_GRAPH_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MCP_MESH_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MCP_SAMPLE_ROWS: usize = 1000;
 const MAX_MCP_SESSIONS: usize = 64;
 const MAX_MCP_CHECKPOINTS_PER_SESSION: usize = 16;
@@ -93,6 +95,7 @@ fn summarize_report_compact(rep: &GeoReport) -> Value {
         "content_hash": rep.content_hash,
         "eval_time_ms": rep.eval_time_ms,
         "inspect_time_ms": rep.inspect_time_ms,
+        "export_time_ms": rep.export_time_ms,
         "total_eval_time_ms": rep.total_eval_time_ms,
         "hot_nodes": rep.hot_nodes,
         "cache_hit": rep.cache_hit,
@@ -112,26 +115,113 @@ fn parse_inspection_options(
     args: &Value,
     base: Option<&InspectionOptions>,
 ) -> Result<InspectionOptions> {
-    let mut opts = if let Some(obj) = args.get("inspection") {
-        serde_json::from_value::<InspectionOptions>(obj.clone())
-            .context("invalid 'inspection' options object")?
-    } else {
-        base.cloned().unwrap_or_default()
-    };
-    if let Some(p) = args.get("inspection_profile").and_then(Value::as_str) {
+    let mut opts = base.cloned().unwrap_or_default();
+    if let Some(raw_obj) = args.get("inspection") {
+        match raw_obj {
+            Value::Null => {}
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match k.as_str() {
+                        "profile" => {
+                            let s = v
+                                .as_str()
+                                .ok_or_else(|| anyhow!("'inspection.profile' must be a string"))?;
+                            opts.profile = s.parse::<InspectionProfile>()?;
+                        }
+                        "level" => {
+                            let s = v
+                                .as_str()
+                                .ok_or_else(|| anyhow!("'inspection.level' must be a string"))?;
+                            opts.level = s.parse::<InspectionLevel>()?;
+                        }
+                        "contact_tolerance" => {
+                            opts.contact_tolerance = if v.is_null() {
+                                None
+                            } else {
+                                Some(v.as_f64().ok_or_else(|| {
+                                    anyhow!("'inspection.contact_tolerance' must be a number")
+                                })? as f32)
+                            };
+                        }
+                        "ground_tolerance" => {
+                            opts.ground_tolerance = if v.is_null() {
+                                None
+                            } else {
+                                Some(v.as_f64().ok_or_else(|| {
+                                    anyhow!("'inspection.ground_tolerance' must be a number")
+                                })? as f32)
+                            };
+                        }
+                        "min_triangle_area" => {
+                            opts.min_triangle_area = if v.is_null() {
+                                None
+                            } else {
+                                Some(v.as_f64().ok_or_else(|| {
+                                    anyhow!("'inspection.min_triangle_area' must be a number")
+                                })? as f32)
+                            };
+                        }
+                        "detect_intersections" => {
+                            opts.detect_intersections = v.as_bool().ok_or_else(|| {
+                                anyhow!("'inspection.detect_intersections' must be a boolean")
+                            })?;
+                        }
+                        other => bail!("unknown key '{other}' in 'inspection' options object"),
+                    }
+                }
+            }
+            _ => bail!("'inspection' must be a JSON object or null"),
+        }
+    }
+    if let Some(v) = args.get("inspection_profile") {
+        let p = v
+            .as_str()
+            .ok_or_else(|| anyhow!("'inspection_profile' must be a string"))?;
         opts.profile = p.parse::<InspectionProfile>()?;
     }
-    if let Some(l) = args.get("inspection_level").and_then(Value::as_str) {
+    if let Some(v) = args.get("inspection_level") {
+        let l = v
+            .as_str()
+            .ok_or_else(|| anyhow!("'inspection_level' must be a string"))?;
         opts.level = l.parse::<InspectionLevel>()?;
     }
-    if let Some(v) = args.get("contact_tolerance").and_then(Value::as_f64) {
-        opts.contact_tolerance = Some(v as f32);
+    if let Some(v) = args.get("contact_tolerance") {
+        opts.contact_tolerance = if v.is_null() {
+            None
+        } else {
+            Some(
+                v.as_f64()
+                    .ok_or_else(|| anyhow!("'contact_tolerance' must be a number"))?
+                    as f32,
+            )
+        };
     }
-    if let Some(v) = args.get("ground_tolerance").and_then(Value::as_f64) {
-        opts.ground_tolerance = Some(v as f32);
+    if let Some(v) = args.get("ground_tolerance") {
+        opts.ground_tolerance = if v.is_null() {
+            None
+        } else {
+            Some(
+                v.as_f64()
+                    .ok_or_else(|| anyhow!("'ground_tolerance' must be a number"))?
+                    as f32,
+            )
+        };
     }
-    if let Some(v) = args.get("min_triangle_area").and_then(Value::as_f64) {
-        opts.min_triangle_area = Some(v as f32);
+    if let Some(v) = args.get("min_triangle_area") {
+        opts.min_triangle_area = if v.is_null() {
+            None
+        } else {
+            Some(
+                v.as_f64()
+                    .ok_or_else(|| anyhow!("'min_triangle_area' must be a number"))?
+                    as f32,
+            )
+        };
+    }
+    if let Some(v) = args.get("detect_intersections") {
+        opts.detect_intersections = v
+            .as_bool()
+            .ok_or_else(|| anyhow!("'detect_intersections' must be a boolean"))?;
     }
     opts.validate()?;
     Ok(opts)
@@ -267,7 +357,12 @@ impl McpServer {
         })
     }
 
-    fn store_session(&mut self, graph_id: String, ir: GraphIr) -> Result<()> {
+    fn store_session(
+        &mut self,
+        graph_id: String,
+        ir: GraphIr,
+        clear_checkpoints: bool,
+    ) -> Result<()> {
         if ir.nodes.len() > MAX_MCP_GRAPH_NODES {
             bail!(
                 "graph '{}' has {} nodes, exceeding MCP session node budget ({MAX_MCP_GRAPH_NODES})",
@@ -279,6 +374,9 @@ impl McpServer {
         let seq = self.session_seq;
         if let Some(existing) = self.sessions.get_mut(&graph_id) {
             existing.ir = ir;
+            if clear_checkpoints {
+                existing.checkpoints.clear();
+            }
             existing.last_used_seq = seq;
         } else {
             if self.sessions.len() >= MAX_MCP_SESSIONS
@@ -475,6 +573,15 @@ impl McpServer {
     }
 
     fn resolve_sandbox_read_path(&self, raw: &str, allowed_exts: &[&str]) -> Result<PathBuf> {
+        self.resolve_sandbox_read_path_with_limit(raw, allowed_exts, MAX_MCP_GRAPH_FILE_BYTES)
+    }
+
+    fn resolve_sandbox_read_path_with_limit(
+        &self,
+        raw: &str,
+        allowed_exts: &[&str],
+        max_bytes: u64,
+    ) -> Result<PathBuf> {
         if raw.trim().is_empty() || raw.contains('\0') {
             bail!("invalid empty or NUL-containing path");
         }
@@ -503,7 +610,7 @@ impl McpServer {
         // and macOS `/var` -> `/private/var` symlinks match `self.workspace_root` accurately,
         // while strictly rejecting any real path or symlink target outside `self.workspace_root`.
         let canon = fs::canonicalize(&normalized)
-            .map_err(|_| anyhow!("graph file '{}' does not exist inside MCP workspace", raw))?;
+            .map_err(|_| anyhow!("file '{}' does not exist inside MCP workspace", raw))?;
         if !canon.starts_with(&self.workspace_root) {
             bail!(
                 "refusing to read '{}': path escapes MCP workspace root",
@@ -514,9 +621,9 @@ impl McpServer {
         if !meta.is_file() {
             bail!("'{}' is not a regular file", raw);
         }
-        if meta.len() > MAX_MCP_GRAPH_FILE_BYTES {
+        if meta.len() > max_bytes {
             bail!(
-                "graph file '{}' ({} bytes) exceeds safety limit ({MAX_MCP_GRAPH_FILE_BYTES} bytes)",
+                "file '{}' ({} bytes) exceeds safety limit ({max_bytes} bytes)",
                 raw,
                 meta.len()
             );
@@ -706,7 +813,7 @@ impl McpServer {
     fn call_tool(&mut self, name: &str, args: Value) -> Result<ToolCallOutput> {
         match name {
             "eval_graph" => {
-                let (graph_id, ir, _) = self.load_graph_candidate(&args)?;
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
                 let target_override = args.get("target").and_then(Value::as_str);
                 let allow_failed = args
                     .get("allow_failed_assertions")
@@ -731,7 +838,7 @@ impl McpServer {
                 assertions.extend(extra_assertions);
 
                 let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
-                let eval_out = if let Some(t) = target_override {
+                let mut eval_out = if let Some(t) = target_override {
                     self.engine
                         .eval_node_with_inspection(&ir, t, &assertions, &insp_opts)?
                 } else if let Some(out_spec) = &ir.output {
@@ -744,7 +851,7 @@ impl McpServer {
                 } else {
                     self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 };
-                self.store_session(graph_id.clone(), ir.clone())?;
+                self.store_session(graph_id.clone(), ir.clone(), is_new_source)?;
 
                 let quantize = args
                     .get("quantize")
@@ -755,6 +862,7 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let mut exported_bytes: Option<u64> = None;
+                let mut export_time_ms: Option<f64> = None;
                 if let Some(export_path) = args.get("export_path").and_then(Value::as_str) {
                     let safe_export = self.resolve_sandbox_write_path(
                         export_path,
@@ -766,7 +874,11 @@ impl McpServer {
                     } else {
                         GlbExportOptions::default()
                     };
+                    let exp_t0 = Instant::now();
                     export_geometry_with_options(&eval_out.geometry, &safe_export, glb_opts)?;
+                    let ms = (exp_t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+                    export_time_ms = Some(ms);
+                    eval_out.report.export_time_ms = Some(ms);
                     exported_bytes = fs::metadata(&safe_export).ok().map(|m| m.len());
                 }
 
@@ -794,6 +906,7 @@ impl McpServer {
                         "graph_id": graph_id,
                         "cache_entries": self.engine.cache_len(),
                         "exported_bytes": exported_bytes,
+                        "export_time_ms": export_time_ms,
                         "saved_graph_bytes": saved_graph_bytes,
                         "report": summarize_report_compact(&eval_out.report)
                     })
@@ -803,6 +916,7 @@ impl McpServer {
                         "params": ir.params,
                         "cache_entries": self.engine.cache_len(),
                         "exported_bytes": exported_bytes,
+                        "export_time_ms": export_time_ms,
                         "report": eval_out.report
                     });
                     if let Some(sb) = saved_graph_bytes {
@@ -885,7 +999,7 @@ impl McpServer {
                         } else {
                             None
                         };
-                    self.store_session(graph_id.clone(), ir)?;
+                    self.store_session(graph_id.clone(), ir, false)?;
                     let mut resp = json!({
                         "graph_id": graph_id,
                         "patched": true,
@@ -897,56 +1011,92 @@ impl McpServer {
                     return ToolCallOutput::text_with_format(&resp, false, compact_report);
                 }
 
-                // Validate full graph topology (catching cycles/dangling inputs even on unreferenced branches),
+                // Pre-validate all output sandbox paths before mutating the session cache.
+                let safe_save_path = args
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .map(|p| self.resolve_sandbox_write_path(p, &["toml", "json"], overwrite))
+                    .transpose()?;
+                let safe_render_path = args
+                    .get("render_path")
+                    .and_then(Value::as_str)
+                    .map(|p| self.resolve_sandbox_write_path(p, &["png"], overwrite))
+                    .transpose()?;
+                let safe_export_path = args
+                    .get("export_path")
+                    .and_then(Value::as_str)
+                    .map(|p| {
+                        self.resolve_sandbox_write_path(
+                            p,
+                            &["glb", "gltf", "obj", "usda"],
+                            overwrite,
+                        )
+                    })
+                    .transpose()?;
+                let render_opts = if safe_render_path.is_some() {
+                    Some(parse_render_options(&args)?)
+                } else {
+                    None
+                };
+
+                // Validate full graph topology once (reusing `expanded` so subgraphs are never expanded twice),
                 // then evaluate only the target ancestor cone without inspecting intermediate nodes!
                 let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
-                let full_order = ir.expand_subgraphs()?.topological_order()?;
-                let eval_out = if ir.output.is_some() || ir.nodes.len() == 1 {
-                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
-                } else {
-                    let fallback_target = full_order
-                        .last()
-                        .ok_or_else(|| anyhow!("graph '{}' contains no nodes", graph_id))?;
-                    self.engine
-                        .eval_node_with_inspection(&ir, fallback_target, &[], &insp_opts)?
-                };
-                let failed = !eval_out.report.assertions_passed && !allow_failed;
-                let rolled_back = failed && rollback_on_failure;
-                let saved_graph_bytes = if rolled_back {
-                    None
-                } else if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
+                let expanded = ir.expand_subgraphs()?;
+                let full_order = expanded.topological_order()?;
+                let (target_name, target_assertions): (String, &[String]) =
+                    if let Some(out) = &ir.output {
+                        (out.target.clone(), out.assertions.as_slice())
+                    } else if ir.nodes.len() == 1 {
+                        (ir.nodes.keys().next().unwrap().clone(), &[])
+                    } else {
+                        (
+                            full_order
+                                .last()
+                                .cloned()
+                                .ok_or_else(|| anyhow!("graph '{}' contains no nodes", graph_id))?,
+                            &[],
+                        )
+                    };
+                let mut eval_out = self.engine.eval_node_with_inspection(
+                    expanded.as_ref(),
+                    &target_name,
+                    target_assertions,
+                    &insp_opts,
+                )?;
+
+                let assertions_failed = !eval_out.report.assertions_passed;
+                let rolled_back = assertions_failed && rollback_on_failure;
+                let is_error = assertions_failed && !allow_failed;
+
+                let saved_graph_bytes = if !rolled_back && safe_save_path.is_some() {
+                    let save_path = args.get("save_path").and_then(Value::as_str).unwrap();
                     Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
                 } else {
                     None
                 };
+                let failed_params_snapshot = rolled_back.then(|| ir.params.clone());
                 let params_snapshot = if rolled_back {
                     prev_ir.params.clone()
                 } else {
                     ir.params.clone()
                 };
                 if rolled_back {
-                    self.store_session(graph_id.clone(), prev_ir)?;
+                    self.store_session(graph_id.clone(), prev_ir, false)?;
                 } else {
-                    self.store_session(graph_id.clone(), ir)?;
+                    self.store_session(graph_id.clone(), ir, false)?;
                 }
 
                 let cached_nodes = eval_out.cached_nodes;
                 let recomputed_nodes = eval_out.recomputed_nodes;
 
-                if let Some(render_path) = args.get("render_path").and_then(Value::as_str) {
-                    let safe_render =
-                        self.resolve_sandbox_write_path(render_path, &["png"], overwrite)?;
-                    let render_opts = parse_render_options(&args)?;
-                    render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
-                }
                 if !rolled_back
-                    && let Some(export_path) = args.get("export_path").and_then(Value::as_str)
+                    && let (Some(safe_render), Some(ropts)) = (&safe_render_path, &render_opts)
                 {
-                    let safe_export = self.resolve_sandbox_write_path(
-                        export_path,
-                        &["glb", "gltf", "obj", "usda"],
-                        overwrite,
-                    )?;
+                    render_quad_sheet_to_file(&eval_out.geometry, safe_render, ropts)?;
+                }
+                let mut export_time_ms: Option<f64> = None;
+                if !rolled_back && let Some(safe_export) = &safe_export_path {
                     let quantize = args
                         .get("quantize")
                         .and_then(Value::as_bool)
@@ -956,18 +1106,27 @@ impl McpServer {
                     } else {
                         GlbExportOptions::default()
                     };
-                    export_geometry_with_options(&eval_out.geometry, &safe_export, opts)?;
+                    let exp_t0 = Instant::now();
+                    export_geometry_with_options(&eval_out.geometry, safe_export, opts)?;
+                    let ms = (exp_t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+                    export_time_ms = Some(ms);
+                    eval_out.report.export_time_ms = Some(ms);
                 }
 
                 let payload = if compact_report {
-                    json!({
+                    let mut obj = json!({
                         "graph_id": graph_id,
                         "cached_node_count": cached_nodes.len(),
                         "recomputed_nodes": recomputed_nodes,
                         "rolled_back": rolled_back,
+                        "export_time_ms": export_time_ms,
                         "saved_graph_bytes": saved_graph_bytes,
                         "report": summarize_report_compact(&eval_out.report)
-                    })
+                    });
+                    if let Some(fp) = failed_params_snapshot {
+                        obj["failed_params"] = json!(fp);
+                    }
+                    obj
                 } else {
                     let mut obj = json!({
                         "graph_id": graph_id,
@@ -975,15 +1134,19 @@ impl McpServer {
                         "cached_nodes": cached_nodes,
                         "recomputed_nodes": recomputed_nodes,
                         "rolled_back": rolled_back,
+                        "export_time_ms": export_time_ms,
                         "cache_entries": self.engine.cache_len(),
                         "report": eval_out.report
                     });
+                    if let Some(fp) = failed_params_snapshot {
+                        obj["failed_params"] = json!(fp);
+                    }
                     if let Some(sb) = saved_graph_bytes {
                         obj["saved_graph_bytes"] = json!(sb);
                     }
                     obj
                 };
-                ToolCallOutput::text_with_format(&payload, failed, compact_report)
+                ToolCallOutput::text_with_format(&payload, is_error, compact_report)
             }
 
             "inspect_node" => {
@@ -1013,7 +1176,7 @@ impl McpServer {
                         .engine
                         .eval_all_nodes_with_inspection(&ir, &insp_opts)?;
                     if is_new_source {
-                        self.store_session(graph_id.clone(), ir)?;
+                        self.store_session(graph_id.clone(), ir, true)?;
                     }
                     let failed = !eval_out.node_reports.values().all(|r| r.assertions_passed)
                         && !allow_failed;
@@ -1046,7 +1209,7 @@ impl McpServer {
                     self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
                 };
                 if is_new_source {
-                    self.store_session(graph_id.clone(), ir)?;
+                    self.store_session(graph_id.clone(), ir, true)?;
                 }
 
                 let mut auto_focus_rendered: Option<String> = None;
@@ -1114,14 +1277,15 @@ impl McpServer {
                     level: InspectionLevel::None,
                     ..Default::default()
                 };
-                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
-                    self.engine
-                        .eval_node_with_inspection(&ir, node_name, &[], &no_inspect)?
-                } else {
-                    self.engine.eval_graph_with_inspection(&ir, &no_inspect)?
+                let target_node = match args.get("node").and_then(Value::as_str) {
+                    Some(n) => n.to_string(),
+                    None => crate::resolve_graph_target(&ir)?,
                 };
+                let eval_out =
+                    self.engine
+                        .eval_node_with_inspection(&ir, &target_node, &[], &no_inspect)?;
                 if is_new_source {
-                    self.store_session(graph_id.clone(), ir)?;
+                    self.store_session(graph_id.clone(), ir, true)?;
                 }
 
                 let render_opts = parse_render_options(&args)?;
@@ -1203,21 +1367,24 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let insp_opts = if verify_roundtrip {
-                    parse_inspection_options(&args, ir.inspection.as_ref())?
+                    let mut opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
+                    opts.level = opts.level.at_least(InspectionLevel::Fast);
+                    opts
                 } else {
                     InspectionOptions {
                         level: InspectionLevel::None,
                         ..Default::default()
                     }
                 };
-                let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str) {
-                    self.engine
-                        .eval_node_with_inspection(&ir, node_name, &[], &insp_opts)?
-                } else {
-                    self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
+                let target_node = match args.get("node").and_then(Value::as_str) {
+                    Some(n) => n.to_string(),
+                    None => crate::resolve_graph_target(&ir)?,
                 };
+                let eval_out =
+                    self.engine
+                        .eval_node_with_inspection(&ir, &target_node, &[], &insp_opts)?;
                 if is_new_source {
-                    self.store_session(graph_id.clone(), ir)?;
+                    self.store_session(graph_id.clone(), ir, true)?;
                 }
 
                 let mut opts = match target {
@@ -1230,7 +1397,10 @@ impl McpServer {
                 if gpu_instancing {
                     opts.gpu_instancing = true;
                 }
+                let exp_t0 = Instant::now();
                 let fmt = export_geometry_with_options(&eval_out.geometry, &safe_output, opts)?;
+                let export_time_ms =
+                    (exp_t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
                 let file_bytes = fs::metadata(&safe_output).map(|m| m.len()).unwrap_or(0);
 
                 let mut roundtrip_health = None;
@@ -1245,23 +1415,13 @@ impl McpServer {
                                 || e.eq_ignore_ascii_case("obj")
                         })
                 {
-                    let reimp = import_mesh_file(&safe_output)?;
-                    let rt = inspect_geometry_with_options(
-                        "exported_roundtrip",
-                        &reimp,
-                        None,
-                        0.0,
-                        false,
-                        &[],
+                    let (rt_h, regressed) = crate::verify_exported_mesh_roundtrip(
+                        &safe_output,
+                        &eval_out.geometry,
+                        &eval_out.report,
                         &insp_opts,
                     )?;
-                    let src_h = eval_out.report.topology_health;
-                    let rt_h = rt.topology_health;
-                    roundtrip_regressed = (src_h.is_manifold && !rt_h.is_manifold)
-                        || (src_h.is_watertight && !rt_h.is_watertight)
-                        || rt_h.non_manifold_edges > src_h.non_manifold_edges
-                        || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
-                        || rt_h.degenerate_faces > src_h.degenerate_faces;
+                    roundtrip_regressed = regressed;
                     roundtrip_health = Some(rt_h);
                 }
 
@@ -1274,6 +1434,9 @@ impl McpServer {
                     "quantized": opts.quantize_mesh,
                     "gpu_instancing": opts.gpu_instancing,
                     "bytes": file_bytes,
+                    "eval_time_ms": eval_out.report.eval_time_ms,
+                    "inspect_time_ms": eval_out.report.inspect_time_ms,
+                    "export_time_ms": export_time_ms,
                     "content_hash": eval_out.report.content_hash
                 });
                 if let Some(rh) = roundtrip_health {
@@ -1281,6 +1444,101 @@ impl McpServer {
                     summary["roundtrip_regressed"] = json!(roundtrip_regressed);
                 }
                 ToolCallOutput::text_with_format(&summary, roundtrip_regressed, false)
+            }
+
+            "validate_asset" => {
+                let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+
+                let (geo, report) = if let Some(raw_path) = args.get("path").and_then(Value::as_str)
+                    && (raw_path.to_ascii_lowercase().ends_with(".glb")
+                        || raw_path.to_ascii_lowercase().ends_with(".gltf")
+                        || raw_path.to_ascii_lowercase().ends_with(".obj"))
+                {
+                    let safe_in = self.resolve_sandbox_read_path_with_limit(
+                        raw_path,
+                        &["glb", "gltf", "obj"],
+                        MAX_MCP_MESH_FILE_BYTES,
+                    )?;
+                    let mut insp_opts = parse_inspection_options(&args, None)?;
+                    insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+                    let imported = import_mesh_file(&safe_in)?;
+                    let label = safe_in
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("imported_mesh");
+                    let rep = inspect_geometry_with_options(
+                        label,
+                        &imported,
+                        None,
+                        0.0,
+                        false,
+                        &[],
+                        &insp_opts,
+                    )?;
+                    (imported, rep)
+                } else {
+                    let (_graph_id, ir, _is_new_source) = self.load_graph_candidate(&args)?;
+                    let mut insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
+                    insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+                    // Read-only validation: never overwrite or replace active MCP sessions.
+                    let eval_out = if let Some(node_name) = args.get("node").and_then(Value::as_str)
+                    {
+                        let assertions = match &ir.output {
+                            Some(out) if out.target == node_name => out.assertions.as_slice(),
+                            _ => &[],
+                        };
+                        self.engine
+                            .eval_node_with_inspection(&ir, node_name, assertions, &insp_opts)?
+                    } else {
+                        self.engine.eval_graph_with_inspection(&ir, &insp_opts)?
+                    };
+                    ((*eval_out.geometry).clone(), eval_out.report)
+                };
+
+                let validation = build_validation_report(&report);
+                let mut auto_focus_rendered: Option<String> = None;
+                let auto_focus_requested = args
+                    .get("auto_focus_path")
+                    .and_then(Value::as_str)
+                    .is_some();
+                if let Some(af_path) = args.get("auto_focus_path").and_then(Value::as_str)
+                    && let Some(fb) = validation.primary_focus_bounds
+                {
+                    let safe_af = self.resolve_sandbox_write_path(af_path, &["png"], overwrite)?;
+                    let af_opts = RenderOptions {
+                        size: 768,
+                        color_mode: RenderColorMode::Clay,
+                        view_preset: RenderViewPreset::Diagnostic,
+                        outlines: true,
+                        show_grid: true,
+                        focus_bounds: Some(Aabb::new(
+                            Vec3::from_array(fb.min),
+                            Vec3::from_array(fb.max),
+                        )),
+                        focus_group: None,
+                    };
+                    render_quad_sheet_to_file(&geo, &safe_af, &af_opts)?;
+                    auto_focus_rendered = Some(safe_af.display().to_string());
+                }
+
+                let failed = if strict {
+                    !validation.strict_passed
+                } else {
+                    !validation.passed
+                };
+                let mut payload = serde_json::to_value(&validation)?;
+                if auto_focus_requested {
+                    payload["auto_focus_path"] = json!(auto_focus_rendered);
+                }
+                ToolCallOutput::text_with_format(&payload, failed, compact_report)
             }
 
             "close_session" => {
@@ -1590,7 +1848,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "graph_id": { "type": "string", "description": "Session identifier for in-memory DAG caching (default: 'default')." },
-                    "graph": { "type": "string", "description": "Inline TOML or JSON GraphIr source." },
+                    "graph": { "type": ["string", "object"], "description": "Inline TOML or JSON GraphIr source (string or JSON object)." },
                     "path": { "type": "string", "description": "Path to a .toml or .json GraphIr file inside --root." },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides (e.g. {\"width\": 2.4, \"steps\": 12})." },
                     "target": { "type": "string", "description": "Optional target node override." },
@@ -1607,6 +1865,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number", "description": "Explicit assembly contact tolerance in meters." },
                     "ground_tolerance": { "type": "number", "description": "Explicit Y=0 ground-seating tolerance in meters." },
                     "min_triangle_area": { "type": "number", "description": "Explicit minimum non-degenerate triangle area in m^2." },
+                    "detect_intersections": { "type": "boolean", "default": false, "description": "Detect inter-component mesh penetrations via BVH." },
                     "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"] },
                     "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
@@ -1635,6 +1894,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number" },
                     "ground_tolerance": { "type": "number" },
                     "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean", "default": false },
                     "patches": { "type": "array", "description": "Atomic array of patch steps when action='batch' ({action, node, node_def, from, to, params, output}).", "items": { "type": "object" } },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides applied to the active session." },
                     "node": { "type": "string", "description": "Node name to upsert, remove, or rename." },
@@ -1677,7 +1937,31 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number" },
                     "ground_tolerance": { "type": "number" },
                     "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean", "default": false },
                     "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a close-up diagnostic view around the primary detected anomaly." },
+                    "overwrite": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "validate_asset",
+            "description": "Standalone Spatial Inspector: validate any external mesh (.glb/.gltf/.obj) or active GraphIr session inside --root with scale-aware tolerances and tiered errors/warnings/hints plus spatial focus bounds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "path": { "type": "string", "description": "Path inside --root to a .glb/.gltf/.obj mesh or .toml/.json GraphIr." },
+                    "params": { "type": "object", "description": "Optional top-level [params] overrides when validating a GraphIr." },
+                    "node": { "type": "string" },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean", "default": false },
+                    "strict": { "type": "boolean", "default": false, "description": "Set isError=true on warnings as well as errors." },
+                    "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a zoomed-in diagnostic sheet of the worst anomaly." },
+                    "compact_report": { "type": "boolean", "default": false },
                     "overwrite": { "type": "boolean", "default": false }
                 }
             }
@@ -2440,6 +2724,33 @@ assertions = ["floating_components == 0"]
             serde_json::from_str(exp["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(j_exp["roundtrip_regressed"], false);
         assert_eq!(j_exp["roundtrip_health"]["is_manifold"], true);
+        assert!(j_exp["export_time_ms"].is_number());
+
+        // 7. Standalone `validate_asset` works directly on exported external `.glb` meshes
+        let val_glb = srv
+            .dispatch_method(
+                "tools/call",
+                json!({
+                    "name": "validate_asset",
+                    "arguments": {
+                        "path": "mech.glb",
+                        "inspection_profile": "mechanical",
+                        "detect_intersections": true,
+                        "strict": true
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            val_glb["isError"], false,
+            "validate_asset failed: {val_glb}"
+        );
+        let j_val: Value =
+            serde_json::from_str(val_glb["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(j_val["passed"], true);
+        assert_eq!(j_val["strict_passed"], true);
+        assert_eq!(j_val["summary"]["error_count"], 0);
+        assert_eq!(j_val["summary"]["warning_count"], 0);
 
         let _ = fs::remove_dir_all(&tmp);
     }

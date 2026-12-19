@@ -8,6 +8,7 @@ mod materials;
 pub mod obj;
 pub mod pack;
 pub mod usda;
+mod weld;
 
 use std::fs;
 use std::path::Path;
@@ -25,16 +26,28 @@ pub use crate::glb_import::{
     import_glb_file_with_options,
 };
 pub use crate::obj::{
-    import_obj_file, import_obj_str, import_obj_str_with_weld, to_obj_string, try_to_obj_string,
+    import_obj_file, import_obj_file_with_weld, import_obj_str, import_obj_str_with_weld,
+    to_obj_string, try_to_obj_string,
 };
 pub use crate::pack::{
     PackedAssetEntry, ScenePlacement, SharedPackStats, compile_shared_scene_glb,
 };
 pub use crate::usda::to_usda_string;
 
-/// Imports a mesh file (`.glb`, `.gltf`, or `.obj`) from `path` into a [`Geometry`].
+/// Imports a mesh file (`.glb`, `.gltf`, or `.obj`) from `path` into a [`Geometry`]
+/// using the default `1e-5` m vertex welding tolerance.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn import_mesh_file(path: impl AsRef<Path>) -> Result<Geometry, IoError> {
+    import_mesh_file_with_weld(path, 1e-5)
+}
+
+/// Imports a mesh file (`.glb`, `.gltf`, or `.obj`) from `path` into a [`Geometry`]
+/// with an explicit seam-welding tolerance in meters (`<= 0.0` disables welding).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_mesh_file_with_weld(
+    path: impl AsRef<Path>,
+    weld_distance: f32,
+) -> Result<Geometry, IoError> {
     let p = path.as_ref();
     let ext = p
         .extension()
@@ -42,8 +55,8 @@ pub fn import_mesh_file(path: impl AsRef<Path>) -> Result<Geometry, IoError> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     match ext.as_str() {
-        "glb" | "gltf" => import_glb_file(p, 1e-5),
-        "obj" => import_obj_file(p),
+        "glb" | "gltf" => import_glb_file(p, weld_distance),
+        "obj" => import_obj_file_with_weld(p, weld_distance),
         _ => Err(IoError::UnsupportedFormat(p.to_path_buf())),
     }
 }

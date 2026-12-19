@@ -271,8 +271,9 @@ fn cli_mcp_server_persistent_session_patch_cache_focus_render_and_quantized_expo
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     assert!(tools.iter().any(|t| t["name"] == "list_operators"));
+    assert!(tools.iter().any(|t| t["name"] == "validate_asset"));
     assert!(tools.iter().any(|t| t["name"] == "close_session"));
 
     // 2. eval_graph loads session 'ruin_session'
@@ -1233,6 +1234,398 @@ fn mcp_sandbox_rejects_root_escapes_overwrites_and_invalid_requests() {
         }),
     );
     assert_eq!(export_overwrite["result"]["isError"], false);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_validate_and_verify_export_emit_tiered_issues_auto_focus_and_export_timing() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "polyinvoker_cli_validate_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Assembly with a 2 mm gap and an overlapping side block:
+    // `--profile mechanical --detect-intersections --strict` catches both warnings and renders `--auto-focus`!
+    let recipe = tmp_dir.join("assembly.toml");
+    fs::write(
+        &recipe,
+        r#"
+[nodes.base]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, 0.05, 0.0]
+
+[nodes.floating_top]
+op = "box"
+size = [0.10, 0.10, 0.10]
+center = [0.0, 0.152, 0.0]
+
+[nodes.piercing_side]
+op = "box"
+size = [0.08, 0.08, 0.08]
+center = [0.05, 0.05, 0.0]
+
+[nodes.asm]
+op = "merge"
+inputs = ["base", "floating_top", "piercing_side"]
+
+[output]
+target = "asm"
+"#,
+    )
+    .unwrap();
+
+    let glb_path = tmp_dir.join("assembly.glb");
+    let eval_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "eval",
+            recipe.to_str().unwrap(),
+            "--profile",
+            "mechanical",
+            "--detect-intersections",
+            "--out",
+            glb_path.to_str().unwrap(),
+            "--verify-export",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        eval_out.status.success(),
+        "eval --verify-export failed: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let eval_json: serde_json::Value = serde_json::from_slice(&eval_out.stdout).unwrap();
+    assert!(eval_json["export_time_ms"].is_number());
+    assert!(eval_json["inspect_time_ms"].is_number());
+    assert_eq!(eval_json["topology_health"]["floating_components"], 1);
+    assert_eq!(eval_json["topology_health"]["intersecting_pairs"], 1);
+
+    // Validate the exported `.glb` directly with `--strict` -> exit code 2 on warnings + auto-focus PNG written!
+    let focus_png = tmp_dir.join("focus.png");
+    let val_strict = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            glb_path.to_str().unwrap(),
+            "--profile",
+            "mechanical",
+            "--detect-intersections",
+            "--strict",
+            "--auto-focus",
+            focus_png.to_str().unwrap(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(val_strict.status.code(), Some(2));
+    let val_json: serde_json::Value = serde_json::from_slice(&val_strict.stdout).unwrap();
+    assert_eq!(val_json["passed"], true);
+    assert_eq!(val_json["strict_passed"], false);
+    assert_eq!(val_json["summary"]["error_count"], 0);
+    assert!(val_json["summary"]["warning_count"].as_u64().unwrap() >= 2);
+    assert!(focus_png.exists() && fs::metadata(&focus_png).unwrap().len() > 1000);
+
+    // Without `--strict`, zero errors => exit code 0
+    let val_non_strict = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            glb_path.to_str().unwrap(),
+            "--profile",
+            "mechanical",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(val_non_strict.status.success());
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn review_regressions_render_attrib_assertions_validate_floor_and_mcp_reliability() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "polyinvoker_review_reg_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let sandbox_dir = tmp_dir.join("work");
+    fs::create_dir_all(&sandbox_dir).unwrap();
+
+    // 1. Regression C1: `polyi render` on showcase with `attrib.*` assertions must NOT crash with UnknownMetric!
+    let showcase_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/showcases/smart_mask_shrine.toml");
+    let render_png = tmp_dir.join("shrine.png");
+    let render_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "render",
+            showcase_path.to_str().unwrap(),
+            "-o",
+            render_png.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        render_out.status.success(),
+        "polyi render crashed on attrib.* showcase: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    assert!(render_png.exists() && fs::metadata(&render_png).unwrap().len() > 1000);
+
+    // 2. Regression H2: `polyi validate` with `[inspection] level = "none"` still catches floating components!
+    let floating_toml = sandbox_dir.join("floating_none.toml");
+    fs::write(
+        &floating_toml,
+        r#"
+[inspection]
+level = "none"
+profile = "mechanical"
+
+[nodes.a]
+op = "box"
+size = [0.1, 0.1, 0.1]
+center = [0.0, 0.05, 0.0]
+
+[nodes.b]
+op = "box"
+size = [0.1, 0.1, 0.1]
+center = [0.0, 0.152, 0.0]
+
+[nodes.asm]
+op = "merge"
+inputs = ["a", "b"]
+
+[output]
+target = "asm"
+"#,
+    )
+    .unwrap();
+    let val_none = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            floating_toml.to_str().unwrap(),
+            "--strict",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(val_none.status.code(), Some(2));
+    let val_none_json: serde_json::Value = serde_json::from_slice(&val_none.stdout).unwrap();
+    assert_eq!(val_none_json["topology_health"]["floating_components"], 1);
+
+    // 3. MCP regressions: C1 (render_sheet/export_asset with attrib.*), H3 (validate_asset read-only & checkpoint clearing),
+    //    H4 (rollback skips render_path and decouples allow_failed_assertions), H6 (partial inspection overlay & batch rename)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args(["mcp", "--root", sandbox_dir.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    fn call(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut BufReader<std::process::ChildStdout>,
+        msg: serde_json::Value,
+    ) -> serde_json::Value {
+        writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let attrib_recipe = r#"
+[params]
+sz = 0.2
+
+[inspection]
+profile = "mechanical"
+
+[nodes.b]
+op = "box"
+size = ["$sz", "$sz", "$sz"]
+center = [0.0, "$eval(sz * 0.5)", 0.0]
+
+[nodes.wr]
+op = "attrib_expr"
+inputs = ["b"]
+domain = "point"
+expr = "@wear = 0.5;"
+
+[output]
+target = "wr"
+assertions = ["attrib.wear.mean >= 0.4", "bbox.size.x <= 0.3"]
+"#;
+    let eval1 = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "eval_graph", "arguments": { "graph": attrib_recipe } }
+        }),
+    );
+    assert_eq!(eval1["result"]["isError"], false, "{eval1}");
+
+    // Save checkpoint on session 1
+    let cp = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "patch_node", "arguments": { "action": "checkpoint", "checkpoint": "v1" } }
+        }),
+    );
+    assert_eq!(cp["result"]["isError"], false);
+
+    // render_sheet & export_asset(verify_roundtrip=false) must NOT crash on attrib.* assertions (C1)
+    let rs = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "render_sheet", "arguments": { "output_path": "rs.png", "overwrite": true } }
+        }),
+    );
+    assert_eq!(rs["result"]["isError"], false, "{rs}");
+    let exp = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "export_asset", "arguments": { "output_path": "exp.glb", "verify_roundtrip": false, "overwrite": true } }
+        }),
+    );
+    assert_eq!(exp["result"]["isError"], false, "{exp}");
+
+    // H3: validate_asset(path="floating_none.toml") must NOT overwrite active "default" session!
+    let va = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "validate_asset", "arguments": { "path": "floating_none.toml", "strict": true } }
+        }),
+    );
+    assert_eq!(va["result"]["isError"], true);
+    let insp_default = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "inspect_node", "arguments": { "node": "wr" } }
+        }),
+    );
+    assert_eq!(
+        insp_default["result"]["isError"], false,
+        "validate_asset clobbered default session: {insp_default}"
+    );
+
+    // H4: rollback_on_failure=true STILL rolls back even when allow_failed_assertions=true,
+    //     and MUST skip writing render_path!
+    let rollback_call = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": {
+                "name": "patch_node",
+                "arguments": {
+                    "action": "set_params",
+                    "params": { "sz": 0.9 },
+                    "rollback_on_failure": true,
+                    "allow_failed_assertions": true,
+                    "render_path": "should_not_exist.png",
+                    "overwrite": true
+                }
+            }
+        }),
+    );
+    assert_eq!(rollback_call["result"]["isError"], false);
+    let rb_text = rollback_call["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    let rb_json: serde_json::Value = serde_json::from_str(rb_text).unwrap();
+    assert_eq!(rb_json["rolled_back"], true);
+    assert_eq!(rb_json["params"]["sz"], 0.2);
+    assert_eq!(rb_json["failed_params"]["sz"], 0.9);
+    assert!(!sandbox_dir.join("should_not_exist.png").exists());
+
+    // H6: partial inspection object preserves base profile = "mechanical"; null keeps base!
+    let partial_insp = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "inspect_node",
+                "arguments": { "inspection": { "level": "standard" } }
+            }
+        }),
+    );
+    assert_eq!(partial_insp["result"]["isError"], false, "{partial_insp}");
+    let pi_json: serde_json::Value = serde_json::from_str(
+        partial_insp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pi_json["report"]["inspection"]["profile"], "mechanical");
+
+    // H6: batch rename using {"from": ..., "to": ...}
+    let batch_rename = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {
+                "name": "patch_node",
+                "arguments": {
+                    "action": "batch",
+                    "patches": [{ "action": "rename", "from": "wr", "to": "wr_renamed" }]
+                }
+            }
+        }),
+    );
+    assert_eq!(batch_rename["result"]["isError"], false, "{batch_rename}");
+
+    // H3: reloading a new graph source into the same graph_id clears stale checkpoints!
+    let eval2 = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "eval_graph", "arguments": { "graph": "[nodes.c]\nop = \"box\"\n" } }
+        }),
+    );
+    assert_eq!(eval2["result"]["isError"], false);
+    let restore_stale = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "patch_node", "arguments": { "action": "restore", "checkpoint": "v1" } }
+        }),
+    );
+    assert_eq!(
+        restore_stale["result"]["isError"], true,
+        "stale checkpoint survived eval_graph reload!"
+    );
 
     drop(stdin);
     assert!(child.wait().unwrap().success());

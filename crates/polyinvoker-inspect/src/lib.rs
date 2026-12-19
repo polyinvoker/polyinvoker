@@ -33,14 +33,18 @@ fn elapsed_ms_since(start: std::time::Instant) -> f64 {
 pub enum InspectionProfile {
     /// Backward-compatible v0.1/v0.2 defaults (10 mm contact, 5 mm ground, 5e-10 m^2 min triangle area).
     #[default]
+    #[serde(alias = "default")]
     Standard,
     /// Scale-adaptive tolerances derived automatically from the geometry bounding-box diagonal.
     Auto,
     /// Architectural / environment prop scale (10 mm contact, 5 mm ground, 5e-10 m^2 min triangle area).
+    #[serde(alias = "arch")]
     Architectural,
     /// Precision mechanical / industrial scale (0.5 mm contact, 0.5 mm ground, 1e-12 m^2 min triangle area).
+    #[serde(alias = "mech", alias = "precision")]
     Mechanical,
     /// Watchmaking / miniature scale (0.15 mm contact, 0.2 mm ground, 1e-13 m^2 min triangle area).
+    #[serde(alias = "micro", alias = "watch")]
     Miniature,
 }
 
@@ -78,13 +82,17 @@ impl std::str::FromStr for InspectionProfile {
 #[serde(rename_all = "snake_case")]
 pub enum InspectionLevel {
     /// Skip heavy topology, BVH floating, UV, attribute stats, and craft hints (counts/bounds/NaN only).
+    #[serde(alias = "off")]
     None,
     /// Fast O(V+F) manifold/watertight/degenerate checks; skips BVH floating, coplanar, UV, and attribute stats.
+    #[serde(alias = "quick")]
     Fast,
     /// Full topology, BVH floating components, UV stats, and craft hints; skips full attribute field scans.
+    #[serde(alias = "normal")]
     Standard,
     /// Complete geometry telemetry including attribute distribution statistics (default).
     #[default]
+    #[serde(alias = "all")]
     Full,
 }
 
@@ -97,6 +105,68 @@ impl InspectionLevel {
             Self::Full => "full",
         }
     }
+
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Fast => 1,
+            Self::Standard => 2,
+            Self::Full => 3,
+        }
+    }
+
+    pub fn at_least(self, min: Self) -> Self {
+        if self.rank() >= min.rank() { self } else { min }
+    }
+}
+
+/// Promotes `options` monotonically so every metric referenced by `assertions` is actually computed
+/// (preventing `UnknownMetric` crashes on `attrib.*` and false-passes/false-rollbacks at `none`/`fast`).
+pub fn effective_options_for_assertions(
+    options: &InspectionOptions,
+    assertions: &[String],
+) -> InspectionOptions {
+    let mut effective = options.clone();
+    for expr in assertions {
+        for metric in crate::assertions::referenced_metrics(expr) {
+            match metric.as_str() {
+                "is_manifold"
+                | "topology_health.is_manifold"
+                | "is_watertight"
+                | "topology_health.is_watertight"
+                | "connected_components"
+                | "topology_health.connected_components"
+                | "degenerate_faces"
+                | "topology_health.degenerate_faces"
+                | "non_manifold_edges"
+                | "topology_health.non_manifold_edges"
+                | "non_manifold_vertices"
+                | "topology_health.non_manifold_vertices"
+                | "boundary_edges"
+                | "topology_health.boundary_edges" => {
+                    effective.level = effective.level.at_least(InspectionLevel::Fast);
+                }
+                "floating_components" | "topology_health.floating_components" => {
+                    effective.level = effective.level.at_least(InspectionLevel::Standard);
+                }
+                "intersecting_pairs" | "topology_health.intersecting_pairs" => {
+                    effective.level = effective.level.at_least(InspectionLevel::Standard);
+                    effective.detect_intersections = true;
+                }
+                m if m.starts_with("uv.") || m.starts_with("uv_stats.") => {
+                    effective.level = effective.level.at_least(InspectionLevel::Standard);
+                }
+                m if m.starts_with("attrib.")
+                    || m.starts_with("attribute.")
+                    || m.starts_with("attribute_stats.") =>
+                {
+                    effective.level = effective.level.at_least(InspectionLevel::Full);
+                }
+                _ => {}
+            }
+        }
+    }
+    effective
 }
 
 impl std::str::FromStr for InspectionLevel {
@@ -132,6 +202,9 @@ pub struct InspectionOptions {
     /// Minimum non-degenerate polygon area in square meters (`m^2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_triangle_area: Option<f32>,
+    /// Enable BVH inter-component mesh intersection detection (`intersecting_pairs`).
+    #[serde(default)]
+    pub detect_intersections: bool,
 }
 
 /// Effective resolved inspection thresholds recorded inside [`GeoReport::inspection`].
@@ -142,6 +215,8 @@ pub struct ResolvedInspectionOptions {
     pub contact_tolerance: f32,
     pub ground_tolerance: f32,
     pub min_triangle_area: f32,
+    #[serde(default)]
+    pub detect_intersections: bool,
 }
 
 /// Hashable canonical key for caching [`GeoReport`] values per `(ContentHash, InspectionOptions)`.
@@ -152,6 +227,7 @@ pub struct InspectionCacheKey {
     contact_tolerance: Option<u32>,
     ground_tolerance: Option<u32>,
     min_triangle_area: Option<u32>,
+    detect_intersections: bool,
 }
 
 fn canon_f32_bits(v: f32) -> u32 {
@@ -169,6 +245,7 @@ impl InspectionOptions {
             && self.contact_tolerance.is_none()
             && self.ground_tolerance.is_none()
             && self.min_triangle_area.is_none()
+            && !self.detect_intersections
     }
 
     pub fn validate(&self) -> Result<(), InspectError> {
@@ -203,6 +280,7 @@ impl InspectionOptions {
             contact_tolerance: self.contact_tolerance.map(canon_f32_bits),
             ground_tolerance: self.ground_tolerance.map(canon_f32_bits),
             min_triangle_area: self.min_triangle_area.map(canon_f32_bits),
+            detect_intersections: self.detect_intersections,
         }
     }
 
@@ -218,12 +296,12 @@ impl InspectionOptions {
             InspectionProfile::Auto => {
                 let diag = bounds
                     .map(|b| Vec3::from_array(b.size).length())
-                    .filter(|d| d.is_finite() && *d > 1e-6)
+                    .filter(|d| d.is_finite() && *d > 0.0)
                     .unwrap_or(1.0);
-                let contact = (diag * 0.002).clamp(0.00015, 0.01);
-                let ground = (diag * 0.002).clamp(0.00015, 0.005);
+                let contact = (diag * 0.002).clamp(1e-6, 0.01);
+                let ground = (diag * 0.002).clamp(1e-6, 0.005);
                 let side = diag * 1e-5;
-                let min_area = (side * side).clamp(1e-12, 5e-10);
+                let min_area = (side * side).clamp(1e-15, 5e-10);
                 (contact, ground, min_area)
             }
         };
@@ -233,6 +311,7 @@ impl InspectionOptions {
             contact_tolerance: self.contact_tolerance.unwrap_or(base_contact),
             ground_tolerance: self.ground_tolerance.unwrap_or(base_ground),
             min_triangle_area: self.min_triangle_area.unwrap_or(base_area),
+            detect_intersections: self.detect_intersections,
         }
     }
 }
@@ -249,7 +328,7 @@ fn bounds_from_aabb(aabb: &Aabb) -> BoundsReport {
 fn padded_focus_bounds(min: Vec3, max: Vec3, extra_pad: f32) -> BoundsReport {
     let size = (max - min).max(Vec3::ZERO);
     let max_dim = size.max_element();
-    let pad = (max_dim * 0.35 + extra_pad).max(0.01);
+    let pad = (max_dim * 0.35 + extra_pad).max((max_dim * 0.25).max(1e-5));
     let lo = min - Vec3::splat(pad);
     let hi = max + Vec3::splat(pad);
     BoundsReport {
@@ -306,6 +385,8 @@ pub struct TopologyHealth {
     pub boundary_edges: usize,
     #[serde(default)]
     pub floating_components: usize,
+    #[serde(default)]
+    pub intersecting_pairs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -319,6 +400,76 @@ pub struct FloatingComponentReport {
     pub bounds: Option<BoundsReport>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub suggested_focus_bounds: Option<BoundsReport>,
+}
+
+/// Pair of disconnected mesh components whose triangles strictly interpenetrate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntersectingPairReport {
+    pub component_a: usize,
+    pub component_b: usize,
+    pub hit_count: usize,
+    pub intersection_bounds: BoundsReport,
+    pub suggested_focus_bounds: BoundsReport,
+}
+
+/// Severity tier emitted by standalone `polyi validate` / [`build_validation_report`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationSeverity {
+    /// Certain geometric/topological corruption or failed assertion.
+    Error,
+    /// Assembly or delivery quality risk (floating parts, interpenetration, open edges, Z-fighting, flipped UVs).
+    Warning,
+    /// Non-blocking craft/aesthetic guidance.
+    Hint,
+}
+
+/// Single localized diagnostic emitted inside [`ValidationReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationIssue {
+    pub severity: ValidationSeverity,
+    pub code: String,
+    pub message: String,
+    pub suggestion: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub component_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub nearest_distance: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub bounds: Option<BoundsReport>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub centroid: Option<[f32; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub suggested_focus_bounds: Option<BoundsReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationSummary {
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub hint_count: usize,
+}
+
+/// Tiered standalone Spatial Inspector validation report produced by `polyi validate` / MCP `validate_asset`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ValidationReport {
+    /// `true` when zero deterministic `errors` were found.
+    pub passed: bool,
+    /// `true` when zero `errors` AND zero `warnings` were found (`--strict`).
+    pub strict_passed: bool,
+    pub target: String,
+    pub content_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub inspection: Option<ResolvedInspectionOptions>,
+    pub counts: ElementCounts,
+    pub bounds: Option<BoundsReport>,
+    pub topology_health: TopologyHealth,
+    pub summary: ValidationSummary,
+    pub errors: Vec<ValidationIssue>,
+    pub warnings: Vec<ValidationIssue>,
+    pub hints: Vec<ValidationIssue>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub primary_focus_bounds: Option<BoundsReport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -395,6 +546,9 @@ pub struct GeoReport {
     /// Time spent running geometry inspection for this report in milliseconds (`0.0` on report cache hit).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub inspect_time_ms: Option<f64>,
+    /// Time spent exporting output asset files in milliseconds when requested alongside evaluation.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub export_time_ms: Option<f64>,
     /// Total end-to-end DAG evaluation + target inspection time in milliseconds across all ancestors.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub total_eval_time_ms: Option<f64>,
@@ -418,6 +572,10 @@ pub struct GeoReport {
     pub uv_stats: Option<UvStats>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub floating_details: Vec<FloatingComponentReport>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub intersecting_pairs: Vec<IntersectingPairReport>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub topology_focus_bounds: Option<BoundsReport>,
     #[serde(default)]
     pub craft_hints: Vec<CraftHint>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -557,6 +715,7 @@ struct CompGeometry {
     aabb: Aabb,
     edges: Vec<(Vec3, Vec3)>,
     trimesh: Option<TriMesh>,
+    is_closed: bool,
     kdtree: Option<KdTree>,
 }
 
@@ -665,15 +824,302 @@ fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) 
     best
 }
 
-fn detect_floating_components(
+fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool {
+    let dirs = [
+        Vec3::new(0.577_350_26, 0.618_034, 0.533_522_25).normalize(),
+        Vec3::new(-0.412_391_2, 0.781_234_5, 0.468_629_1).normalize(),
+        Vec3::new(0.731_512_9, -0.354_811_4, 0.582_384_8).normalize(),
+    ];
+    let max_dist = (diag * 2.5).max(1.0);
+    let step_eps = (diag * 1e-6).clamp(1e-7, 1e-5);
+    let origin = PVec::new(point.x, point.y, point.z);
+
+    'next_dir: for dir in dirs {
+        let mut t_acc = 0.0f32;
+        let mut hits = 0usize;
+        for _ in 0..64 {
+            let start = origin + PVec::new(dir.x, dir.y, dir.z) * t_acc;
+            let ray = Ray::new(start, PVec::new(dir.x, dir.y, dir.z));
+            let Some(hit) = tm.cast_local_ray_and_get_normal(&ray, max_dist - t_acc, false) else {
+                return hits % 2 == 1;
+            };
+            let n_hit = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
+            if dir.dot(n_hit).abs() < 1e-3 {
+                // Grazing hit near silhouette/edge: retry with a different irrational ray direction.
+                continue 'next_dir;
+            }
+            hits += 1;
+            t_acc += hit.time_of_impact + step_eps;
+            if t_acc >= max_dist {
+                return hits % 2 == 1;
+            }
+        }
+    }
+    false
+}
+
+fn aabb_contains(outer: &Aabb, inner: &Aabb, eps: f32) -> bool {
+    let omin = outer.min_vec();
+    let omax = outer.max_vec();
+    let imin = inner.min_vec();
+    let imax = inner.max_vec();
+    imin.x >= omin.x - eps
+        && imin.y >= omin.y - eps
+        && imin.z >= omin.z - eps
+        && imax.x <= omax.x + eps
+        && imax.y <= omax.y + eps
+        && imax.z <= omax.z + eps
+}
+
+fn detect_component_intersections(
+    comps: &[CompGeometry],
+    resolved: ResolvedInspectionOptions,
+) -> Vec<IntersectingPairReport> {
+    const MAX_INTERSECTING_PAIRS: usize = 64;
+    const MAX_HITS_PER_EDGE: usize = 16;
+    let ov_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
+    let surface_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
+    let trim_cap = (resolved.contact_tolerance * 0.2).clamp(1e-6, 2e-4);
+    let probe_cap = (resolved.contact_tolerance * 0.2).clamp(1e-5, 2e-4);
+
+    let mut pairs = Vec::new();
+    let n = comps.len();
+    for i in 0..n {
+        let Some(tm_i) = &comps[i].trimesh else {
+            continue;
+        };
+        let diag_i = (comps[i].aabb.max_vec() - comps[i].aabb.min_vec())
+            .length()
+            .max(1e-5);
+        for j in (i + 1)..n {
+            let Some(tm_j) = &comps[j].trimesh else {
+                continue;
+            };
+            let diag_j = (comps[j].aabb.max_vec() - comps[j].aabb.min_vec())
+                .length()
+                .max(1e-5);
+            // Require strict positive 3-axis AABB overlap so flush face/edge/corner contacts never false-positive.
+            let ov_min = comps[i].aabb.min_vec().max(comps[j].aabb.min_vec());
+            let ov_max = comps[i].aabb.max_vec().min(comps[j].aabb.max_vec());
+            let ov_size = ov_max - ov_min;
+            if ov_size.x <= ov_eps || ov_size.y <= ov_eps || ov_size.z <= ov_eps {
+                continue;
+            }
+            let ov_aabb = Aabb::new(ov_min, ov_max);
+
+            let mut hit_count = 0usize;
+            let mut hit_min = Vec3::splat(f32::INFINITY);
+            let mut hit_max = Vec3::splat(f32::NEG_INFINITY);
+
+            let mut probe_edges = |src: &CompGeometry,
+                                   dst: &TriMesh,
+                                   dst_closed: bool,
+                                   dst_diag: f32| {
+                if hit_count >= 16 {
+                    return;
+                }
+                let step_eps = (dst_diag * 1e-6).clamp(1e-7, 1e-5);
+                for &(p0, p1) in &src.edges {
+                    if !segment_overlaps_aabb(p0, p1, &ov_aabb) {
+                        continue;
+                    }
+                    // Coplanar-slab overlap fallback: when two overlapping closed solids share flush
+                    // boundary planes (e.g. identical Z range), an edge spanning between those planes
+                    // may hit no transverse face yet have its midpoint strictly inside `dst`.
+                    if dst_closed {
+                        let mid = (p0 + p1) * 0.5;
+                        if ov_aabb.contains(mid) {
+                            let proj =
+                                dst.project_local_point(PVec::new(mid.x, mid.y, mid.z), false);
+                            let d_mid =
+                                mid.distance(Vec3::new(proj.point.x, proj.point.y, proj.point.z));
+                            if d_mid > surface_eps
+                                && is_point_inside_closed_trimesh(dst, mid, dst_diag)
+                            {
+                                hit_count += 1;
+                                hit_min = hit_min.min(mid);
+                                hit_max = hit_max.max(mid);
+                                if hit_count >= 16 {
+                                    return;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let d = p1 - p0;
+                    let len = d.length();
+                    if len <= 2.0 * ov_eps {
+                        continue;
+                    }
+                    // Scale trim with contact_tolerance so precision mechanical interferences are never trimmed away.
+                    let trim = (len * 0.005)
+                        .min(trim_cap)
+                        .clamp(1e-6, 2e-4)
+                        .min(len * 0.25);
+                    let dir = d / len;
+                    let start = p0 + dir * trim;
+                    let max_t = len - 2.0 * trim;
+                    if max_t <= step_eps {
+                        continue;
+                    }
+
+                    // Step through ALL ray-triangle hits so grazing contacts never hide a deeper collision.
+                    let mut t_cursor = 0.0f32;
+                    for _ in 0..MAX_HITS_PER_EDGE {
+                        let rem = max_t - t_cursor;
+                        if rem <= step_eps {
+                            break;
+                        }
+                        let cur_origin = start + dir * t_cursor;
+                        let ray = Ray::new(
+                            PVec::new(cur_origin.x, cur_origin.y, cur_origin.z),
+                            PVec::new(dir.x, dir.y, dir.z),
+                        );
+                        let Some(hit) = dst.cast_local_ray_and_get_normal(&ray, rem, false) else {
+                            break;
+                        };
+                        let hit_t = t_cursor + hit.time_of_impact;
+                        let n_hit = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
+                        t_cursor = hit_t + step_eps;
+
+                        // Reject grazing coplanar edge hits (|dir · normal| ≈ 0) and continue searching.
+                        if dir.dot(n_hit).abs() <= 0.05 {
+                            continue;
+                        }
+
+                        let hp = start + dir * hit_t;
+                        // Compute bounded probe offsets on both sides of `hp` without stepping past the next wall.
+                        let mut probe_after = (max_t - hit_t).min(probe_cap);
+                        if probe_after > step_eps {
+                            let after_origin = hp + dir * step_eps;
+                            let after_ray = Ray::new(
+                                PVec::new(after_origin.x, after_origin.y, after_origin.z),
+                                PVec::new(dir.x, dir.y, dir.z),
+                            );
+                            if let Some(next_toi) =
+                                dst.cast_local_ray(&after_ray, probe_after, false)
+                            {
+                                probe_after = (step_eps + next_toi) * 0.5;
+                            }
+                        }
+                        let mut probe_before = hit_t.min(probe_cap);
+                        if probe_before > step_eps {
+                            let before_origin = hp - dir * step_eps;
+                            let before_ray = Ray::new(
+                                PVec::new(before_origin.x, before_origin.y, before_origin.z),
+                                PVec::new(-dir.x, -dir.y, -dir.z),
+                            );
+                            if let Some(prev_toi) =
+                                dst.cast_local_ray(&before_ray, probe_before, false)
+                            {
+                                probe_before = (step_eps + prev_toi) * 0.5;
+                            }
+                        }
+
+                        let p_after = hp + dir * probe_after;
+                        let p_before = hp - dir * probe_before;
+                        let proj_dist = |pt: Vec3| -> f32 {
+                            let proj = dst.project_local_point(PVec::new(pt.x, pt.y, pt.z), false);
+                            pt.distance(Vec3::new(proj.point.x, proj.point.y, proj.point.z))
+                        };
+                        let d_after = proj_dist(p_after);
+                        let d_before = proj_dist(p_before);
+
+                        // Reject flush L-bracket/channel boundary contacts where the segment rides directly on a face of `dst`.
+                        let confirmed = if dst_closed {
+                            (d_after > surface_eps
+                                && is_point_inside_closed_trimesh(dst, p_after, dst_diag))
+                                || (d_before > surface_eps
+                                    && is_point_inside_closed_trimesh(dst, p_before, dst_diag))
+                        } else {
+                            d_before > surface_eps && d_after > surface_eps
+                        };
+                        if !confirmed {
+                            continue;
+                        }
+
+                        hit_count += 1;
+                        hit_min = hit_min.min(hp);
+                        hit_max = hit_max.max(hp);
+                        if hit_count >= 16 {
+                            return;
+                        }
+                    }
+                }
+            };
+
+            probe_edges(&comps[i], tm_j, comps[j].is_closed, diag_j);
+            probe_edges(&comps[j], tm_i, comps[i].is_closed, diag_i);
+
+            // Containment fallback: a closed solid completely nested inside another closed solid produces 0 edge hits.
+            if hit_count == 0 {
+                let check_contained = |outer: &CompGeometry,
+                                       outer_tm: &TriMesh,
+                                       outer_diag: f32,
+                                       inner: &CompGeometry| {
+                    if !outer.is_closed || !aabb_contains(&outer.aabb, &inner.aabb, ov_eps) {
+                        return false;
+                    }
+                    let step = (inner.points.len() / 8).max(1);
+                    for &pt in inner.points.iter().step_by(step).take(8) {
+                        let proj = outer_tm.project_local_point(PVec::new(pt.x, pt.y, pt.z), false);
+                        let q = Vec3::new(proj.point.x, proj.point.y, proj.point.z);
+                        if pt.distance(q) > surface_eps
+                            && is_point_inside_closed_trimesh(outer_tm, pt, outer_diag)
+                        {
+                            return true;
+                        }
+                    }
+                    false
+                };
+                if check_contained(&comps[i], tm_i, diag_i, &comps[j]) {
+                    hit_count = 1;
+                    hit_min = comps[j].aabb.min_vec();
+                    hit_max = comps[j].aabb.max_vec();
+                } else if check_contained(&comps[j], tm_j, diag_j, &comps[i]) {
+                    hit_count = 1;
+                    hit_min = comps[i].aabb.min_vec();
+                    hit_max = comps[i].aabb.max_vec();
+                }
+            }
+
+            if hit_count > 0 && hit_min.is_finite() && hit_max.is_finite() {
+                let ib = BoundsReport {
+                    min: hit_min.to_array(),
+                    max: hit_max.to_array(),
+                    size: (hit_max - hit_min).to_array(),
+                    centroid: ((hit_min + hit_max) * 0.5).to_array(),
+                };
+                let focus = padded_focus_bounds(hit_min, hit_max, ov_size.max_element() * 0.25);
+                pairs.push(IntersectingPairReport {
+                    component_a: i,
+                    component_b: j,
+                    hit_count,
+                    intersection_bounds: ib,
+                    suggested_focus_bounds: focus,
+                });
+                if pairs.len() >= MAX_INTERSECTING_PAIRS {
+                    return pairs;
+                }
+            }
+        }
+    }
+    pairs
+}
+
+fn detect_floating_and_intersections(
     geo: &Geometry,
     pt_comp_id: &[Option<usize>],
     comp_count: usize,
-    contact_tolerance: f32,
-    ground_tolerance: f32,
-) -> Vec<FloatingComponentReport> {
-    if !(2..=2048).contains(&comp_count) || geo.has_nan_or_inf() {
-        return Vec::new();
+    resolved: ResolvedInspectionOptions,
+    run_floating: bool,
+    run_intersections: bool,
+) -> (Vec<FloatingComponentReport>, Vec<IntersectingPairReport>) {
+    if !(2..=2048).contains(&comp_count)
+        || geo.has_nan_or_inf()
+        || (!run_floating && !run_intersections)
+    {
+        return (Vec::new(), Vec::new());
     }
 
     let positions = geo.positions();
@@ -733,13 +1179,26 @@ fn detect_floating_components(
             .map(|&(u, v)| (pts[u as usize], pts[v as usize]))
             .collect();
         let tris = std::mem::take(&mut comp_tris[cid]);
+        let is_closed = if tris.is_empty() {
+            false
+        } else {
+            let mut ec: HashMap<(u32, u32), u8> = HashMap::with_capacity(tris.len() * 2);
+            for &[a, b, c] in &tris {
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    let cnt = ec.entry(key).or_insert(0);
+                    *cnt = cnt.saturating_add(1);
+                }
+            }
+            !ec.is_empty() && ec.values().all(|&c| c == 2)
+        };
         let trimesh = if !tris.is_empty() {
             let pverts: Vec<PVec> = pts.iter().map(|p| PVec::new(p.x, p.y, p.z)).collect();
             TriMesh::new(pverts, tris).ok()
         } else {
             None
         };
-        let kdtree = if trimesh.is_none() && pts.len() >= 32 {
+        let kdtree = if run_floating && trimesh.is_none() && pts.len() >= 32 {
             Some(KdTree::build(pts.clone()))
         } else {
             None
@@ -750,12 +1209,22 @@ fn detect_floating_components(
             aabb,
             edges,
             trimesh,
+            is_closed,
             kdtree,
         });
     }
 
-    let contact_tol = contact_tolerance.max(0.0);
-    let ground_tol = ground_tolerance.max(0.0);
+    let intersecting_pairs = if run_intersections {
+        detect_component_intersections(&comps, resolved)
+    } else {
+        Vec::new()
+    };
+    if !run_floating {
+        return (Vec::new(), intersecting_pairs);
+    }
+
+    let contact_tol = resolved.contact_tolerance.max(0.0);
+    let ground_tol = resolved.ground_tolerance.max(0.0);
     let mut contact_dsu = DisjointSet::new(comp_count);
 
     // Phase 1: Union touching/intersecting components using exact AABB lower-bound + DSU pruning!
@@ -781,7 +1250,7 @@ fn detect_floating_components(
         cluster_members.entry(root).or_default().push(i);
     }
     if cluster_members.len() <= 1 {
-        return Vec::new();
+        return (Vec::new(), intersecting_pairs);
     }
 
     let overall_min_y = comps
@@ -798,9 +1267,11 @@ fn detect_floating_components(
             (root, min_y)
         })
         .collect();
+    // Treat clusters seated flush on `Y = 0` as grounded even when a deep foundation extends below `Y = -0.05`.
     let is_cluster_grounded = |root: usize| -> bool {
         let c_min_y = cluster_min_y[&root];
-        overall_min_y >= -0.05 && c_min_y <= ground_tol && (c_min_y - overall_min_y) <= ground_tol
+        (c_min_y >= -ground_tol && c_min_y <= ground_tol)
+            || (c_min_y <= ground_tol && (c_min_y - overall_min_y) <= ground_tol)
     };
 
     let Some((&main_root, _)) =
@@ -816,7 +1287,7 @@ fn detect_floating_components(
                 (a_grounded, a_prims, a_pts).cmp(&(b_grounded, b_prims, b_pts))
             })
     else {
-        return Vec::new();
+        return (Vec::new(), intersecting_pairs);
     };
 
     let main_set = &cluster_members[&main_root];
@@ -862,7 +1333,7 @@ fn detect_floating_components(
         });
     }
 
-    floating
+    (floating, intersecting_pairs)
 }
 
 pub fn analyze_topology_health_with_details(
@@ -873,7 +1344,8 @@ pub fn analyze_topology_health_with_details(
         .filter(Aabb::is_finite)
         .map(|b| bounds_from_aabb(&b));
     let resolved = InspectionOptions::default().resolve(bounds.as_ref());
-    analyze_topology_health_resolved(geo, resolved)
+    let (h, f, _, _) = analyze_topology_health_resolved(geo, resolved);
+    (h, f)
 }
 
 pub fn analyze_topology_health_with_options(
@@ -885,13 +1357,19 @@ pub fn analyze_topology_health_with_options(
         .filter(Aabb::is_finite)
         .map(|b| bounds_from_aabb(&b));
     let resolved = options.resolve(bounds.as_ref());
-    analyze_topology_health_resolved(geo, resolved)
+    let (h, f, _, _) = analyze_topology_health_resolved(geo, resolved);
+    (h, f)
 }
 
 fn analyze_topology_health_resolved(
     geo: &Geometry,
     resolved: ResolvedInspectionOptions,
-) -> (TopologyHealth, Vec<FloatingComponentReport>) {
+) -> (
+    TopologyHealth,
+    Vec<FloatingComponentReport>,
+    Vec<IntersectingPairReport>,
+    Option<BoundsReport>,
+) {
     let has_nan = geo.has_nan_or_inf();
     let pt_count = geo.point_count();
     let prim_count = geo.prim_count();
@@ -974,6 +1452,14 @@ fn analyze_topology_health_resolved(
     let mut polygon_count = 0usize;
     let mut degenerate_faces = 0usize;
     let mut self_loop_edges = 0usize;
+    let mut topo_err_min = Vec3::splat(f32::INFINITY);
+    let mut topo_err_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut mark_err_pt = |p: Vec3| {
+        if p.is_finite() {
+            topo_err_min = topo_err_min.min(p);
+            topo_err_max = topo_err_max.max(p);
+        }
+    };
 
     for prim_idx in 0..prim_count {
         if geo.topology.prim_kind(prim_idx) != PrimKind::Polygon {
@@ -984,11 +1470,15 @@ fn analyze_topology_health_resolved(
         let n = pts.len();
         if n < 3 {
             degenerate_faces += 1;
+            for &pt in pts {
+                mark_err_pt(positions[pt as usize]);
+            }
             continue;
         }
 
+        let p0 = positions[pts[0] as usize].as_dvec3();
         let mut has_duplicate_adj = false;
-        let mut newell = Vec3::ZERO;
+        let mut newell = glam::DVec3::ZERO;
         for i in 0..n {
             let u = pts[i];
             let v = pts[(i + 1) % n];
@@ -996,6 +1486,7 @@ fn analyze_topology_health_resolved(
             if u == v {
                 has_duplicate_adj = true;
                 self_loop_edges += 1;
+                mark_err_pt(positions[u as usize]);
             } else {
                 let (key, is_forward) = if u < v {
                     ((u, v), true)
@@ -1013,8 +1504,9 @@ fn analyze_topology_health_resolved(
             point_incident_poly_neighbors[u as usize].push((prev, v));
 
             if !has_nan {
-                let pu = positions[u as usize];
-                let pv = positions[v as usize];
+                // Center at `p0` and accumulate in f64 to prevent catastrophic cancellation away from origin.
+                let pu = positions[u as usize].as_dvec3() - p0;
+                let pv = positions[v as usize].as_dvec3() - p0;
                 newell.x += (pu.y - pv.y) * (pu.z + pv.z);
                 newell.y += (pu.z - pv.z) * (pu.x + pv.x);
                 newell.z += (pu.x - pv.x) * (pu.y + pv.y);
@@ -1022,26 +1514,31 @@ fn analyze_topology_health_resolved(
         }
 
         let double_area = newell.length();
-        let double_area_tol = (2.0 * resolved.min_triangle_area).max(0.0);
+        let double_area_tol = (2.0 * (resolved.min_triangle_area as f64)).max(0.0);
         if has_duplicate_adj || (!has_nan && double_area <= double_area_tol) {
             degenerate_faces += 1;
+            for &pt in pts {
+                mark_err_pt(positions[pt as usize]);
+            }
         }
     }
 
     let mut boundary_edges = 0usize;
     let mut non_manifold_edges = self_loop_edges;
-    for &(fwd, rev) in edge_counts.values() {
+    for (&(u, v), &(fwd, rev)) in &edge_counts {
         let total = fwd + rev;
         if total == 1 {
             boundary_edges += 1;
         } else if total != 2 || fwd != 1 || rev != 1 {
             non_manifold_edges += 1;
+            mark_err_pt(positions[u as usize]);
+            mark_err_pt(positions[v as usize]);
         }
     }
 
     let mut non_manifold_vertices = 0usize;
     let mut nbr_first_corner: HashMap<u32, usize> = HashMap::new();
-    for corners in &point_incident_poly_neighbors {
+    for (pt_idx, corners) in point_incident_poly_neighbors.iter().enumerate() {
         if corners.len() <= 1 {
             continue;
         }
@@ -1058,19 +1555,31 @@ fn analyze_topology_health_resolved(
         }
         if fan_dsu.count_roots() > 1 {
             non_manifold_vertices += 1;
+            mark_err_pt(positions[pt_idx]);
         }
     }
 
-    let floating_details = if resolved.level == InspectionLevel::Fast {
-        Vec::new()
-    } else {
-        detect_floating_components(
+    let topology_focus_bounds = (topo_err_min.is_finite() && topo_err_max.is_finite()).then(|| {
+        let diag = geo
+            .compute_bounds()
+            .filter(Aabb::is_finite)
+            .map(|b| (b.max_vec() - b.min_vec()).length())
+            .unwrap_or(0.0);
+        padded_focus_bounds(topo_err_min, topo_err_max, (diag * 0.05).max(1e-5))
+    });
+
+    let run_floating = resolved.level != InspectionLevel::Fast;
+    let (floating_details, intersecting_pairs) = if run_floating || resolved.detect_intersections {
+        detect_floating_and_intersections(
             geo,
             &pt_comp_id,
             connected_components,
-            resolved.contact_tolerance,
-            resolved.ground_tolerance,
+            resolved,
+            run_floating,
+            resolved.detect_intersections,
         )
+    } else {
+        (Vec::new(), Vec::new())
     };
 
     let is_manifold = polygon_count > 0
@@ -1090,8 +1599,14 @@ fn analyze_topology_health_resolved(
         non_manifold_vertices,
         boundary_edges,
         floating_components: floating_details.len(),
+        intersecting_pairs: intersecting_pairs.len(),
     };
-    (health, floating_details)
+    (
+        health,
+        floating_details,
+        intersecting_pairs,
+        topology_focus_bounds,
+    )
 }
 
 fn has_cd_variation(geo: &Geometry) -> bool {
@@ -2153,13 +2668,276 @@ pub(crate) fn detect_coplanar_z_fighting_faces(geo: &Geometry) -> Option<(usize,
 }
 
 impl GeoReport {
-    /// Returns the highest-priority anomaly focus box (first floating component or first craft hint
-    /// with spatial `focus_bounds`), ready to pass directly into `RenderOptions.focus_bounds`.
+    /// Returns the highest-priority anomaly focus box (first floating component, first intersecting
+    /// component pair, or first craft hint with spatial `focus_bounds`), ready to pass directly into
+    /// `RenderOptions.focus_bounds`.
     pub fn primary_focus_bounds(&self) -> Option<BoundsReport> {
-        self.floating_details
-            .iter()
-            .find_map(|f| f.suggested_focus_bounds.or(f.bounds))
+        self.topology_focus_bounds
+            .or_else(|| {
+                self.floating_details
+                    .iter()
+                    .find_map(|f| f.suggested_focus_bounds.or(f.bounds))
+            })
+            .or_else(|| {
+                self.intersecting_pairs
+                    .first()
+                    .map(|p| p.suggested_focus_bounds)
+            })
             .or_else(|| self.craft_hints.iter().find_map(|h| h.focus_bounds))
+    }
+}
+
+/// Classifies a [`GeoReport`] into tiered `errors` / `warnings` / `hints` for standalone Spatial
+/// Inspector workflows (`polyi validate` and MCP `validate_asset`).
+pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut hints = Vec::new();
+
+    let h = report.topology_health;
+    if report.counts.points == 0 && report.counts.primitives == 0 {
+        errors.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            code: "empty_geometry".to_string(),
+            message: "geometry contains 0 points and 0 primitives".to_string(),
+            suggestion: "Verify upstream node inputs, group filters, or blast/clip predicates."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
+    if h.has_nan {
+        errors.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            code: "nan_coordinates".to_string(),
+            message: "geometry contains NaN or infinite point coordinates".to_string(),
+            suggestion:
+                "Check attrib_expr divisions, zero-length normalizations, or extreme deform angles."
+                    .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
+    if h.degenerate_faces > 0 {
+        let min_area = report
+            .inspection
+            .map_or(5e-10, |opts| opts.min_triangle_area);
+        errors.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            code: "degenerate_faces".to_string(),
+            message: format!(
+                "{} degenerate/zero-area polygon face(s) (area <= {min_area:.2e} m^2)",
+                h.degenerate_faces
+            ),
+            suggestion: "Remove zero-area slivers, adjust boolean/clip alignment, or use --profile mechanical/miniature for sub-millimeter parts."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.topology_focus_bounds.or(report.bounds),
+            centroid: report
+                .topology_focus_bounds
+                .or(report.bounds)
+                .map(|b| b.centroid),
+            suggested_focus_bounds: report.topology_focus_bounds,
+        });
+    }
+    if h.non_manifold_edges > 0 {
+        errors.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            code: "non_manifold_edges".to_string(),
+            message: format!(
+                "{} non-manifold edge(s) detected (shared by >2 faces or inverted winding)",
+                h.non_manifold_edges
+            ),
+            suggestion: "Inspect boolean/extrude/merge seams, separate kissing shells, or fix inverted face winding with normals(reverse=true)."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.topology_focus_bounds.or(report.bounds),
+            centroid: report
+                .topology_focus_bounds
+                .or(report.bounds)
+                .map(|b| b.centroid),
+            suggested_focus_bounds: report.topology_focus_bounds,
+        });
+    }
+    if h.non_manifold_vertices > 0 {
+        errors.push(ValidationIssue {
+            severity: ValidationSeverity::Error,
+            code: "non_manifold_vertices".to_string(),
+            message: format!(
+                "{} non-manifold pinch vertex/vertices detected",
+                h.non_manifold_vertices
+            ),
+            suggestion:
+                "Avoid welding two distinct solids that touch only at a single corner vertex."
+                    .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.topology_focus_bounds.or(report.bounds),
+            centroid: report
+                .topology_focus_bounds
+                .or(report.bounds)
+                .map(|b| b.centroid),
+            suggested_focus_bounds: report.topology_focus_bounds,
+        });
+    }
+    for ar in &report.assertion_results {
+        if !ar.passed {
+            errors.push(ValidationIssue {
+                severity: ValidationSeverity::Error,
+                code: "failed_assertion".to_string(),
+                message: format!("assertion failed: '{}' ({})", ar.expr, ar.detail),
+                suggestion:
+                    "Adjust recipe parameters or geometry to satisfy the declared assertion."
+                        .to_string(),
+                component_index: None,
+                nearest_distance: None,
+                bounds: report.bounds,
+                centroid: report.bounds.map(|b| b.centroid),
+                suggested_focus_bounds: None,
+            });
+        }
+    }
+
+    // Warnings: assembly & delivery quality risks
+    for f in &report.floating_details {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "floating_component".to_string(),
+            message: format!(
+                "component #{} ({} prims) floats {:.2} mm from the main assembly",
+                f.component_index,
+                f.primitives,
+                f.nearest_distance * 1000.0
+            ),
+            suggestion:
+                "Snap the component into contact, seat it on Y=0, or verify --contact-tolerance."
+                    .to_string(),
+            component_index: Some(f.component_index),
+            nearest_distance: Some(f.nearest_distance),
+            bounds: f.bounds,
+            centroid: Some(f.centroid),
+            suggested_focus_bounds: f.suggested_focus_bounds.or(f.bounds),
+        });
+    }
+    for p in &report.intersecting_pairs {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "component_intersection".to_string(),
+            message: format!(
+                "components #{} and #{} interpenetrate ({} interior edge-triangle hit(s))",
+                p.component_a, p.component_b, p.hit_count
+            ),
+            suggestion: "Add clearance between mating parts or fuse intentionally overlapping solids with boolean(mode=\"union\")."
+                .to_string(),
+            component_index: Some(p.component_a),
+            nearest_distance: Some(0.0),
+            bounds: Some(p.intersection_bounds),
+            centroid: Some(p.intersection_bounds.centroid),
+            suggested_focus_bounds: Some(p.suggested_focus_bounds),
+        });
+    }
+    if h.boundary_edges > 0 {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "open_boundary_edges".to_string(),
+            message: format!(
+                "{} open boundary edge(s) detected (mesh is not watertight)",
+                h.boundary_edges
+            ),
+            suggestion: "Cap open ends, enable caps=true on cylinder/sweep/revolve/loft, or solidify open shells with thicken."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
+    if let Some(uv) = report.uv_stats
+        && uv.flipped_faces > 0
+    {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "uv_flipped_faces".to_string(),
+            message: format!("{} UV face(s) have inverted winding", uv.flipped_faces),
+            suggestion:
+                "Re-run uv_unwrap or fix negative UV scaling before baking textures or lightmaps."
+                    .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: None,
+            centroid: None,
+            suggested_focus_bounds: None,
+        });
+    }
+
+    for hint in &report.craft_hints {
+        match hint.code.as_str() {
+            "coplanar_overlapping_faces"
+            | "stale_or_inverted_normals"
+            | "collapsed_instance_prototype" => {
+                warnings.push(ValidationIssue {
+                    severity: ValidationSeverity::Warning,
+                    code: hint.code.clone(),
+                    message: hint.message.clone(),
+                    suggestion: hint.suggestion.clone(),
+                    component_index: None,
+                    nearest_distance: None,
+                    bounds: hint.focus_bounds,
+                    centroid: hint.focus_bounds.map(|b| b.centroid),
+                    suggested_focus_bounds: hint.focus_bounds,
+                });
+            }
+            "micro_floating_gap" if !report.floating_details.is_empty() => {
+                // Already emitted per-component `floating_component` warnings above.
+            }
+            _ => {
+                hints.push(ValidationIssue {
+                    severity: ValidationSeverity::Hint,
+                    code: hint.code.clone(),
+                    message: hint.message.clone(),
+                    suggestion: hint.suggestion.clone(),
+                    component_index: None,
+                    nearest_distance: None,
+                    bounds: hint.focus_bounds,
+                    centroid: hint.focus_bounds.map(|b| b.centroid),
+                    suggested_focus_bounds: hint.focus_bounds,
+                });
+            }
+        }
+    }
+
+    let summary = ValidationSummary {
+        error_count: errors.len(),
+        warning_count: warnings.len(),
+        hint_count: hints.len(),
+    };
+    let passed = errors.is_empty();
+    let strict_passed = errors.is_empty() && warnings.is_empty();
+    let primary_focus_bounds = report.primary_focus_bounds();
+
+    ValidationReport {
+        passed,
+        strict_passed,
+        target: report.node.clone(),
+        content_hash: report.content_hash.clone(),
+        inspection: report.inspection,
+        counts: report.counts,
+        bounds: report.bounds,
+        topology_health: report.topology_health,
+        summary,
+        errors,
+        warnings,
+        hints,
+        primary_focus_bounds,
     }
 }
 
@@ -2241,6 +3019,7 @@ pub fn inspect_geometry_with_options(
     options: &InspectionOptions,
 ) -> Result<GeoReport, InspectError> {
     options.validate()?;
+    let effective_options = effective_options_for_assertions(options, assertions);
     #[cfg(not(target_arch = "wasm32"))]
     let inspect_start = std::time::Instant::now();
 
@@ -2253,7 +3032,7 @@ pub fn inspect_geometry_with_options(
             size: b.size(),
             centroid: b.centroid(),
         });
-    let resolved = options.resolve(bounds.as_ref());
+    let resolved = effective_options.resolve(bounds.as_ref());
 
     let collect_schema = |domain: AttributeDomain| -> BTreeMap<String, AttributeType> {
         geo.attribs(domain)
@@ -2282,61 +3061,83 @@ pub fn inspect_geometry_with_options(
         );
     }
 
-    let (topology_health, floating_details, uv_stats, attribute_stats, craft_hints) =
-        match resolved.level {
-            InspectionLevel::None => {
-                let has_nan = geo.has_nan_or_inf();
-                let health = TopologyHealth {
-                    has_nan,
-                    is_manifold: false,
-                    is_watertight: false,
-                    connected_components: 0,
-                    degenerate_faces: 0,
-                    non_manifold_edges: 0,
-                    non_manifold_vertices: 0,
-                    boundary_edges: 0,
-                    floating_components: 0,
-                };
-                (health, Vec::new(), None, BTreeMap::new(), Vec::new())
-            }
-            InspectionLevel::Fast => {
-                let (health, floating) = analyze_topology_health_resolved(geo, resolved);
-                (health, floating, None, BTreeMap::new(), Vec::new())
-            }
-            InspectionLevel::Standard => {
-                let (health, floating) = analyze_topology_health_resolved(geo, resolved);
-                let uv = analyze_uv_stats(geo);
-                let need_attrib_stats = assertions.iter().any(|a| a.contains("attrib."));
-                let attr_stats = if need_attrib_stats {
-                    collect_attribute_stats(geo)
-                } else {
-                    BTreeMap::new()
-                };
-                let hints = compute_craft_hints(
-                    geo,
-                    bounds.as_ref(),
-                    &health,
-                    &floating,
-                    &attr_stats,
-                    resolved,
-                );
-                (health, floating, uv, attr_stats, hints)
-            }
-            InspectionLevel::Full => {
-                let (health, floating) = analyze_topology_health_resolved(geo, resolved);
-                let uv = analyze_uv_stats(geo);
-                let attr_stats = collect_attribute_stats(geo);
-                let hints = compute_craft_hints(
-                    geo,
-                    bounds.as_ref(),
-                    &health,
-                    &floating,
-                    &attr_stats,
-                    resolved,
-                );
-                (health, floating, uv, attr_stats, hints)
-            }
-        };
+    let (
+        topology_health,
+        floating_details,
+        intersecting_pairs,
+        topology_focus_bounds,
+        uv_stats,
+        attribute_stats,
+        craft_hints,
+    ) = match resolved.level {
+        InspectionLevel::None => {
+            let has_nan = geo.has_nan_or_inf();
+            let health = TopologyHealth {
+                has_nan,
+                is_manifold: false,
+                is_watertight: false,
+                connected_components: 0,
+                degenerate_faces: 0,
+                non_manifold_edges: 0,
+                non_manifold_vertices: 0,
+                boundary_edges: 0,
+                floating_components: 0,
+                intersecting_pairs: 0,
+            };
+            (
+                health,
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                BTreeMap::new(),
+                Vec::new(),
+            )
+        }
+        InspectionLevel::Fast => {
+            let (health, floating, inters, topo_fb) =
+                analyze_topology_health_resolved(geo, resolved);
+            (
+                health,
+                floating,
+                inters,
+                topo_fb,
+                None,
+                BTreeMap::new(),
+                Vec::new(),
+            )
+        }
+        InspectionLevel::Standard => {
+            let (health, floating, inters, topo_fb) =
+                analyze_topology_health_resolved(geo, resolved);
+            let uv = analyze_uv_stats(geo);
+            let attr_stats = BTreeMap::new();
+            let hints = compute_craft_hints(
+                geo,
+                bounds.as_ref(),
+                &health,
+                &floating,
+                &attr_stats,
+                resolved,
+            );
+            (health, floating, inters, topo_fb, uv, attr_stats, hints)
+        }
+        InspectionLevel::Full => {
+            let (health, floating, inters, topo_fb) =
+                analyze_topology_health_resolved(geo, resolved);
+            let uv = analyze_uv_stats(geo);
+            let attr_stats = collect_attribute_stats(geo);
+            let hints = compute_craft_hints(
+                geo,
+                bounds.as_ref(),
+                &health,
+                &floating,
+                &attr_stats,
+                resolved,
+            );
+            (health, floating, inters, topo_fb, uv, attr_stats, hints)
+        }
+    };
 
     let markers: Vec<String> = geo
         .get_attrib(AttributeDomain::Point, "marker")
@@ -2364,6 +3165,7 @@ pub fn inspect_geometry_with_options(
         content_hash,
         eval_time_ms: (eval_time_ms * 1000.0).round() / 1000.0,
         inspect_time_ms: Some(inspect_ms),
+        export_time_ms: None,
         total_eval_time_ms: None,
         hot_nodes: Vec::new(),
         cache_hit,
@@ -2388,6 +3190,8 @@ pub fn inspect_geometry_with_options(
         topology_health,
         uv_stats,
         floating_details,
+        intersecting_pairs,
+        topology_focus_bounds,
         craft_hints,
         markers,
         groups,
@@ -3465,5 +4269,314 @@ mod tests {
         .unwrap();
         assert_eq!(rep_none.counts.primitives, 8);
         assert_eq!(rep_none.topology_health.connected_components, 0);
+    }
+
+    #[test]
+    fn detect_intersections_catches_penetration_ignores_flush_contact_and_builds_tiered_validation()
+    {
+        fn box_mesh(min: Vec3, max: Vec3) -> (Vec<Vec3>, Vec<Vec<u32>>) {
+            let pts = vec![
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+            ];
+            let quads = vec![
+                vec![0, 3, 2, 1],
+                vec![4, 5, 6, 7],
+                vec![0, 1, 5, 4],
+                vec![2, 3, 7, 6],
+                vec![0, 4, 7, 3],
+                vec![1, 2, 6, 5],
+            ];
+            (pts, quads)
+        }
+        fn merge_two(a: (Vec<Vec3>, Vec<Vec<u32>>), b: (Vec<Vec3>, Vec<Vec<u32>>)) -> Geometry {
+            let off = a.0.len() as u32;
+            let mut pts = a.0;
+            pts.extend(b.0);
+            let mut polys = a.1;
+            for mut p in b.1 {
+                for idx in &mut p {
+                    *idx += off;
+                }
+                polys.push(p);
+            }
+            Geometry::from_points_and_polygons(pts, &polys).unwrap()
+        }
+
+        let opts = InspectionOptions {
+            profile: InspectionProfile::Mechanical,
+            detect_intersections: true,
+            ..Default::default()
+        };
+
+        // 1. Flush stacked cubes (touching cleanly on Y = 0.10): ZERO intersections!
+        let flush = merge_two(
+            box_mesh(Vec3::ZERO, Vec3::splat(0.10)),
+            box_mesh(Vec3::new(0.0, 0.10, 0.0), Vec3::new(0.10, 0.20, 0.10)),
+        );
+        let rep_flush = inspect_geometry_with_options(
+            "flush",
+            &flush,
+            None,
+            0.0,
+            false,
+            &["intersecting_pairs == 0".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_flush.topology_health.intersecting_pairs, 0);
+        assert!(rep_flush.assertions_passed);
+
+        // 2. Regression H1: Flush L-bracket + resting block (3-axis AABB overlap, zero penetration) => 0 intersections!
+        let l_bracket = merge_two(
+            box_mesh(Vec3::new(-0.10, -0.02, 0.0), Vec3::new(0.10, 0.0, 0.10)),
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.10, 0.10, 0.10)),
+        );
+        let rep_l =
+            inspect_geometry_with_options("l_bracket", &l_bracket, None, 0.0, false, &[], &opts)
+                .unwrap();
+        assert_eq!(
+            rep_l.topology_health.intersecting_pairs, 0,
+            "{:?}",
+            rep_l.intersecting_pairs
+        );
+
+        // 3. Regression H1: 1.8 mm shaft penetration into a 120 mm plate under Mechanical profile => caught!
+        let shaft_overlap = merge_two(
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.12, 0.12, 0.12)),
+            box_mesh(Vec3::new(0.1182, 0.04, 0.04), Vec3::new(0.24, 0.08, 0.08)),
+        );
+        let rep_shaft = inspect_geometry_with_options(
+            "shaft_overlap",
+            &shaft_overlap,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_shaft.topology_health.intersecting_pairs, 1);
+
+        // 4. Regression H1: Solid cube completely enclosed inside a larger closed solid cube => caught!
+        let enclosed = merge_two(
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::splat(0.20)),
+            box_mesh(Vec3::new(0.05, 0.05, 0.05), Vec3::splat(0.15)),
+        );
+        let rep_enclosed =
+            inspect_geometry_with_options("enclosed", &enclosed, None, 0.0, false, &[], &opts)
+                .unwrap();
+        assert_eq!(rep_enclosed.topology_health.intersecting_pairs, 1);
+
+        // 5. Regression H1: Small cube sitting in the empty cavity of a watertight thick-walled hollow cup
+        //    (1 closed component whose AABB strictly contains the cube) => 0 intersections!
+        let cup_pts = vec![
+            // Outer bottom (0..4) & outer top (4..8)
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::new(0.2, 0.0, 0.2),
+            Vec3::new(0.0, 0.0, 0.2),
+            Vec3::new(0.0, 0.2, 0.0),
+            Vec3::new(0.2, 0.2, 0.0),
+            Vec3::new(0.2, 0.2, 0.2),
+            Vec3::new(0.0, 0.2, 0.2),
+            // Inner bottom (8..12) & inner top (12..16)
+            Vec3::new(0.02, 0.02, 0.02),
+            Vec3::new(0.18, 0.02, 0.02),
+            Vec3::new(0.18, 0.02, 0.18),
+            Vec3::new(0.02, 0.02, 0.18),
+            Vec3::new(0.02, 0.2, 0.02),
+            Vec3::new(0.18, 0.2, 0.02),
+            Vec3::new(0.18, 0.2, 0.18),
+            Vec3::new(0.02, 0.2, 0.18),
+        ];
+        let cup_quads = vec![
+            vec![0, 1, 2, 3],
+            vec![0, 4, 5, 1],
+            vec![1, 5, 6, 2],
+            vec![2, 6, 7, 3],
+            vec![3, 7, 4, 0],
+            vec![8, 11, 10, 9],
+            vec![8, 9, 13, 12],
+            vec![9, 10, 14, 13],
+            vec![10, 11, 15, 14],
+            vec![11, 8, 12, 15],
+            vec![4, 12, 13, 5],
+            vec![5, 13, 14, 6],
+            vec![6, 14, 15, 7],
+            vec![7, 15, 12, 4],
+        ];
+        let hollow_with_block = merge_two(
+            (cup_pts, cup_quads),
+            box_mesh(Vec3::new(0.07, 0.07, 0.07), Vec3::splat(0.13)),
+        );
+        let rep_hollow = inspect_geometry_with_options(
+            "hollow",
+            &hollow_with_block,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_hollow.topology_health.connected_components, 2);
+        assert!(rep_hollow.topology_health.is_watertight);
+        assert_eq!(
+            rep_hollow.topology_health.intersecting_pairs, 0,
+            "{:?}",
+            rep_hollow.intersecting_pairs
+        );
+
+        // 6. Regression H1: Grazing-floor-before-back-wall edge collision => caught!
+        let grazing_hit = merge_two(
+            box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.10, 0.10, 0.10)),
+            // Side block whose bottom face rides Y=0.0, grazing bottom face of box 1 before crashing into box 2 at X=0.05!
+            box_mesh(Vec3::new(-0.05, 0.0, 0.02), Vec3::new(0.05, 0.05, 0.08)),
+        );
+        let rep_graze =
+            inspect_geometry_with_options("graze", &grazing_hit, None, 0.0, false, &[], &opts)
+                .unwrap();
+        assert_eq!(rep_graze.topology_health.intersecting_pairs, 1);
+
+        // 7. Regression C1: Assertion promotion from None/Fast & ignoring string literals
+        let promo_none_uv = effective_options_for_assertions(
+            &InspectionOptions {
+                level: InspectionLevel::None,
+                ..Default::default()
+            },
+            &["uv.has_uv == true".to_string()],
+        );
+        assert_eq!(promo_none_uv.level, InspectionLevel::Standard);
+        let promo_fast_inter = effective_options_for_assertions(
+            &InspectionOptions {
+                level: InspectionLevel::Fast,
+                ..Default::default()
+            },
+            &["intersecting_pairs == 0".to_string()],
+        );
+        assert_eq!(promo_fast_inter.level, InspectionLevel::Standard);
+        assert!(promo_fast_inter.detect_intersections);
+        let promo_literal = effective_options_for_assertions(
+            &InspectionOptions {
+                level: InspectionLevel::None,
+                ..Default::default()
+            },
+            &["groups.foo.domain == \"attrib.wear.mean\"".to_string()],
+        );
+        assert_eq!(promo_literal.level, InspectionLevel::None);
+        let promo_attrib = effective_options_for_assertions(
+            &InspectionOptions {
+                level: InspectionLevel::None,
+                ..Default::default()
+            },
+            &["attrib.wear.mean >= 0.0".to_string()],
+        );
+        assert_eq!(promo_attrib.level, InspectionLevel::Full);
+
+        // 8. Regression M2: Centered f64 Newell area far from origin preserves tiny triangles!
+        let offset = Vec3::new(10.0, 10.0, 0.0);
+        let far_tiny = Geometry::from_points_and_polygons(
+            vec![
+                offset + Vec3::new(0.0, 0.0, 0.0),
+                offset + Vec3::new(0.002, 0.0, 0.0),
+                offset + Vec3::new(0.0, 0.002, 0.0),
+                offset + Vec3::new(0.0, 0.0, 0.002),
+            ],
+            &[vec![0, 2, 1], vec![0, 1, 3], vec![0, 3, 2], vec![1, 2, 3]],
+        )
+        .unwrap();
+        let rep_far = inspect_geometry_with_options(
+            "far_tiny",
+            &far_tiny,
+            None,
+            0.0,
+            false,
+            &[],
+            &InspectionOptions {
+                profile: InspectionProfile::Mechanical,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_far.topology_health.degenerate_faces, 0);
+
+        // 9. Regression M3: Deep foundation extending below Y=-0.05 keeps Y=0 bench grounded,
+        //    and Auto profile handles sub-micrometer diagonals without jumping to 1.0 m.
+        let deep_foundation = merge_two(
+            box_mesh(Vec3::new(0.0, -0.5, 0.0), Vec3::new(1.0, 2.0, 1.0)),
+            box_mesh(Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.5, 0.5, 0.5)),
+        );
+        let rep_found =
+            inspect_geometry("deep_foundation", &deep_foundation, 0.0, false, &[]).unwrap();
+        assert_eq!(rep_found.topology_health.floating_components, 0);
+        let micro_bounds = BoundsReport {
+            min: [0.0, 0.0, 0.0],
+            max: [5e-7, 5e-7, 5e-7],
+            size: [5e-7, 5e-7, 5e-7],
+            centroid: [2.5e-7, 2.5e-7, 2.5e-7],
+        };
+        let resolved_micro = InspectionOptions {
+            profile: InspectionProfile::Auto,
+            ..Default::default()
+        }
+        .resolve(Some(&micro_bounds));
+        assert!(resolved_micro.contact_tolerance < 1e-4);
+        assert!(resolved_micro.min_triangle_area < 1e-13);
+
+        // 10. Regression M4: Degenerate face populates topology_focus_bounds & primary_focus_bounds!
+        let sliver = Geometry::from_points_and_polygons(
+            vec![
+                Vec3::new(3.0, 1.0, 2.0),
+                Vec3::new(3.1, 1.0, 2.0),
+                Vec3::new(3.2, 1.0, 2.0),
+            ],
+            &[vec![0, 1, 2]],
+        )
+        .unwrap();
+        let rep_sliver = inspect_geometry("sliver", &sliver, 0.0, false, &[]).unwrap();
+        assert_eq!(rep_sliver.topology_health.degenerate_faces, 1);
+        assert!(rep_sliver.topology_focus_bounds.is_some());
+        assert!(rep_sliver.primary_focus_bounds().is_some());
+        let val_sliver = build_validation_report(&rep_sliver);
+        assert!(val_sliver.errors[0].suggested_focus_bounds.is_some());
+        assert!(val_sliver.primary_focus_bounds.is_some());
+
+        // 2. Overlapping cubes penetrating by 40 mm: caught with localized focus bounds!
+        let overlap = merge_two(
+            box_mesh(Vec3::ZERO, Vec3::splat(0.10)),
+            box_mesh(Vec3::new(0.06, 0.06, 0.0), Vec3::new(0.16, 0.16, 0.10)),
+        );
+        let rep_ov = inspect_geometry_with_options(
+            "overlap",
+            &overlap,
+            None,
+            0.0,
+            false,
+            &["intersecting_pairs == 1".to_string()],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_ov.topology_health.intersecting_pairs, 1);
+        assert!(rep_ov.assertions_passed);
+        assert!(rep_ov.primary_focus_bounds().is_some());
+
+        // 3. Tiered ValidationReport classifies intersection as warning (`passed=true, strict_passed=false`)
+        let val = build_validation_report(&rep_ov);
+        assert!(val.passed);
+        assert!(!val.strict_passed);
+        assert_eq!(val.summary.error_count, 0);
+        assert!(
+            val.warnings
+                .iter()
+                .any(|w| w.code == "component_intersection")
+        );
+        assert!(val.primary_focus_bounds.is_some());
     }
 }

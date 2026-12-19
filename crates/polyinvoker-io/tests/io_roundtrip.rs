@@ -1573,3 +1573,112 @@ fn glb_roundtrip_preserves_manifoldness_for_kissing_shells_and_micro_edges() {
     assert_eq!(reimp_mixed.point_count(), 16);
     assert_eq!(reimp_mixed.prim_count(), 24);
 }
+
+#[test]
+fn review_regressions_coplanar_kissing_shells_collinear_quantization_and_obj_safety() {
+    use std::collections::HashMap;
+
+    fn make_box_mesh(min: Vec3, max: Vec3) -> (Vec<Vec3>, Vec<[u32; 4]>) {
+        let pts = vec![
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ];
+        let quads = vec![
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+        ];
+        (pts, quads)
+    }
+
+    fn assert_watertight_manifold(geo: &Geometry, label: &str) {
+        let mut edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        for pi in 0..geo.prim_count() {
+            let pts = geo.topology.prim_points(pi);
+            let n = pts.len();
+            for i in 0..n {
+                let u = pts[i];
+                let v = pts[(i + 1) % n];
+                assert_ne!(u, v, "{label}: self-loop edge");
+                let (key, fwd) = if u < v {
+                    ((u, v), true)
+                } else {
+                    ((v, u), false)
+                };
+                let e = edges.entry(key).or_insert((0, 0));
+                if fwd {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
+                }
+            }
+        }
+        assert!(!edges.is_empty(), "{label}: empty mesh");
+        for (&(u, v), &(fwd, rev)) in &edges {
+            assert_eq!(
+                (fwd, rev),
+                (1, 1),
+                "{label}: non-manifold edge ({u}, {v}) has fwd={fwd}, rev={rev}"
+            );
+        }
+    }
+
+    // 1. Regression C2: Coplanar kissing boxes with asymmetric opposite vertices & tiny float offset
+    //    must stay watertight 2-manifold after BOTH GLB and OBJ weld round-trips!
+    let (mut pts, mut quads) = make_box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let (pts2, quads2) = make_box_mesh(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0 + 3e-7, 1.73, 1.0), // asymmetric height & sub-weld X jitter (hits ±π and 1-ULP ordering!)
+    );
+    let off = pts.len() as u32;
+    pts.extend(pts2);
+    for q in quads2 {
+        quads.push(q.map(|i| i + off));
+    }
+    let kissing = Geometry::from_points_and_polygons(pts, &quads).unwrap();
+    let glb = to_glb_bytes_with_options(&kissing, GlbExportOptions::default()).unwrap();
+    let reimp_glb = import_glb_bytes(&glb, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_glb, "glb_kissing_asymmetric");
+
+    let obj = to_obj_string(&kissing);
+    let reimp_obj = import_obj_str_with_weld(&obj, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_obj, "obj_kissing_asymmetric");
+
+    // 2. Regression H5: Collinear 3-distinct-lattice-point i16 quantization must fall back to FLOAT32!
+    let s = 1.0 / 32767.0;
+    let collinear_pts = vec![
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(s, s + 2e-6, 0.0), // rounds to (1, 1, 0), collinear with (0,0,0) and (2,2,0)
+        Vec3::new(2.0 * s, 2.0 * s, 0.0),
+    ];
+    let collinear_geo =
+        Geometry::from_points_and_polygons(collinear_pts, &[vec![0u32, 1, 2], vec![3u32, 4, 5]])
+            .unwrap();
+    let cq_glb = to_glb_bytes_with_options(&collinear_geo, GlbExportOptions::quantized()).unwrap();
+    let cq_jlen = u32::from_le_bytes(cq_glb[12..16].try_into().unwrap()) as usize;
+    let cq_gltf: serde_json::Value = serde_json::from_slice(&cq_glb[20..(20 + cq_jlen)]).unwrap();
+    let pos_acc = cq_gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        cq_gltf["accessors"][pos_acc]["componentType"], 5126,
+        "collinear i16 lattice collapse must fall back to FLOAT32 POSITION"
+    );
+
+    // 3. Regression H5: Extreme OBJ coordinates must never overflow/panic in debug builds!
+    let extreme_obj = "v 1e30 0 0\nv 1e30 1 0\nv 1e30 0 1\nf 1 2 3\n";
+    let extreme_geo = import_obj_str_with_weld(extreme_obj, 1e-5).unwrap();
+    assert_eq!(extreme_geo.prim_count(), 1);
+}

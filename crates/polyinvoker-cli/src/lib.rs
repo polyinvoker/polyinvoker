@@ -8,6 +8,7 @@ use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -16,11 +17,12 @@ use polyinvoker_dag::{DagEngine, GraphIr};
 use polyinvoker_geo::{Aabb, AttributeValue, Geometry};
 use polyinvoker_inspect::{
     GeoReport, InspectionLevel, InspectionOptions, InspectionProfile, RenderColorMode,
-    RenderOptions, RenderViewPreset, inspect_geometry_with_options,
+    RenderOptions, RenderViewPreset, build_validation_report, inspect_geometry_with_options,
     normalize_for_double_blind_clay, render_quad_sheet_to_file,
 };
 use polyinvoker_io::{
     EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
+    import_mesh_file_with_weld,
 };
 use polyinvoker_ops::{OperatorParams, list_operators_filtered};
 use schemars::schema_for;
@@ -161,6 +163,10 @@ struct InspectionArgs {
     /// Override minimum non-degenerate polygon area in square meters
     #[arg(long, value_name = "M2")]
     min_triangle_area: Option<f32>,
+
+    /// Detect inter-component mesh penetrations using BVH edge-triangle queries
+    #[arg(long)]
+    detect_intersections: bool,
 }
 
 impl InspectionArgs {
@@ -180,6 +186,9 @@ impl InspectionArgs {
         }
         if let Some(v) = self.min_triangle_area {
             opts.min_triangle_area = Some(v);
+        }
+        if self.detect_intersections {
+            opts.detect_intersections = true;
         }
         opts.validate()?;
         Ok(opts)
@@ -335,6 +344,39 @@ enum Commands {
         /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (floating gap or Z-fighting)
         #[arg(long, value_name = "PNG_PATH")]
         auto_focus: Option<PathBuf>,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+
+        #[command(flatten)]
+        inspection: InspectionArgs,
+    },
+
+    /// Validate any mesh (.glb/.gltf/.obj) or Graph IR (.toml/.json) with tiered errors/warnings/hints and spatial focus bounds
+    Validate {
+        /// Path to mesh file (.glb/.gltf/.obj), Graph IR (.toml/.json), or '-' to read Graph IR from stdin
+        input: PathBuf,
+
+        /// Override top-level `[params]` entries when validating a Graph IR
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Specific node to validate when input is a Graph IR (defaults to '[output].target')
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Validate the double-blind normalized visual mesh (colliders stripped, instances expanded)
+        #[arg(long)]
+        blind_clay: bool,
+
+        /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (floating gap, intersection, or Z-fighting)
+        #[arg(long, value_name = "PNG_PATH")]
+        auto_focus: Option<PathBuf>,
+
+        /// Treat warnings (floating parts, intersections, open boundaries, Z-fighting, flipped UVs) as validation failure (exit code 2)
+        #[arg(long)]
+        strict: bool,
 
         /// Emit compact single-line JSON output
         #[arg(long)]
@@ -585,6 +627,77 @@ fn print_json<T: Serialize>(value: &T, compact: bool) -> Result<()> {
     Ok(())
 }
 
+fn resolve_graph_target(ir: &GraphIr) -> Result<String> {
+    if let Some(out) = &ir.output {
+        Ok(out.target.clone())
+    } else if ir.nodes.len() == 1 {
+        Ok(ir.nodes.keys().next().unwrap().clone())
+    } else {
+        anyhow::bail!(
+            "Graph IR is missing [output].target and has {} nodes",
+            ir.nodes.len()
+        )
+    }
+}
+
+pub(crate) fn verify_exported_mesh_roundtrip(
+    out_path: &Path,
+    src_geo: &Geometry,
+    src_report: &GeoReport,
+    base_insp_opts: &InspectionOptions,
+) -> Result<(polyinvoker_inspect::TopologyHealth, bool)> {
+    let mut rt_opts = base_insp_opts.clone();
+    rt_opts.level = rt_opts.level.at_least(InspectionLevel::Fast);
+    let resolved = src_report
+        .inspection
+        .filter(|i| i.level.rank() >= InspectionLevel::Fast.rank())
+        .unwrap_or_else(|| rt_opts.resolve(src_report.bounds.as_ref()));
+    let weld_tol = (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5);
+    let reimp = import_mesh_file_with_weld(out_path, weld_tol)
+        .with_context(|| format!("failed to re-import '{}'", out_path.display()))?;
+    let rt = inspect_geometry_with_options(
+        "exported_roundtrip",
+        &reimp,
+        None,
+        0.0,
+        false,
+        &[],
+        &rt_opts,
+    )?;
+
+    let src_h = if src_report
+        .inspection
+        .is_some_and(|i| i.level == InspectionLevel::None)
+    {
+        inspect_geometry_with_options(&src_report.node, src_geo, None, 0.0, false, &[], &rt_opts)?
+            .topology_health
+    } else {
+        src_report.topology_health
+    };
+
+    let rt_h = rt.topology_health;
+    let src_has_instances = src_report.counts.instances > 0;
+    let src_has_surface = src_report.counts.primitives > src_report.counts.instances;
+    let prims_collapsed = !src_has_instances && src_has_surface && rt.counts.primitives == 0;
+    let prims_lost = !src_has_instances
+        && src_has_surface
+        && rt.counts.primitives < src_report.counts.primitives;
+
+    let regressed = if src_has_instances && !src_has_surface {
+        // Packed-instance scenes bake prototype meshes into world triangles on export; verify no corruption was introduced.
+        rt_h.has_nan || rt_h.degenerate_faces > 0 || rt_h.non_manifold_edges > 0
+    } else {
+        prims_collapsed
+            || prims_lost
+            || (src_h.is_manifold && !rt_h.is_manifold)
+            || (src_h.is_watertight && !rt_h.is_watertight)
+            || rt_h.non_manifold_edges > src_h.non_manifold_edges
+            || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
+            || rt_h.degenerate_faces > src_h.degenerate_faces
+    };
+    Ok((rt_h, regressed))
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
@@ -621,22 +734,21 @@ fn run() -> Result<ExitCode> {
             };
             combined_assertions.extend(assertions);
 
-            let eval_out = if let Some(target_node) = node {
+            let mut eval_out = if let Some(target_node) = node {
                 engine.eval_node_with_inspection(
                     &ir,
                     &target_node,
                     &combined_assertions,
                     &insp_opts,
                 )?
-            } else if let Some(out_spec) = &ir.output {
+            } else {
+                let target_name = resolve_graph_target(&ir)?;
                 engine.eval_node_with_inspection(
                     &ir,
-                    &out_spec.target,
+                    &target_name,
                     &combined_assertions,
                     &insp_opts,
                 )?
-            } else {
-                engine.eval_graph_with_inspection(&ir, &insp_opts)?
             };
 
             let mut glb_opts = match target {
@@ -649,39 +761,35 @@ fn run() -> Result<ExitCode> {
             if gpu_instancing {
                 glb_opts.gpu_instancing = true;
             }
-            for out_path in &outputs {
-                export_geometry_with_options(&eval_out.geometry, out_path, glb_opts)
-                    .with_context(|| format!("failed to export '{}'", out_path.display()))?;
-                if verify_export && is_mesh_asset_path(out_path) {
-                    let reimp = import_mesh_file(out_path).with_context(|| {
-                        format!(
-                            "--verify-export failed to re-import '{}'",
-                            out_path.display()
+            if !outputs.is_empty() {
+                let mut total_exp_ms = 0.0f64;
+                for out_path in &outputs {
+                    let export_t0 = Instant::now();
+                    export_geometry_with_options(&eval_out.geometry, out_path, glb_opts)
+                        .with_context(|| format!("failed to export '{}'", out_path.display()))?;
+                    total_exp_ms += export_t0.elapsed().as_secs_f64() * 1000.0;
+
+                    if verify_export && is_mesh_asset_path(out_path) {
+                        let (rt_h, regressed) = verify_exported_mesh_roundtrip(
+                            out_path,
+                            &eval_out.geometry,
+                            &eval_out.report,
+                            &insp_opts,
                         )
-                    })?;
-                    let rt = inspect_geometry_with_options(
-                        "exported_roundtrip",
-                        &reimp,
-                        None,
-                        0.0,
-                        false,
-                        &[],
-                        &insp_opts,
-                    )?;
-                    let src_h = eval_out.report.topology_health;
-                    let rt_h = rt.topology_health;
-                    let regressed = (src_h.is_manifold && !rt_h.is_manifold)
-                        || (src_h.is_watertight && !rt_h.is_watertight)
-                        || rt_h.non_manifold_edges > src_h.non_manifold_edges
-                        || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
-                        || rt_h.degenerate_faces > src_h.degenerate_faces;
-                    if regressed {
-                        bail!(
-                            "--verify-export detected topology regression after re-importing '{}': source={src_h:?}, roundtrip={rt_h:?}",
-                            out_path.display()
-                        );
+                        .with_context(|| {
+                            format!("--verify-export failed for '{}'", out_path.display())
+                        })?;
+                        if regressed {
+                            bail!(
+                                "--verify-export detected topology or primitive-count regression after re-importing '{}': source={:?}, roundtrip={rt_h:?}",
+                                out_path.display(),
+                                eval_out.report.topology_health
+                            );
+                        }
                     }
                 }
+                let exp_ms = (total_exp_ms * 1000.0).round() / 1000.0;
+                eval_out.report.export_time_ms = Some(exp_ms);
             }
 
             if let Some(png_path) = &render {
@@ -735,11 +843,12 @@ fn run() -> Result<ExitCode> {
                     level: InspectionLevel::None,
                     ..Default::default()
                 };
-                let eval_out = if let Some(target_node) = node {
-                    engine.eval_node_with_inspection(&ir, &target_node, &[], &no_inspect)?
-                } else {
-                    engine.eval_graph_with_inspection(&ir, &no_inspect)?
+                let target_node = match node {
+                    Some(n) => n,
+                    None => resolve_graph_target(&ir)?,
                 };
+                let eval_out =
+                    engine.eval_node_with_inspection(&ir, &target_node, &[], &no_inspect)?;
                 (*eval_out.geometry).clone()
             };
 
@@ -891,6 +1000,106 @@ fn run() -> Result<ExitCode> {
                         print_json(&report, compact)?;
                     }
                 }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Validate {
+            input,
+            params,
+            node,
+            blind_clay,
+            auto_focus,
+            strict,
+            compact,
+            inspection,
+        } => {
+            let (geo, report) = if is_mesh_asset_path(&input) {
+                let mut insp_opts = inspection.resolve_over(None)?;
+                insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+                let raw_geo = import_mesh_file(&input)
+                    .with_context(|| format!("failed to import mesh '{}'", input.display()))?;
+                let geo = if blind_clay {
+                    normalize_for_double_blind_clay(&raw_geo)?
+                } else {
+                    raw_geo
+                };
+                let target_label = input
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("imported_mesh");
+                let report = inspect_geometry_with_options(
+                    target_label,
+                    &geo,
+                    None,
+                    0.0,
+                    false,
+                    &[],
+                    &insp_opts,
+                )?;
+                (geo, report)
+            } else {
+                let mut ir = load_graph_ir(&input)?;
+                let overrides = parse_param_overrides(&params, &ir)?;
+                ir.set_params(&overrides)?;
+                let mut insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
+                insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+                let engine = DagEngine::new();
+                let eval_out = if let Some(target_node) = node {
+                    let assertions = match &ir.output {
+                        Some(out) if out.target == target_node => out.assertions.as_slice(),
+                        _ => &[],
+                    };
+                    engine.eval_node_with_inspection(&ir, &target_node, assertions, &insp_opts)?
+                } else {
+                    engine.eval_graph_with_inspection(&ir, &insp_opts)?
+                };
+                if blind_clay {
+                    let b_geo = normalize_for_double_blind_clay(&eval_out.geometry)?;
+                    let b_rep = inspect_geometry_with_options(
+                        &eval_out.report.node,
+                        &b_geo,
+                        None,
+                        eval_out.report.eval_time_ms,
+                        eval_out.report.cache_hit,
+                        &[],
+                        &insp_opts,
+                    )?;
+                    (b_geo, b_rep)
+                } else {
+                    ((*eval_out.geometry).clone(), eval_out.report)
+                }
+            };
+
+            let validation = build_validation_report(&report);
+            if let Some(af_path) = &auto_focus
+                && let Some(fb) = validation.primary_focus_bounds
+            {
+                let opts = RenderOptions {
+                    size: 768,
+                    color_mode: RenderColorMode::Clay,
+                    view_preset: RenderViewPreset::Diagnostic,
+                    outlines: true,
+                    show_grid: true,
+                    focus_bounds: Some(Aabb::new(
+                        Vec3::from_array(fb.min),
+                        Vec3::from_array(fb.max),
+                    )),
+                    focus_group: None,
+                };
+                render_quad_sheet_to_file(&geo, af_path, &opts).with_context(|| {
+                    format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                })?;
+            }
+
+            print_json(&validation, compact)?;
+            let ok = if strict {
+                validation.strict_passed
+            } else {
+                validation.passed
+            };
+            if !ok {
+                return Ok(ExitCode::from(2));
             }
             Ok(ExitCode::SUCCESS)
         }

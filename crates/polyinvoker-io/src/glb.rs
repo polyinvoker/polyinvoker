@@ -294,7 +294,6 @@ struct GltfBuffer {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RenderVertexKey {
     pt_idx: u32,
-    pos: [u32; 3],
     norm: [u32; 3],
     uv: [u32; 2],
     uv2: [u32; 2],
@@ -653,8 +652,8 @@ impl GltfBuilder {
 
         // Uniform-cube KHR_mesh_quantization for POSITION (`SHORT normalized`, 8 bytes/vtx):
         // uniform scalar scale commutes cleanly with arbitrary instance TRS & preserves normals!
-        // Fall back to lossless FLOAT32 POSITION if `i16` quantization would collapse any real
-        // polygon edge into a degenerate zero-length edge (e.g. sub-0.02 mm mechanical chamfers).
+        // Fall back to lossless FLOAT32 POSITION if `i16` quantization would collapse any
+        // non-degenerate fan triangle into a zero-area or collinear lattice triangle.
         let pos_dequant =
             if self.options.quantize_mesh && mesh_min.is_finite() && mesh_max.is_finite() {
                 let center = (mesh_min + mesh_max) * 0.5;
@@ -669,25 +668,50 @@ impl GltfBuilder {
                             (q.z * 32767.0).round() as i16,
                         ]
                     };
-                    let mut collapses_edge = false;
+                    let mut collapses = false;
                     'check_quant: for prims in by_material.values() {
                         for &prim_idx in prims {
                             let pts = geo.topology.prim_points(prim_idx);
                             let n = pts.len();
-                            for i in 0..n {
-                                let u = pts[i] as usize;
-                                let v = pts[(i + 1) % n] as usize;
-                                if u != v
-                                    && positions[u] != positions[v]
-                                    && quantize_pt(positions[u]) == quantize_pt(positions[v])
-                                {
-                                    collapses_edge = true;
+                            if n < 3 {
+                                continue;
+                            }
+                            let p0 = positions[pts[0] as usize];
+                            let q0 = quantize_pt(p0);
+                            for k in 1..(n - 1) {
+                                let p1 = positions[pts[k] as usize];
+                                let p2 = positions[pts[k + 1] as usize];
+                                let src_cross = (p1 - p0).as_dvec3().cross((p2 - p0).as_dvec3());
+                                if src_cross.length_squared() <= 0.0 {
+                                    continue;
+                                }
+                                let q1 = quantize_pt(p1);
+                                let q2 = quantize_pt(p2);
+                                if q0 == q1 || q1 == q2 || q2 == q0 {
+                                    collapses = true;
+                                    break 'check_quant;
+                                }
+                                let e1 = [
+                                    i64::from(q1[0]) - i64::from(q0[0]),
+                                    i64::from(q1[1]) - i64::from(q0[1]),
+                                    i64::from(q1[2]) - i64::from(q0[2]),
+                                ];
+                                let e2 = [
+                                    i64::from(q2[0]) - i64::from(q0[0]),
+                                    i64::from(q2[1]) - i64::from(q0[1]),
+                                    i64::from(q2[2]) - i64::from(q0[2]),
+                                ];
+                                let cx = e1[1] * e2[2] - e1[2] * e2[1];
+                                let cy = e1[2] * e2[0] - e1[0] * e2[2];
+                                let cz = e1[0] * e2[1] - e1[1] * e2[0];
+                                if cx == 0 && cy == 0 && cz == 0 {
+                                    collapses = true;
                                     break 'check_quant;
                                 }
                             }
                         }
                     }
-                    (!collapses_edge).then_some((center, half_extent))
+                    (!collapses).then_some((center, half_extent))
                 } else {
                     None
                 }
@@ -761,14 +785,7 @@ impl GltfBuilder {
                         Vec4::ZERO
                     };
 
-                    // Quantize pos/normal/color keys to output precision so identical quantized vertices weld!
-                    let pos_key = if let Some((c, s)) = pos_dequant {
-                        let q = ((p - c) / s).clamp(Vec3::splat(-1.0), Vec3::splat(1.0));
-                        q.to_array()
-                            .map(|v| ((v * 32767.0).round() as i16 as u16) as u32)
-                    } else {
-                        p.to_array().map(f32::to_bits)
-                    };
+                    // Quantize normal/color keys to output precision so identical quantized vertices weld!
                     let norm_key = if self.options.quantize_mesh {
                         n.to_array()
                             .map(|c| ((c.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8) as u32)
@@ -784,7 +801,6 @@ impl GltfBuilder {
 
                     let key = RenderVertexKey {
                         pt_idx: pt_idx as u32,
-                        pos: pos_key,
                         norm: norm_key,
                         uv: raw_uv.to_array().map(f32::to_bits),
                         uv2: raw_uv2.to_array().map(f32::to_bits),

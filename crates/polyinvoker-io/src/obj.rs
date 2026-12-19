@@ -724,24 +724,49 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
     }
 
     // Optional spatial-grid vertex welding (preserves per-corner Vertex @uv and @N!)
-    let final_positions = if weld_distance > 0.0 && !raw_positions.is_empty() {
-        let inv = 1.0 / weld_distance.max(1e-8);
+    let mut final_positions = if weld_distance > 0.0 && !raw_positions.is_empty() {
+        const CELL_LO: f64 = -1.0e15;
+        const CELL_HI: f64 = 1.0e15;
+        let tol_d = weld_distance.max(0.0) as f64;
+        let inv = 1.0 / tol_d.max(1e-12);
         let mut cell_map: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
         let mut welded_pos: Vec<Vec3> = Vec::with_capacity(raw_positions.len());
         let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
-        let tol_sq = weld_distance * weld_distance;
+        let tol_sq = tol_d * tol_d;
 
         for &p in &raw_positions {
-            let cx = (p.x * inv).round() as i64;
-            let cy = (p.y * inv).round() as i64;
-            let cz = (p.z * inv).round() as i64;
+            let pd = p.as_dvec3();
+            let sx = pd.x * inv;
+            let sy = pd.y * inv;
+            let sz = pd.z * inv;
+            if !p.is_finite()
+                || !sx.is_finite()
+                || !sy.is_finite()
+                || !sz.is_finite()
+                || !(CELL_LO..=CELL_HI).contains(&sx)
+                || !(CELL_LO..=CELL_HI).contains(&sy)
+                || !(CELL_LO..=CELL_HI).contains(&sz)
+            {
+                let id = welded_pos.len() as u32;
+                welded_pos.push(p);
+                remap.push(id);
+                continue;
+            }
+            let cx = sx.round() as i64;
+            let cy = sy.round() as i64;
+            let cz = sz.round() as i64;
             let mut found = None;
             'nbr: for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        if let Some(bucket) = cell_map.get(&(cx + dx, cy + dy, cz + dz)) {
+                        if let (Some(nx), Some(ny), Some(nz)) =
+                            (cx.checked_add(dx), cy.checked_add(dy), cz.checked_add(dz))
+                            && let Some(bucket) = cell_map.get(&(nx, ny, nz))
+                        {
                             for &cand in bucket {
-                                if welded_pos[cand as usize].distance_squared(p) <= tol_sq {
+                                if welded_pos[cand as usize].as_dvec3().distance_squared(pd)
+                                    <= tol_sq
+                                {
                                     found = Some(cand);
                                     break 'nbr;
                                 }
@@ -830,6 +855,17 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
         }
     }
 
+    // Split any non-manifold edges or pinch vertices introduced when distinct shells kiss under welding.
+    if weld_distance > 0.0 && !clean_kinds.is_empty() {
+        crate::weld::resolve_non_manifold_polygons(
+            &mut final_positions,
+            &mut clean_v2p,
+            &clean_offsets,
+            &clean_kinds,
+            2_000_000,
+        )?;
+    }
+
     let topo = Topology::from_raw(clean_v2p, clean_offsets, clean_kinds)?;
     let mut geo = Geometry::from_raw(final_positions, topo)?;
     if any_vtx_uv {
@@ -864,8 +900,16 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
     Ok(geo)
 }
 
-/// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`].
+/// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`] with default `1e-5` m welding.
 pub fn import_obj_file(path: impl AsRef<std::path::Path>) -> Result<Geometry, IoError> {
+    import_obj_file_with_weld(path, 1e-5)
+}
+
+/// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`] with explicit vertex welding tolerance.
+pub fn import_obj_file_with_weld(
+    path: impl AsRef<std::path::Path>,
+    weld_distance: f32,
+) -> Result<Geometry, IoError> {
     let p = path.as_ref();
     let meta = std::fs::metadata(p).map_err(|source| IoError::Fs {
         path: p.to_path_buf(),
@@ -882,7 +926,7 @@ pub fn import_obj_file(path: impl AsRef<std::path::Path>) -> Result<Geometry, Io
         path: p.to_path_buf(),
         source,
     })?;
-    import_obj_str(&text)
+    import_obj_str_with_weld(&text, weld_distance)
 }
 
 #[cfg(test)]

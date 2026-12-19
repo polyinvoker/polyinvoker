@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Standalone Spatial Inspector (`polyi validate` & MCP `validate_asset`) and BVH Intersection Detection (`detect_intersections`)**: Added opt-in inter-component penetration detection (`detect_intersections` / `--detect-intersections`, `IntersectingPairReport`, `intersecting_pairs` topology metric & assertion) that ignores flush contacts while pinpointing interior penetrations with spatial `suggested_focus_bounds`; added tiered `ValidationReport` (`errors` / `warnings` / `hints`, `passed` / `strict_passed`, `primary_focus_bounds`) exposed via standalone `polyi validate <MESH_OR_GRAPH> [--strict] [--auto-focus <PNG>]` and MCP `validate_asset`; and added `export_time_ms` timing breakdown alongside `eval_time_ms` and `inspect_time_ms` across CLI and MCP responses.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added
