@@ -14,7 +14,8 @@ Use this skill whenever creating, editing, validating, or exporting procedural 3
    - Call `list_operators` (filtered by `category`) first for concise summaries, aliases, input counts, ordered `input_roles`, and minimal examples.
    - Call `get_operator_schema(op="<name>")` only for operators whose exact fields you need to check (always verify `input_roles` port order on multi-input ops like `copy_to_points`, `boolean`, `sweep`, `deform`, `ray_project`, `voronoi_fracture`, `space_colonization`).
 3. **Closed-loop quantitative + multi-view visual verification**:
-   - Inspect `GeoReport`: `topology_health` (`is_manifold`, `is_watertight`, `degenerate_faces`, `floating_components`), `bounds`, `counts`, `total_eval_time_ms` + `hot_nodes`, `assertions_passed`, AND `craft_hints` (`micro_floating_gap`, `coplanar_overlapping_faces` Z-fighting, `unbeveled_sharp_box`, `heavy_instance_prototype`, `collapsed_instance_prototype`). Pass `compact_report = true` during intermediate MCP edits to cut JSON tokens by ~65%.
+   - Choose a scale-appropriate inspection profile (`inspection_profile = "auto" | "mechanical" | "miniature" | "architectural" | "standard"` or `[inspection]` block in TOML) so millimeter-scale details never trigger false `degenerate_faces` and sub-10 mm gaps are never missed! Enable `detect_intersections = true` when checking tight mechanical clearances.
+   - Inspect `GeoReport`: `topology_health` (`is_manifold`, `is_watertight`, `degenerate_faces`, `floating_components`, `intersecting_pairs`), `bounds`, `counts`, `eval_time_ms` / `inspect_time_ms` / `export_time_ms` + `hot_nodes`, `assertions_passed`, AND `craft_hints` (`micro_floating_gap`, `coplanar_overlapping_faces` Z-fighting, `unbeveled_sharp_box`, `heavy_instance_prototype`, `collapsed_instance_prototype`). Pass `compact_report = true` and `inspection_level = "fast"` during rapid intermediate MCP edits, then switch back to `"full"` (or call `validate_asset` / `polyi validate --strict --auto-focus`) before final delivery.
    - Eliminate 3D blind spots with multi-angle contact sheets (`views = "orbit6" | "diagnostic" | "turntable" | "quad"` on MCP `eval_graph`/`patch_node`/`render_sheet` or `--views` on CLI): **`orbit6`** (`F/B/T/L/R/ISO` `3×2`) exposes rear `-Z`, left `-X`, and top-down `T` layout defects immediately; **`diagnostic`** (`ISO CLAY + REAR CLAY + ISO NORM + ISO MAT/UV`) verifies form, rear silhouette, and normal flatness in one image. Always check `--color-mode clay` first so colors never mask weak 3D geometry.
 4. **Parameterized `$eval(...)` expressions**:
    - Declare clean top-level `[params]`, reference via `"$param"`, and compute derived dimensions, positions, counts, and safety clamps inline with `"$eval(...)"` (supports `int()`, `floor()`, `ceil()`, `round()`, `min()`, `max()`, `clamp()`, `sin()`, `cos()`, `vec3(...)`).
@@ -104,12 +105,50 @@ When close-up sculptural or industrial showcase quality is requested (tag `@mate
 
 ---
 
-## Fast Low-Token MCP Iteration Workflow
+## Fast Low-Token Iteration Workflows (Python SDK & MCP)
 
+### Preferred for Complex / Parametric Assets: Zero-Dependency Python Graph Builder SDK (`sdk/python/`)
+When building multi-part mechanical, modular, or parametric assemblies (especially `> 12` nodes or repeated bolt/flange/linkage patterns), author a concise Python script using `polyinvoker` (`Graph`, `Subgraph`, `Inspection`, `McpClient`, `PolyInvoker`) instead of hand-writing verbose raw TOML.
+
+**IMPORTANT PERFORMANCE RULE**: Whenever inspecting multiple intermediate nodes, iterating edits, or testing parameter sweeps, ALWAYS use a single persistent `with McpClient(root=".") as mcp:` session (sub-millisecond in-memory DAG & `GeoReport` cache) rather than calling cold `PolyInvoker.eval`/`inspect` inside a Python loop!
+
+```python
+from polyinvoker import (
+    Graph, Inspection, McpClient,
+    default_solid_assertions, assert_grounded, assert_no_floating, assert_no_intersections,
+)
+
+g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+w = g.param("width", 0.08)
+base = g.box([w, 0.02, 0.06], grounded=True, name="base").bevel(width=0.001, segments=1)
+bore = g.cylinder(radius=0.008, height=0.04, center=[0.0, 0.01, 0.0], name="bore")
+part = base - bore  # `+` merge, `|` union, `-` subtract, `&` intersect
+g.set_output(
+    part,
+    assertions=[*default_solid_assertions(), assert_grounded(0.00025), assert_no_floating(), assert_no_intersections()],
+)
+g.save("part.toml")
+
+with McpClient(root=".") as mcp:
+    rep = mcp.eval_graph(g, compact_report=True, render_path="part.png", views="orbit6", overwrite=True)
+    # Inspect any intermediate node at 0.4ms from the warm DAG cache:
+    # mcp.inspect_node(node="base", compact_report=True)
+    # Test multiple parameter presets cleanly over the warm DAG:
+    # sweeps = mcp.verify_sweeps([{"width": 0.06}, {"width": 0.12}], inspection_profile="mechanical")
+    val = mcp.validate_asset(inspection_profile="mechanical", detect_intersections=True, strict=True)
+    exp = mcp.export_asset("part.glb", verify_roundtrip=True, overwrite=True)
+```
+- Arithmetic on `ParamRef` (`w * 0.5`, `expr_clamp(...)`, `expr_min(...)`, `expr_max(...)`, `expr_vec3(...)`) compiles directly to safe `$eval(...)` expressions; attribute operators accept `attr_name=` (never colliding with node `name=`).
+- Assertions natively support `abs(...)`, `min(...)`, `max(...)`, `floor(...)`, `ceil(...)`, `round(...)`, `sqrt(...)`, and `+ - * /` arithmetic (e.g. `abs(bounds.min.y) <= 0.00025` or `assert_grounded(0.00025)`).
+- Use `Subgraph("name", input_ports=["base"], params={...})` for reusable sub-assemblies, and `PolyInvoker()` only for simple one-shot CLI evaluation/rendering/validation.
+
+### Direct MCP JSON-RPC Workflow
 1. **Discover**: `list_operators(category="...")` → `get_operator_schema(op="...")`.
-2. **Build & Batch-Patch**:
-   - Create session via `eval_graph(graph={...}, compact_report=true, render_path="stage1.png", views="orbit6", overwrite=true)`.
-   - Apply multi-node edits atomically in **one round-trip** via `patch_node(graph_id="...", action="batch", patches=[{"action":"upsert",...}, {"action":"rename","node_name":"old","new_node_name":"new"}, {"action":"set_params","params":{...}}], compact_report=true, render_path="stage2.png", views="orbit6", save_path="asset.toml", overwrite=true)`.
-3. **Verify & Export**:
+2. **Build, Checkpoint & Batch-Patch**:
+   - Create session via `eval_graph(graph={...}, inspection_profile="auto", compact_report=true, render_path="stage1.png", views="orbit6", overwrite=true)`.
+   - Save safe rollback points before risky edits via `patch_node(graph_id="...", action="checkpoint", checkpoint="pre_booleans")`, and restore instantly via `action="restore"`; or pass `rollback_on_failure=true` so failed assertions never corrupt the active session.
+   - Apply multi-node edits atomically in **one round-trip** via `patch_node(graph_id="...", action="batch", patches=[{"action":"upsert",...}, {"action":"rename","from":"old","to":"new"}, {"action":"set_params","params":{...}}], inspection_level="fast", compact_report=true, render_path="stage2.png", views="orbit6", save_path="asset.toml", overwrite=true)`.
+3. **Validate & Verify-Export**:
+   - Run `validate_asset(graph_id="...", inspection_profile="auto", detect_intersections=true, strict=true, auto_focus_path="anomaly.png", overwrite=true)` (or standalone `polyi validate asset.glb --profile mechanical --detect-intersections --strict --auto-focus anomaly.png`) to inspect tiered `errors`/`warnings`/`hints` and zoomed anomaly bounds.
    - Visually inspect `orbit6` (and `diagnostic` when checking normals/UVs), confirm `assertions_passed == true` and `craft_hints == []` (and test parameter extremes or 2-tile snap seams when applicable!).
-   - Export via `export_asset(graph_id="...", output_path="asset.glb", target="web"|"godot"|"unity", overwrite=true)` and `close_session`.
+   - Export with automatic re-import topology verification via `export_asset(graph_id="...", output_path="asset.glb", target="web"|"godot"|"unity", verify_roundtrip=true, overwrite=true)` and `close_session`.

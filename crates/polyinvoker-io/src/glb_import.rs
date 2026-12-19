@@ -24,6 +24,9 @@ use crate::error::IoError;
 pub struct GlbImportOptions {
     /// Seam welding tolerance in meters within each imported mesh node (`<= 0.0` disables welding).
     pub weld_distance: f32,
+    /// When `true`, derives seam welding tolerance per mesh node from its world-space AABB diagonal
+    /// (`(diag * 2.5e-6).clamp(1e-7, 1e-5)`), preserving sub-millimeter details under `Auto` profile.
+    pub auto_weld: bool,
     /// When non-empty, only nodes whose name starts with any prefix here are imported.
     pub node_prefixes: Vec<String>,
     /// Any node whose name starts with any prefix here is skipped.
@@ -38,6 +41,7 @@ impl Default for GlbImportOptions {
     fn default() -> Self {
         Self {
             weld_distance: 1e-5,
+            auto_weld: false,
             node_prefixes: Vec::new(),
             exclude_prefixes: Vec::new(),
             material_filter: Vec::new(),
@@ -1185,6 +1189,7 @@ fn import_gltf_or_glb_bytes(
         .map(|(lo, hi)| Aabb::new(lo.min(hi), lo.max(hi)));
 
     let mut all_positions: Vec<Vec3> = Vec::new();
+    let mut point_was_welded: Vec<bool> = Vec::new();
     let mut all_tris: Vec<[u32; 3]> = Vec::new();
     let mut all_vtx_normals: Vec<Vec3> = Vec::new();
     let mut all_vtx_uvs: Vec<Vec2> = Vec::new();
@@ -1469,6 +1474,7 @@ fn import_gltf_or_glb_bytes(
                 linear
             };
             let mut node_weld_grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+            let mut node_auto_weld: Option<f32> = None;
 
             for prim in &mesh.primitives {
                 if prim.mode != 4 {
@@ -1587,10 +1593,28 @@ fn import_gltf_or_glb_bytes(
                     None => (0..raw_pos.len() as u32).collect(),
                 };
 
-                let weld_dist = options.weld_distance;
+                let weld_dist = if options.auto_weld {
+                    *node_auto_weld.get_or_insert_with(|| {
+                        let mut lo = Vec3::splat(f32::INFINITY);
+                        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                        for &wp in &world_positions {
+                            lo = lo.min(wp);
+                            hi = hi.max(wp);
+                        }
+                        let diag = (hi - lo).length();
+                        if diag.is_finite() && diag > 0.0 {
+                            (diag * 5e-7).clamp(1e-8, 5e-7)
+                        } else {
+                            1e-8
+                        }
+                    })
+                } else {
+                    options.weld_distance
+                };
                 let mut prim_point_remap: Vec<Option<u32>> = vec![None; world_positions.len()];
                 let resolve_point = |rv_idx: usize,
                                      all_pos: &mut Vec<Vec3>,
+                                     welded_flags: &mut Vec<bool>,
                                      remap: &mut [Option<u32>],
                                      weld_grid: &mut HashMap<(i64, i64, i64), Vec<u32>>|
                  -> Result<u32, IoError> {
@@ -1600,7 +1624,7 @@ fn import_gltf_or_glb_bytes(
                     let wp = world_positions[rv_idx];
                     let pt_idx = if weld_dist > 0.0 {
                         let dist = weld_dist.max(1e-8);
-                        let dist_sq = dist * dist;
+                        let dist_sq = (dist as f64) * (dist as f64);
                         let inv_cell = 1.0 / dist as f64;
                         let fx = (wp.x as f64 * inv_cell).floor();
                         let fy = (wp.y as f64 * inv_cell).floor();
@@ -1630,7 +1654,9 @@ fn import_gltf_or_glb_bytes(
                                         && let Some(bucket) = weld_grid.get(&(nx, ny, nz))
                                     {
                                         for &cand_global_pt in bucket {
-                                            if all_pos[cand_global_pt as usize].distance_squared(wp)
+                                            if all_pos[cand_global_pt as usize]
+                                                .as_dvec3()
+                                                .distance_squared(wp.as_dvec3())
                                                 <= dist_sq
                                             {
                                                 found = Some(cand_global_pt);
@@ -1642,6 +1668,7 @@ fn import_gltf_or_glb_bytes(
                             }
                         }
                         if let Some(existing) = found {
+                            welded_flags[existing as usize] = true;
                             existing
                         } else {
                             if all_pos.len().saturating_add(imported_markers.len())
@@ -1655,6 +1682,7 @@ fn import_gltf_or_glb_bytes(
                                 IoError::GlbImport("imported point count exceeds u32::MAX".into())
                             })?;
                             all_pos.push(wp);
+                            welded_flags.push(false);
                             weld_grid.entry((cx, cy, cz)).or_default().push(new_pt);
                             new_pt
                         }
@@ -1670,6 +1698,7 @@ fn import_gltf_or_glb_bytes(
                             IoError::GlbImport("imported point count exceeds u32::MAX".into())
                         })?;
                         all_pos.push(wp);
+                        welded_flags.push(false);
                         new_pt
                     };
                     remap[rv_idx] = Some(pt_idx);
@@ -1707,18 +1736,21 @@ fn import_gltf_or_glb_bytes(
                     let p0 = resolve_point(
                         r0,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
                     let p1 = resolve_point(
                         r1,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
                     let p2 = resolve_point(
                         r2,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
@@ -1777,8 +1809,14 @@ fn import_gltf_or_glb_bytes(
     // or flush along a shared edge/face (4-face non-manifold edge). Use cyclic half-edge pairing
     // around non-manifold edges and split multi-fan vertices so each kissing shell stays a clean
     // 2-manifold while hard-edge seams within each shell remain watertight.
-    if options.weld_distance > 0.0 && !all_tris.is_empty() {
-        resolve_non_manifold_welds(&mut all_positions, &mut all_tris, imported_markers.len())?;
+    if (options.weld_distance > 0.0 || options.auto_weld) && !all_tris.is_empty() {
+        crate::weld::resolve_non_manifold_tris(
+            &mut all_positions,
+            &mut all_tris,
+            &point_was_welded,
+            imported_markers.len(),
+            MAX_GLB_IMPORT_POINTS,
+        )?;
     }
 
     let mesh_pt_count = all_positions.len();
@@ -1967,182 +2005,4 @@ fn import_gltf_or_glb_bytes(
     }
 
     Ok(geo)
-}
-
-/// Resolves non-manifold edges and pinch vertices introduced by spatial welding when distinct
-/// watertight shells kiss at a corner, edge, or coplanar face.
-///
-/// For any edge with `> 2` incident triangles, incident faces are sorted cyclically around the
-/// edge axis so each reverse/forward half-edge pair bounding the same solid interior is linked,
-/// and each vertex's incident triangles are partitioned into edge-paired manifold fans (splitting
-/// points with `> 1` fan into distinct vertices at the same position).
-fn resolve_non_manifold_welds(
-    positions: &mut Vec<Vec3>,
-    tris: &mut [[u32; 3]],
-    reserved_markers: usize,
-) -> Result<(), IoError> {
-    let pt_count = positions.len();
-    let tri_count = tris.len();
-    if tri_count == 0 {
-        return Ok(());
-    }
-
-    // 1. Collect all half-edges keyed by canonical undirected edge `(min(u,v), max(u,v))`.
-    //    Each entry stores `(tri_idx, is_forward, opposite_pt)`.
-    type EdgeHalfIncidence = (usize, bool, u32);
-    let mut edge_map: HashMap<(u32, u32), Vec<EdgeHalfIncidence>> =
-        HashMap::with_capacity(tri_count * 2);
-    for (ti, &[p0, p1, p2]) in tris.iter().enumerate() {
-        for (u, v, opp) in [(p0, p1, p2), (p1, p2, p0), (p2, p0, p1)] {
-            if u < v {
-                edge_map.entry((u, v)).or_default().push((ti, true, opp));
-            } else if v < u {
-                edge_map.entry((v, u)).or_default().push((ti, false, opp));
-            }
-        }
-    }
-
-    // 2. Build manifold-paired triangle adjacency per triangle edge:
-    //    `paired_nbrs[ti]` lists `(other_tri, u, v)` for edges that cleanly pair two triangles
-    //    belonging to the same manifold sheet/shell.
-    let mut has_non_manifold_edge = false;
-    let mut edge_pairs: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(edge_map.len());
-    for (&(u, v), inc) in &edge_map {
-        if inc.len() == 2 {
-            let (t0, f0, _) = inc[0];
-            let (t1, f1, _) = inc[1];
-            if f0 != f1 && t0 != t1 {
-                edge_pairs.push((t0, t1, u, v));
-            } else {
-                has_non_manifold_edge = true;
-            }
-        } else if inc.len() > 2 {
-            has_non_manifold_edge = true;
-            let pu = positions[u as usize];
-            let pv = positions[v as usize];
-            let axis = (pv - pu).normalize_or_zero();
-            if axis == Vec3::ZERO {
-                continue;
-            }
-            let up_ref = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-            let basis_x = up_ref.cross(axis).normalize_or_zero();
-            let basis_y = axis.cross(basis_x).normalize_or_zero();
-
-            // Sort cyclically around `axis` (`u -> v`):
-            // - reverse half-edge (`!is_fwd`) has solid interior on the `+theta` side
-            // - forward half-edge (`is_fwd`) has solid interior on the `-theta` side
-            // At identical angle (coplanar kissing faces with opposing normals), `fwd` must
-            // precede `rev` so each `(rev, next fwd)` pair encloses its own solid interior!
-            let mut radial: Vec<(f32, bool, usize)> = Vec::with_capacity(inc.len());
-            for &(ti, is_fwd, opp) in inc {
-                let d = positions[opp as usize] - pu;
-                let perp = d - axis * d.dot(axis);
-                let ang = perp.dot(basis_y).atan2(perp.dot(basis_x));
-                radial.push((ang, is_fwd, ti));
-            }
-            radial.sort_by(|a, b| {
-                a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)) // true (fwd) before false (rev) at same angle
-            });
-
-            let m = radial.len();
-            let mut used = vec![false; m];
-            for i in 0..m {
-                if !used[i] && !radial[i].1 {
-                    let next = (i + 1) % m;
-                    if !used[next] && radial[next].1 && radial[i].2 != radial[next].2 {
-                        used[i] = true;
-                        used[next] = true;
-                        edge_pairs.push((radial[i].2, radial[next].2, u, v));
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Build per-point incident corner list `(tri_idx, corner_slot)` and union incident
-    //    triangles at each point strictly along `edge_pairs`!
-    let mut incident: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pt_count];
-    for (ti, &[p0, p1, p2]) in tris.iter().enumerate() {
-        incident[p0 as usize].push((ti, 0));
-        incident[p1 as usize].push((ti, 1));
-        incident[p2 as usize].push((ti, 2));
-    }
-
-    // Index triangle-to-local-slot per vertex only when needed, or build per-vertex adjacency lists.
-    let mut vert_links: Vec<Vec<(usize, usize)>> = vec![Vec::new(); pt_count];
-    for &(ta, tb, u, v) in &edge_pairs {
-        vert_links[u as usize].push((ta, tb));
-        vert_links[v as usize].push((ta, tb));
-    }
-
-    let mut tri_to_local: HashMap<usize, usize> = HashMap::new();
-    let mut parent: Vec<usize> = Vec::new();
-    let mut root_to_pt: HashMap<usize, u32> = HashMap::new();
-
-    fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-
-    for pt_idx in 0..pt_count {
-        let corners = &incident[pt_idx];
-        if corners.len() <= 1 {
-            continue;
-        }
-        // Fast path: if no non-manifold edges exist globally and all incident triangles form 1 fan,
-        // this loop still runs in O(deg) and catches isolated pinch vertices too.
-        let _ = has_non_manifold_edge;
-        tri_to_local.clear();
-        parent.clear();
-        for (i, &(ti, _)) in corners.iter().enumerate() {
-            tri_to_local.insert(ti, i);
-            parent.push(i);
-        }
-
-        for &(ta, tb) in &vert_links[pt_idx] {
-            if let (Some(&ia), Some(&ib)) = (tri_to_local.get(&ta), tri_to_local.get(&tb)) {
-                let ra = dsu_find(&mut parent, ia);
-                let rb = dsu_find(&mut parent, ib);
-                if ra != rb {
-                    parent[rb] = ra;
-                }
-            }
-        }
-
-        root_to_pt.clear();
-        let mut first_root = None;
-        for i in 0..corners.len() {
-            let r = dsu_find(&mut parent, i);
-            if first_root.is_none() {
-                first_root = Some(r);
-                root_to_pt.insert(r, pt_idx as u32);
-            } else if let std::collections::hash_map::Entry::Vacant(e) = root_to_pt.entry(r) {
-                if positions.len().saturating_add(reserved_markers) >= MAX_GLB_IMPORT_POINTS {
-                    return Err(IoError::GlbImport(format!(
-                        "imported vertex count exceeds safety budget ({MAX_GLB_IMPORT_POINTS})"
-                    )));
-                }
-                let new_pt = u32::try_from(positions.len()).map_err(|_| {
-                    IoError::GlbImport("imported point count exceeds u32::MAX".into())
-                })?;
-                positions.push(positions[pt_idx]);
-                e.insert(new_pt);
-            }
-        }
-
-        if root_to_pt.len() > 1 {
-            for (i, &(ti, slot)) in corners.iter().enumerate() {
-                let r = dsu_find(&mut parent, i);
-                let assigned = root_to_pt[&r];
-                if assigned != pt_idx as u32 {
-                    tris[ti][slot] = assigned;
-                }
-            }
-        }
-    }
-
-    Ok(())
 }

@@ -1573,3 +1573,236 @@ fn glb_roundtrip_preserves_manifoldness_for_kissing_shells_and_micro_edges() {
     assert_eq!(reimp_mixed.point_count(), 16);
     assert_eq!(reimp_mixed.prim_count(), 24);
 }
+
+#[test]
+fn review_regressions_coplanar_kissing_shells_collinear_quantization_and_obj_safety() {
+    use std::collections::HashMap;
+
+    fn make_box_mesh(min: Vec3, max: Vec3) -> (Vec<Vec3>, Vec<[u32; 4]>) {
+        let pts = vec![
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+        ];
+        let quads = vec![
+            [0, 3, 2, 1],
+            [4, 5, 6, 7],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 4, 7, 3],
+            [1, 2, 6, 5],
+        ];
+        (pts, quads)
+    }
+
+    fn assert_watertight_manifold(geo: &Geometry, label: &str) {
+        let mut edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+        for pi in 0..geo.prim_count() {
+            let pts = geo.topology.prim_points(pi);
+            let n = pts.len();
+            for i in 0..n {
+                let u = pts[i];
+                let v = pts[(i + 1) % n];
+                assert_ne!(u, v, "{label}: self-loop edge");
+                let (key, fwd) = if u < v {
+                    ((u, v), true)
+                } else {
+                    ((v, u), false)
+                };
+                let e = edges.entry(key).or_insert((0, 0));
+                if fwd {
+                    e.0 += 1;
+                } else {
+                    e.1 += 1;
+                }
+            }
+        }
+        assert!(!edges.is_empty(), "{label}: empty mesh");
+        for (&(u, v), &(fwd, rev)) in &edges {
+            assert_eq!(
+                (fwd, rev),
+                (1, 1),
+                "{label}: non-manifold edge ({u}, {v}) has fwd={fwd}, rev={rev}"
+            );
+        }
+    }
+
+    // 1. Regression C2: Coplanar kissing boxes with asymmetric opposite vertices & tiny float offset
+    //    must stay watertight 2-manifold after BOTH GLB and OBJ weld round-trips!
+    let (mut pts, mut quads) = make_box_mesh(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let (pts2, quads2) = make_box_mesh(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0 + 3e-7, 1.73, 1.0), // asymmetric height & sub-weld X jitter (hits ±π and 1-ULP ordering!)
+    );
+    let off = pts.len() as u32;
+    pts.extend(pts2);
+    for q in quads2 {
+        quads.push(q.map(|i| i + off));
+    }
+    let kissing = Geometry::from_points_and_polygons(pts, &quads).unwrap();
+    let glb = to_glb_bytes_with_options(&kissing, GlbExportOptions::default()).unwrap();
+    let reimp_glb = import_glb_bytes(&glb, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_glb, "glb_kissing_asymmetric");
+
+    let obj = to_obj_string(&kissing);
+    let reimp_obj = import_obj_str_with_weld(&obj, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_obj, "obj_kissing_asymmetric");
+
+    // 2. Regression H5: Collinear 3-distinct-lattice-point i16 quantization must fall back to FLOAT32!
+    let s = 1.0 / 32767.0;
+    let collinear_pts = vec![
+        Vec3::new(-1.0, -1.0, -1.0),
+        Vec3::new(1.0, -1.0, -1.0),
+        Vec3::new(1.0, 1.0, 1.0),
+        Vec3::new(0.0, 0.0, 0.0),
+        Vec3::new(s, s + 2e-6, 0.0), // rounds to (1, 1, 0), collinear with (0,0,0) and (2,2,0)
+        Vec3::new(2.0 * s, 2.0 * s, 0.0),
+    ];
+    let collinear_geo =
+        Geometry::from_points_and_polygons(collinear_pts, &[vec![0u32, 1, 2], vec![3u32, 4, 5]])
+            .unwrap();
+    let cq_glb = to_glb_bytes_with_options(&collinear_geo, GlbExportOptions::quantized()).unwrap();
+    let cq_jlen = u32::from_le_bytes(cq_glb[12..16].try_into().unwrap()) as usize;
+    let cq_gltf: serde_json::Value = serde_json::from_slice(&cq_glb[20..(20 + cq_jlen)]).unwrap();
+    let pos_acc = cq_gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
+        .as_u64()
+        .unwrap() as usize;
+    assert_eq!(
+        cq_gltf["accessors"][pos_acc]["componentType"], 5126,
+        "collinear i16 lattice collapse must fall back to FLOAT32 POSITION"
+    );
+
+    // 3. Regression H5: Extreme OBJ coordinates must never overflow/panic in debug builds!
+    let extreme_obj = "v 1e30 0 0\nv 1e30 1 0\nv 1e30 0 1\nf 1 2 3\n";
+    let extreme_geo = import_obj_str_with_weld(extreme_obj, 1e-5).unwrap();
+    assert_eq!(extreme_geo.prim_count(), 1);
+
+    // 4. Regression R-C1: Co-angled overlapping boxes sharing a face (`Z=0`) must NOT cross-pair via LIFO stack!
+    let (mut op, mut oq) = make_box_mesh(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+    let (op2, oq2) = make_box_mesh(Vec3::ZERO, Vec3::new(1.0, 1.0, 2.0));
+    let off_ov = op.len() as u32;
+    op.extend(op2);
+    for q in oq2 {
+        oq.push(q.map(|i| i + off_ov));
+    }
+    let overlapping_coplanar = Geometry::from_points_and_polygons(op, &oq).unwrap();
+    let ov_glb =
+        to_glb_bytes_with_options(&overlapping_coplanar, GlbExportOptions::default()).unwrap();
+    let reimp_ov_glb = import_glb_bytes(&ov_glb, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_ov_glb, "glb_overlapping_coplanar_lifo");
+    assert_eq!(reimp_ov_glb.point_count(), 16);
+
+    let ov_obj = to_obj_string(&overlapping_coplanar);
+    let reimp_ov_obj = import_obj_str_with_weld(&ov_obj, 1e-5).unwrap();
+    assert_watertight_manifold(&reimp_ov_obj, "obj_overlapping_coplanar_lifo");
+    assert_eq!(reimp_ov_obj.point_count(), 16);
+
+    // 5. Regression R-C2: Unwelded OBJ with an explicitly flipped face must NOT be silently split into manifold pieces!
+    let bad_tet_obj = "\
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1 2 3
+f 1 2 4
+f 1 4 3
+f 2 3 4
+";
+    let bad_tet = import_obj_str_with_weld(bad_tet_obj, 1e-5).unwrap();
+    assert_eq!(bad_tet.point_count(), 4);
+    let mut bad_edges: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
+    for pi in 0..bad_tet.prim_count() {
+        let pts = bad_tet.topology.prim_points(pi);
+        for i in 0..pts.len() {
+            let (u, v) = (pts[i], pts[(i + 1) % pts.len()]);
+            let (k, f) = if u < v {
+                ((u, v), true)
+            } else {
+                ((v, u), false)
+            };
+            let e = bad_edges.entry(k).or_insert((0, 0));
+            if f {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+    }
+    assert!(
+        bad_edges.values().any(|&(f, r)| f != 1 || r != 1),
+        "unwelded flipped-face OBJ must preserve non-manifold edge errors"
+    );
+
+    // 6. Regression R-H3: `auto_weld` preserves sub-micrometer/1.5um micro-edges without collapsing!
+    let micro_obj = to_obj_string(
+        &Geometry::from_points_and_polygons(
+            make_box_mesh(Vec3::ZERO, Vec3::splat(1.5e-6)).0,
+            &make_box_mesh(Vec3::ZERO, Vec3::splat(1.5e-6)).1,
+        )
+        .unwrap(),
+    );
+    let micro_geo = import_obj_str_with_auto_weld(&micro_obj).unwrap();
+    assert_eq!(micro_geo.point_count(), 8);
+    assert_eq!(micro_geo.prim_count(), 6);
+    assert_watertight_manifold(&micro_geo, "micro_auto_weld_obj");
+
+    // 7. Regression R-M2: Figure-8 OBJ n-gon sharing a welded non-adjacent vertex keeps 2 clean lobe fans!
+    let fig8_obj = "\
+v 0 0 0
+v 1 0 0
+v 1 1 0
+v 0.000001 0 0
+v -1 0 0
+v -1 1 0
+f 1 2 3 4 5 6
+f 2 1 6
+f 5 4 3
+";
+    let fig8 = import_obj_str_with_weld(fig8_obj, 1e-5).unwrap();
+    assert_eq!(fig8.point_count(), 6);
+    // Verify the two lobe fans split cleanly into disjoint manifold loops (zero non-manifold edges).
+    let mut fig8_edges: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+    for pi in 0..fig8.prim_count() {
+        let pts = fig8.topology.prim_points(pi);
+        for i in 0..pts.len() {
+            let (u, v) = (pts[i], pts[(i + 1) % pts.len()]);
+            let (k, f) = if u < v {
+                ((u, v), true)
+            } else {
+                ((v, u), false)
+            };
+            let e = fig8_edges.entry(k).or_insert((0, 0));
+            if f {
+                e.0 += 1;
+            } else {
+                e.1 += 1;
+            }
+        }
+    }
+    assert!(
+        fig8_edges.values().all(|&(f, r)| f <= 1 && r <= 1),
+        "figure-8 welded n-gon must split cleanly with zero non-manifold edges: {fig8_edges:?}"
+    );
+    let f0_pts = fig8.topology.prim_points(0);
+    assert_eq!(f0_pts.len(), 6);
+    let unique_f0: std::collections::HashSet<u32> = f0_pts.iter().copied().collect();
+    assert_eq!(
+        unique_f0.len(),
+        6,
+        "figure-8 n-gon must no longer alias the welded pinch vertex: {f0_pts:?}"
+    );
+    for &(u, v) in fig8_edges.keys() {
+        if u == 0 || v == 0 || u == 5 || v == 5 {
+            assert_eq!(
+                fig8_edges[&(u, v)],
+                (1, 1),
+                "split lobe spoke edge ({u}, {v}) must be oppositely paired"
+            );
+        }
+    }
+}

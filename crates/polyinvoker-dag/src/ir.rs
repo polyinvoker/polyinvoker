@@ -54,15 +54,33 @@ pub struct SubgraphDef {
     pub nodes: BTreeMap<String, Value>,
     /// Target output node of this subgraph.
     pub output: OutputSpec,
+    /// Optional inspection policy declared inside a reusable `.toml` subgraph file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspection: Option<InspectionOptions>,
 }
 
 impl SubgraphDef {
-    pub fn parse_auto(src: &str) -> Result<Self, DagError> {
-        if src.trim_start().starts_with('{') {
-            Ok(serde_json::from_str(src)?)
-        } else {
-            Ok(toml::from_str(src)?)
+    pub fn validate_inspection(&self, label: &str) -> Result<(), DagError> {
+        if let Some(insp) = &self.inspection {
+            insp.validate().map_err(|source| DagError::Inspect {
+                node: format!("subgraph:{label}"),
+                source,
+            })?;
         }
+        for (child_name, child_def) in &self.subgraphs {
+            child_def.validate_inspection(&format!("{label}.{child_name}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn parse_auto(src: &str) -> Result<Self, DagError> {
+        let def: Self = if src.trim_start().starts_with('{') {
+            serde_json::from_str(src)?
+        } else {
+            toml::from_str(src)?
+        };
+        def.validate_inspection("<external>")?;
+        Ok(def)
     }
 }
 
@@ -356,6 +374,9 @@ impl GraphIr {
                 node: "<graph>".to_string(),
                 source,
             })?;
+        }
+        for (sg_name, sg_def) in &wire.subgraphs {
+            sg_def.validate_inspection(sg_name)?;
         }
         let has_templates = !wire.params.is_empty()
             || wire.nodes.values().any(value_uses_param_syntax)

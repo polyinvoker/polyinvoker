@@ -86,3 +86,12 @@ jobs:
           cargo run -p polyinvoker-cli -- schema operators > schema.json
           cargo run -p polyinvoker-cli -- schema graph > graph_schema.json
           cargo run -p polyinvoker-cli -- schema report > report_schema.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run zero-dependency Python SDK test suite
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          cargo build -p polyinvoker-cli --bin polyi
+          python -W error -m unittest discover -s sdk/python/tests -v

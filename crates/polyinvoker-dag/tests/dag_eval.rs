@@ -775,3 +775,67 @@ assertions = ["floating_components == 1"]
     let reparsed = GraphIr::from_toml_str(&serialized).unwrap();
     assert_eq!(reparsed.inspection, ir.inspection);
 }
+
+#[test]
+fn subgraph_accepts_inspection_block_and_output_extras_memoizes_cache_hits() {
+    // Regression M1: SubgraphDef with `[inspection]` parses & expands cleanly
+    let toml_sub = r#"
+[subgraphs.unit_box]
+[subgraphs.unit_box.inspection]
+profile = "mechanical"
+level = "standard"
+
+[subgraphs.unit_box.nodes.b]
+op = "box"
+size = [0.2, 0.2, 0.2]
+
+[subgraphs.unit_box.output]
+target = "b"
+
+[nodes.inst]
+op = "subgraph"
+subgraph = "unit_box"
+
+[output]
+target = "inst"
+
+[output.extras]
+asset_class = "prop"
+"#;
+    let ir = GraphIr::from_toml_str(toml_sub).unwrap();
+    let engine = DagEngine::new();
+    let out1 = engine.eval_graph(&ir).unwrap();
+    assert!(!out1.report.report_cache_hit);
+    let out2 = engine.eval_graph(&ir).unwrap();
+    assert!(out2.report.cache_hit);
+    assert!(out2.report.report_cache_hit);
+    assert_eq!(out1.report.content_hash, out2.report.content_hash);
+    assert!(out2.geometry.gltf_extras_json().is_some());
+
+    // Regression R-L1: invalid SubgraphDef.inspection must fail on parse (inline & external)!
+    let bad_inline_sg = r#"
+[subgraphs.bad]
+[subgraphs.bad.inspection]
+contact_tolerance = -1.0
+[subgraphs.bad.nodes.b]
+op = "box"
+[subgraphs.bad.output]
+target = "b"
+[nodes.inst]
+op = "subgraph"
+subgraph = "bad"
+[output]
+target = "inst"
+"#;
+    assert!(GraphIr::from_toml_str(bad_inline_sg).is_err());
+
+    let bad_ext_sg = r#"
+[inspection]
+ground_tolerance = -0.5
+[nodes.b]
+op = "box"
+[output]
+target = "b"
+"#;
+    assert!(polyinvoker_dag::SubgraphDef::parse_auto(bad_ext_sg).is_err());
+}

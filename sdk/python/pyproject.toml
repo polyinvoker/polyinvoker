@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "polyinvoker"
+version = "0.2.1"
+description = "Zero-dependency pure-Python Graph Builder SDK, CLI wrapper, and persistent MCP client for PolyInvoker."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+keywords = ["procedural", "geometry", "3d", "gltf", "mcp", "polyinvoker"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+
+[project.urls]
+Homepage = "https://github.com/polyinvoker/polyinvoker"
+Repository = "https://github.com/polyinvoker/polyinvoker"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["polyinvoker*"]

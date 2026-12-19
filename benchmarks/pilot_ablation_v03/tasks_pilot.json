@@ -1,0 +1,39 @@
+[
+  {
+    "id": "A2_micro_vise",
+    "title": "80mm Precision Mechanical Micro-Vise with Dovetail Slide",
+    "archetype": "mechanical",
+    "inspection_profile": "mechanical",
+    "detect_intersections": true,
+    "has_fixture": false,
+    "sweep_sets": [],
+    "turn1_prompt": "Build a precision pure white-model **80mm Benchtop Mechanical Micro-Vise** (overall footprint ~0.080m long along Z x 0.056m wide along X x 0.042m tall along Y, seated cleanly at Y = 0.0). Include: (1) a machined rectangular base bed with twin side mounting slots/ears and a central precision dovetail slide channel along Z, (2) an integral fixed rear jaw block with chamfered top/outer arrises and 2 countersunk fastener recesses, (3) a sliding front jaw carriage seated cleanly on the dovetail guideways with a tight 0.5mm-1.0mm running clearance (MUST NOT interpenetrate the base bed and MUST stay physically supported — zero floating components, zero intersecting pairs), and (4) a front threaded leadscrew boss + knurled/spoked handwheel knob extending along +Z. **HARD CONSTRAINTS**: Mechanical-scale tolerances apply — every solid must be watertight & manifold, grounded at Y = 0.0 (within 0.25mm), with `floating_components == 0` and `intersecting_pairs == 0`.",
+    "turn3_revision": "Client engineering revision: Add **removable stepped soft-jaw clamping inserts** (stepped top seating ledge + horizontal V-groove face) seated cleanly against the inner clamping faces of BOTH the fixed jaw and sliding jaw with crisp 1mm chamfers, plus two hex socket cap bolts securing each insert from behind — while strictly preserving `is_manifold == true`, `is_watertight == true`, `floating_components == 0`, and `intersecting_pairs == 0` under mechanical tolerances."
+  },
+  {
+    "id": "A4_monitor_arm",
+    "title": "Parametric Articulated Desk Monitor Pantograph Arm",
+    "archetype": "parametric",
+    "inspection_profile": "standard",
+    "detect_intersections": true,
+    "has_fixture": false,
+    "sweep_sets": [
+      {"arm_reach": 0.34, "lift_y": 0.28, "tilt_deg": -8.0},
+      {"arm_reach": 0.52, "lift_y": 0.44, "tilt_deg": 12.0},
+      {"arm_reach": 0.42, "lift_y": 0.36, "tilt_deg": 0.0}
+    ],
+    "turn1_prompt": "Build a parameterized pure white-model **Articulated Desk Monitor Pantograph Arm** grounded at Y = 0.0, driven by adjustable parameters `arm_reach` (default 0.42m, tested across 0.34..0.52m), `lift_y` (default 0.36m, tested across 0.28..0.44m), and `tilt_deg` (default 0.0 deg, tested across -8..+12 deg). Include: (1) a heavy C-clamp desk base assembly resting at Y = 0.0 with vertical cylindrical riser post and rotary collar, (2) a lower articulated linkage boom + upper parallel forearm / gas-strut link whose elbow joint coordinates are derived mathematically from `(arm_reach, lift_y)` so ALL joints remain physically pinned/connected (zero disconnection, zero floating parts, zero bad interpenetrations) across the entire parameter range, and (3) a tiltable 100mm x 100mm VESA mounting head plate pitched by `tilt_deg` at the distal end (`Z = +arm_reach`, `Y = lift_y`). **HARD CONSTRAINTS**: Must be manifold, watertight, grounded at Y = 0.0, `floating_components == 0`, `intersecting_pairs == 0`, and survive automated parameter sweeps cleanly.",
+    "turn3_revision": "Client engineering revision: Add (1) a **VESA Quick-Release Latch Collar** with twin ergonomic side thumb-tabs behind the VESA plate (moving and tilting rigidly with `arm_reach`, `lift_y`, and `tilt_deg`), and (2) **two curved under-arm cable routing clips** attached beneath the lower and upper arm booms that dynamically track the arm linkage positions across ALL 3 sweep presets (`arm_reach` 0.34..0.52, `lift_y` 0.28..0.44, `tilt_deg` -8..+12) with zero floating parts and zero interpenetrations."
+  },
+  {
+    "id": "A6_external_repair",
+    "title": "External Flawed Mechanical Mounting Bracket QA Diagnosis & Repair",
+    "archetype": "repair",
+    "inspection_profile": "mechanical",
+    "detect_intersections": true,
+    "has_fixture": true,
+    "sweep_sets": [],
+    "turn1_prompt": "An external CAD-exported asset `input_broken.glb` has been placed in your sandbox: a compact **L-Shaped Industrial Sensor Mounting Bracket** (~0.100m wide x 0.075m tall x 0.064m deep) with a horizontal base flange (2 bolt holes), vertical sensor mounting wall (central circular sensor bore), top alignment collar ring, and triangular side stiffener gusset. However, this external asset fails production QA due to **multiple hidden geometric and topological defects** (including grounding error, micro-scale floating gap, component interpenetration, and non-manifold/flipped-face topology). Inspect `input_broken.glb` thoroughly, diagnose EVERY defect, and produce a **clean, production-ready repaired `.glb`** that preserves the bracket's functional dimensions, mounting holes, collar ring, and stiffener gusset while passing strict mechanical QA (`is_manifold == true`, `is_watertight == true`, `degenerate_faces == 0`, `floating_components == 0`, `intersecting_pairs == 0`, cleanly grounded at Y = 0.0 within 0.25mm).",
+    "turn3_revision": "Client engineering revision: Onto your repaired bracket, add a **bolted rear cable-strain-relief boss** on the `-Z` rear face of the vertical wall (stepped cylindrical gland housing with a horizontal cable pass-through bore and two side fastener flanges seated flush against the vertical wall) without breaking grounding or introducing any floating parts, intersections, or non-manifold regressions."
+  }
+]

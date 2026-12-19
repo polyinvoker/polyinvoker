@@ -51,6 +51,11 @@ enum Token {
     Le,
     Gt,
     Lt,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Comma,
     LParen,
     RParen,
 }
@@ -85,6 +90,21 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, InspectError> {
             i += 1;
         } else if c == ')' {
             tokens.push(Token::RParen);
+            i += 1;
+        } else if c == ',' {
+            tokens.push(Token::Comma);
+            i += 1;
+        } else if c == '+' {
+            tokens.push(Token::Plus);
+            i += 1;
+        } else if c == '-' {
+            tokens.push(Token::Minus);
+            i += 1;
+        } else if c == '*' {
+            tokens.push(Token::Star);
+            i += 1;
+        } else if c == '/' {
+            tokens.push(Token::Slash);
             i += 1;
         } else if c == '&' && chars.get(i + 1) == Some(&'&') {
             tokens.push(Token::And);
@@ -130,10 +150,7 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, InspectError> {
             tokens.push(Token::Str(s));
             i += 1;
         } else if c.is_ascii_digit()
-            || ((c == '-' || c == '+')
-                && chars
-                    .get(i + 1)
-                    .is_some_and(|n| n.is_ascii_digit() || *n == '.'))
+            || (c == '.' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()))
         {
             let start = i;
             i += 1;
@@ -182,6 +199,24 @@ fn tokenize(expr: &str) -> Result<Vec<Token>, InspectError> {
     Ok(tokens)
 }
 
+/// Extracts unique metric identifier tokens referenced by an assertion expression
+/// (ignoring string literals and builtin function calls like `abs(...)` so e.g.
+/// `groups.foo.domain == "attrib.x"` or `abs(bounds.min.y)` never triggers false promotion).
+pub(crate) fn referenced_metrics(expr: &str) -> Vec<String> {
+    let Ok(tokens) = tokenize(expr) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        if let Token::Ident(name) = tok
+            && !matches!(tokens.get(idx + 1), Some(Token::LParen))
+        {
+            out.push(name.clone());
+        }
+    }
+    out
+}
+
 fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, InspectError> {
     let axis_idx = |a: &str| -> Option<usize> {
         match a {
@@ -219,6 +254,12 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
         }
         "floating_components" | "topology_health.floating_components" => {
             Ok(Val::Num(report.topology_health.floating_components as f64))
+        }
+        "intersecting_pairs" | "topology_health.intersecting_pairs" => {
+            Ok(Val::Num(report.topology_health.intersecting_pairs as f64))
+        }
+        "intersections_truncated" | "topology_health.intersections_truncated" => {
+            Ok(Val::Bool(report.topology_health.intersections_truncated))
         }
         "degenerate_faces" | "topology_health.degenerate_faces" => {
             Ok(Val::Num(report.topology_health.degenerate_faces as f64))
@@ -385,75 +426,86 @@ impl<'a> Parser<'a> {
         tok
     }
 
-    fn parse_or(&mut self, eval_enabled: bool) -> Result<bool, InspectError> {
-        let mut left = self.parse_and(eval_enabled)?;
-        while matches!(self.peek(), Some(Token::Or)) {
-            self.next();
-            let rhs_enabled = eval_enabled && !left;
-            let right = self.parse_and(rhs_enabled)?;
-            if rhs_enabled {
-                left = left || right;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self, eval_enabled: bool) -> Result<bool, InspectError> {
-        let mut left = self.parse_unary(eval_enabled)?;
-        while matches!(self.peek(), Some(Token::And)) {
-            self.next();
-            let rhs_enabled = eval_enabled && left;
-            let right = self.parse_unary(rhs_enabled)?;
-            if rhs_enabled {
-                left = left && right;
-            }
-        }
-        Ok(left)
-    }
-
-    fn parse_unary(&mut self, eval_enabled: bool) -> Result<bool, InspectError> {
-        self.with_depth(|p| {
-            if matches!(p.peek(), Some(Token::Not)) {
-                p.next();
-                return Ok(!p.parse_unary(eval_enabled)?);
-            }
-            if matches!(p.peek(), Some(Token::LParen)) {
-                p.next();
-                let inner = p.parse_or(eval_enabled)?;
-                if !matches!(p.next(), Some(Token::RParen)) {
-                    return Err(InspectError::AssertionSyntax {
-                        expr: preview_expr(p.raw_expr),
-                        reason: "missing closing ')'".to_string(),
-                    });
-                }
-                return Ok(inner);
-            }
-            p.parse_comparison(eval_enabled)
-        })
-    }
-
-    fn parse_atom(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
-        match self.next() {
-            Some(Token::Number(n)) => Ok(Val::Num(*n)),
-            Some(Token::Bool(b)) => Ok(Val::Bool(*b)),
-            Some(Token::Str(s)) => Ok(Val::Str(s.clone())),
-            Some(Token::Ident(name)) => {
-                if !eval_enabled {
-                    return Ok(Val::Skip);
-                }
-                let val = resolve_metric(self.report, name, self.raw_expr)?;
-                self.observations.push(format!("{name}={}", val.describe()));
-                Ok(val)
-            }
+    fn expect_bool(&self, val: &Val, ctx: &str) -> Result<bool, InspectError> {
+        match val {
+            Val::Bool(b) => Ok(*b),
             other => Err(InspectError::AssertionSyntax {
                 expr: preview_expr(self.raw_expr),
-                reason: format!("expected value or metric name, found {other:?}"),
+                reason: format!("{ctx} requires bool operand, got {}", other.describe()),
             }),
         }
     }
 
-    fn parse_comparison(&mut self, eval_enabled: bool) -> Result<bool, InspectError> {
-        let left = self.parse_atom(eval_enabled)?;
+    fn expect_num(&self, val: &Val, ctx: &str) -> Result<f64, InspectError> {
+        match val {
+            Val::Num(n) => Ok(*n),
+            other => Err(InspectError::AssertionSyntax {
+                expr: preview_expr(self.raw_expr),
+                reason: format!("{ctx} requires numeric operand, got {}", other.describe()),
+            }),
+        }
+    }
+
+    fn parse_or(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        let mut left = self.parse_and(eval_enabled)?;
+        while matches!(self.peek(), Some(Token::Or)) {
+            self.next();
+            let lhs_bool = if eval_enabled && !matches!(left, Val::Skip) {
+                self.expect_bool(&left, "'||'")?
+            } else {
+                false
+            };
+            let rhs_enabled = eval_enabled && !lhs_bool;
+            let right = self.parse_and(rhs_enabled)?;
+            if !eval_enabled || matches!(left, Val::Skip) {
+                left = Val::Skip;
+            } else if lhs_bool {
+                left = Val::Bool(true);
+            } else {
+                left = Val::Bool(self.expect_bool(&right, "'||'")?);
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        let mut left = self.parse_not(eval_enabled)?;
+        while matches!(self.peek(), Some(Token::And)) {
+            self.next();
+            let lhs_bool = if eval_enabled && !matches!(left, Val::Skip) {
+                self.expect_bool(&left, "'&&'")?
+            } else {
+                false
+            };
+            let rhs_enabled = eval_enabled && lhs_bool;
+            let right = self.parse_not(rhs_enabled)?;
+            if !eval_enabled || matches!(left, Val::Skip) {
+                left = Val::Skip;
+            } else if !lhs_bool {
+                left = Val::Bool(false);
+            } else {
+                left = Val::Bool(self.expect_bool(&right, "'&&'")?);
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        if matches!(self.peek(), Some(Token::Not)) {
+            return self.with_depth(|p| {
+                p.next();
+                let inner = p.parse_not(eval_enabled)?;
+                if !eval_enabled || matches!(inner, Val::Skip) {
+                    return Ok(Val::Skip);
+                }
+                Ok(Val::Bool(!p.expect_bool(&inner, "'!'")?))
+            });
+        }
+        self.parse_comparison(eval_enabled)
+    }
+
+    fn parse_comparison(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        let left = self.parse_add(eval_enabled)?;
         let op = match self.peek() {
             Some(tok @ (Token::Eq | Token::Ne | Token::Ge | Token::Le | Token::Gt | Token::Lt)) => {
                 let cloned = tok.clone();
@@ -464,27 +516,17 @@ impl<'a> Parser<'a> {
         };
 
         let Some(op) = op else {
-            return match left {
-                Val::Bool(b) => Ok(b),
-                Val::Skip => Ok(false),
-                other => Err(InspectError::AssertionSyntax {
-                    expr: preview_expr(self.raw_expr),
-                    reason: format!(
-                        "standalone expression must evaluate to bool, got {}",
-                        other.describe()
-                    ),
-                }),
-            };
+            return Ok(left);
         };
 
-        let right = self.parse_atom(eval_enabled)?;
-        if matches!(left, Val::Skip) || matches!(right, Val::Skip) {
-            return Ok(false);
+        let right = self.parse_add(eval_enabled)?;
+        if !eval_enabled || matches!(left, Val::Skip) || matches!(right, Val::Skip) {
+            return Ok(Val::Skip);
         }
         match (&left, &right) {
             (Val::Num(a), Val::Num(b)) => {
                 let eq = (a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-7) || (a == b);
-                Ok(match op {
+                Ok(Val::Bool(match op {
                     Token::Eq => eq,
                     Token::Ne => !eq,
                     Token::Ge => *a >= *b,
@@ -492,11 +534,11 @@ impl<'a> Parser<'a> {
                     Token::Gt => *a > *b,
                     Token::Lt => *a < *b,
                     _ => unreachable!(),
-                })
+                }))
             }
             (Val::Bool(a), Val::Bool(b)) => match op {
-                Token::Eq => Ok(a == b),
-                Token::Ne => Ok(a != b),
+                Token::Eq => Ok(Val::Bool(a == b)),
+                Token::Ne => Ok(Val::Bool(a != b)),
                 _ => Err(InspectError::AssertionTypeMismatch {
                     expr: preview_expr(self.raw_expr),
                     left: left.describe(),
@@ -504,8 +546,8 @@ impl<'a> Parser<'a> {
                 }),
             },
             (Val::Str(a), Val::Str(b)) => match op {
-                Token::Eq => Ok(a == b),
-                Token::Ne => Ok(a != b),
+                Token::Eq => Ok(Val::Bool(a == b)),
+                Token::Ne => Ok(Val::Bool(a != b)),
                 _ => Err(InspectError::AssertionTypeMismatch {
                     expr: preview_expr(self.raw_expr),
                     left: left.describe(),
@@ -516,6 +558,198 @@ impl<'a> Parser<'a> {
                 expr: preview_expr(self.raw_expr),
                 left: left.describe(),
                 right: right.describe(),
+            }),
+        }
+    }
+
+    fn parse_add(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        let mut left = self.parse_mul(eval_enabled)?;
+        while matches!(self.peek(), Some(Token::Plus | Token::Minus)) {
+            let is_add = matches!(self.next(), Some(Token::Plus));
+            let right = self.parse_mul(eval_enabled)?;
+            if !eval_enabled || matches!(left, Val::Skip) || matches!(right, Val::Skip) {
+                left = Val::Skip;
+                continue;
+            }
+            let a = self.expect_num(&left, if is_add { "'+'" } else { "'-'" })?;
+            let b = self.expect_num(&right, if is_add { "'+'" } else { "'-'" })?;
+            let res = if is_add { a + b } else { a - b };
+            if !res.is_finite() {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(self.raw_expr),
+                    reason: "arithmetic result is non-finite".to_string(),
+                });
+            }
+            left = Val::Num(res);
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        let mut left = self.parse_neg(eval_enabled)?;
+        while matches!(self.peek(), Some(Token::Star | Token::Slash)) {
+            let is_mul = matches!(self.next(), Some(Token::Star));
+            let right = self.parse_neg(eval_enabled)?;
+            if !eval_enabled || matches!(left, Val::Skip) || matches!(right, Val::Skip) {
+                left = Val::Skip;
+                continue;
+            }
+            let a = self.expect_num(&left, if is_mul { "'*'" } else { "'/'" })?;
+            let b = self.expect_num(&right, if is_mul { "'*'" } else { "'/'" })?;
+            let res = if is_mul {
+                a * b
+            } else {
+                if b == 0.0 {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(self.raw_expr),
+                        reason: "division by zero in assertion".to_string(),
+                    });
+                }
+                a / b
+            };
+            if !res.is_finite() {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(self.raw_expr),
+                    reason: "arithmetic result is non-finite".to_string(),
+                });
+            }
+            left = Val::Num(res);
+        }
+        Ok(left)
+    }
+
+    fn parse_neg(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        if matches!(self.peek(), Some(Token::Minus | Token::Plus)) {
+            return self.with_depth(|p| {
+                let is_neg = matches!(p.next(), Some(Token::Minus));
+                let inner = p.parse_neg(eval_enabled)?;
+                if !eval_enabled || matches!(inner, Val::Skip) {
+                    return Ok(Val::Skip);
+                }
+                let n = p.expect_num(&inner, if is_neg { "unary '-'" } else { "unary '+'" })?;
+                Ok(Val::Num(if is_neg { -n } else { n }))
+            });
+        }
+        self.parse_primary(eval_enabled)
+    }
+
+    fn parse_fn_call(&mut self, name: &str, eval_enabled: bool) -> Result<Val, InspectError> {
+        self.with_depth(|p| {
+            // Caller already verified next token is `LParen`.
+            p.next();
+            let mut args = Vec::new();
+            if !matches!(p.peek(), Some(Token::RParen)) {
+                loop {
+                    args.push(p.parse_add(eval_enabled)?);
+                    if matches!(p.peek(), Some(Token::Comma)) {
+                        p.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if !matches!(p.next(), Some(Token::RParen)) {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(p.raw_expr),
+                    reason: format!("missing closing ')' in call to '{name}()'"),
+                });
+            }
+
+            let expected_arity = match name {
+                "abs" | "floor" | "ceil" | "round" | "sqrt" => Some((1usize, 1usize)),
+                "min" | "max" => Some((2usize, usize::MAX)),
+                _ => None,
+            };
+            let Some((min_a, max_a)) = expected_arity else {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(p.raw_expr),
+                    reason: format!("unknown assertion function '{name}()'"),
+                });
+            };
+            if args.len() < min_a || args.len() > max_a {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(p.raw_expr),
+                    reason: format!(
+                        "function '{name}()' expects {} argument(s), got {}",
+                        if min_a == max_a {
+                            min_a.to_string()
+                        } else {
+                            format!("at least {min_a}")
+                        },
+                        args.len()
+                    ),
+                });
+            }
+            if !eval_enabled || args.iter().any(|v| matches!(v, Val::Skip)) {
+                return Ok(Val::Skip);
+            }
+            let nums: Vec<f64> = args
+                .iter()
+                .map(|v| p.expect_num(v, &format!("'{name}()'")))
+                .collect::<Result<_, _>>()?;
+            let res = match name {
+                "abs" => nums[0].abs(),
+                "floor" => nums[0].floor(),
+                "ceil" => nums[0].ceil(),
+                "round" => nums[0].round(),
+                "sqrt" => {
+                    if nums[0] < 0.0 {
+                        return Err(InspectError::AssertionSyntax {
+                            expr: preview_expr(p.raw_expr),
+                            reason: format!(
+                                "'sqrt()' requires non-negative argument, got {}",
+                                nums[0]
+                            ),
+                        });
+                    }
+                    nums[0].sqrt()
+                }
+                "min" => nums.into_iter().fold(f64::INFINITY, f64::min),
+                "max" => nums.into_iter().fold(f64::NEG_INFINITY, f64::max),
+                _ => unreachable!(),
+            };
+            if !res.is_finite() {
+                return Err(InspectError::AssertionSyntax {
+                    expr: preview_expr(p.raw_expr),
+                    reason: format!("'{name}()' produced non-finite value"),
+                });
+            }
+            Ok(Val::Num(res))
+        })
+    }
+
+    fn parse_primary(&mut self, eval_enabled: bool) -> Result<Val, InspectError> {
+        if matches!(self.peek(), Some(Token::LParen)) {
+            return self.with_depth(|p| {
+                p.next();
+                let inner = p.parse_or(eval_enabled)?;
+                if !matches!(p.next(), Some(Token::RParen)) {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(p.raw_expr),
+                        reason: "missing closing ')'".to_string(),
+                    });
+                }
+                Ok(inner)
+            });
+        }
+        match self.next() {
+            Some(Token::Number(n)) => Ok(Val::Num(*n)),
+            Some(Token::Bool(b)) => Ok(Val::Bool(*b)),
+            Some(Token::Str(s)) => Ok(Val::Str(s.clone())),
+            Some(Token::Ident(name)) => {
+                if matches!(self.peek(), Some(Token::LParen)) {
+                    return self.parse_fn_call(name, eval_enabled);
+                }
+                if !eval_enabled {
+                    return Ok(Val::Skip);
+                }
+                let val = resolve_metric(self.report, name, self.raw_expr)?;
+                self.observations.push(format!("{name}={}", val.describe()));
+                Ok(val)
+            }
+            other => Err(InspectError::AssertionSyntax {
+                expr: preview_expr(self.raw_expr),
+                reason: format!("expected value or metric name, found {other:?}"),
             }),
         }
     }
@@ -541,13 +775,25 @@ pub fn eval_single_assertion(
         raw_expr: expr,
         observations: Vec::new(),
     };
-    let passed = parser.parse_or(true)?;
+    let val = parser.parse_or(true)?;
     if parser.pos != tokens.len() {
         return Err(InspectError::AssertionSyntax {
             expr: preview_expr(expr),
             reason: format!("unexpected trailing token {:?}", tokens[parser.pos]),
         });
     }
+    let passed = match val {
+        Val::Bool(b) => b,
+        other => {
+            return Err(InspectError::AssertionSyntax {
+                expr: preview_expr(expr),
+                reason: format!(
+                    "standalone expression must evaluate to bool, got {}",
+                    other.describe()
+                ),
+            });
+        }
+    };
     let detail = if parser.observations.is_empty() {
         format!("evaluated to {passed}")
     } else {
