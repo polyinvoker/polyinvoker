@@ -19,6 +19,9 @@ def _fmt_scalar(value: Any) -> str:
         if not math.isfinite(value):
             raise ValueError(f"Non-finite float in expression: {value!r}")
         return repr(value)
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)) and len(value) in (2, 3, 4):
+        inner = ", ".join(_fmt_scalar(v) for v in value)
+        return f"vec{len(value)}({inner})"
     raise TypeError(f"Unsupported operand in ParamRef expression: {type(value).__name__}")
 
 
@@ -210,6 +213,58 @@ def expr_sin(x: Any) -> EvalExpr:
 
 def expr_cos(x: Any) -> EvalExpr:
     return fn("cos", x)
+
+
+def expr_tan(x: Any) -> EvalExpr:
+    return fn("tan", x)
+
+
+def expr_asin(x: Any) -> EvalExpr:
+    return fn("asin", x)
+
+
+def expr_acos(x: Any) -> EvalExpr:
+    return fn("acos", x)
+
+
+def expr_atan2(y: Any, x: Any) -> EvalExpr:
+    return fn("atan2", y, x)
+
+
+def expr_radians(deg: Any) -> EvalExpr:
+    return fn("radians", deg)
+
+
+def expr_degrees(rad: Any) -> EvalExpr:
+    return fn("degrees", rad)
+
+
+def expr_sign(x: Any) -> EvalExpr:
+    return fn("sign", x)
+
+
+def expr_step(edge: Any, x: Any) -> EvalExpr:
+    return fn("step", edge, x)
+
+
+def expr_smoothstep(edge0: Any, edge1: Any, x: Any) -> EvalExpr:
+    return fn("smoothstep", edge0, edge1, x)
+
+
+def expr_length(v: Any) -> EvalExpr:
+    return fn("length", v)
+
+
+def expr_distance(a: Any, b: Any) -> EvalExpr:
+    return fn("distance", a, b)
+
+
+def expr_dot(a: Any, b: Any) -> EvalExpr:
+    return fn("dot", a, b)
+
+
+def expr_cross(a: Any, b: Any) -> EvalExpr:
+    return fn("cross", a, b)
 
 
 def expr_sqrt(x: Any) -> EvalExpr:

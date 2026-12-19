@@ -287,15 +287,36 @@ pub fn normalize_for_double_blind_clay(geo: &Geometry) -> Result<Geometry, Inspe
             "material",
             AttributeColumn::from_strings(vec!["white_model".to_string(); poly_count]),
         )?;
-        let valid_existing_n = acc.all_have_normals
+        let has_valid_existing_n = acc.all_have_normals
             && acc.vtx_normals.len() == blind.vertex_count()
             && acc.vtx_normals.iter().any(|n| n.length_squared() > 0.25);
-        if valid_existing_n {
-            blind.insert_attrib(
-                AttributeDomain::Vertex,
-                "N",
-                AttributeColumn::from_vec3(acc.vtx_normals),
-            )?;
+        if has_valid_existing_n {
+            if acc.vtx_normals.iter().all(|n| n.length_squared() > 0.25) {
+                blind.insert_attrib(
+                    AttributeDomain::Vertex,
+                    "N",
+                    AttributeColumn::from_vec3(acc.vtx_normals),
+                )?;
+            } else {
+                // Preserve valid authored vertex normals and repair only zero/degenerate entries.
+                compute_standard_fwn_vertex_normals(&mut blind, 42.0)?;
+                let fallback = blind
+                    .get_attrib(AttributeDomain::Vertex, "N")
+                    .and_then(AttributeColumn::as_vec3)
+                    .map(<[Vec3]>::to_vec)
+                    .unwrap_or_else(|| vec![Vec3::Y; blind.vertex_count()]);
+                let repaired: Vec<Vec3> = acc
+                    .vtx_normals
+                    .into_iter()
+                    .zip(fallback)
+                    .map(|(n, fb)| if n.length_squared() > 0.25 { n } else { fb })
+                    .collect();
+                blind.insert_attrib(
+                    AttributeDomain::Vertex,
+                    "N",
+                    AttributeColumn::from_vec3(repaired),
+                )?;
+            }
         } else {
             compute_standard_fwn_vertex_normals(&mut blind, 42.0)?;
         }

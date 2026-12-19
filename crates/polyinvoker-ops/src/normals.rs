@@ -872,7 +872,8 @@ pub(crate) fn compute_polygon_vertex_normals(
         .and_then(AttributeColumn::as_vec3);
 
     let mut face_unit_n = vec![Vec3::Y; prim_count];
-    let mut face_area_weight = vec![0.0f32; prim_count];
+    let mut face_raw_area = vec![0.0f64; prim_count];
+    let mut face_valid_area = vec![false; prim_count];
     let is_flat = mode == NormalsMode::Flat || crease_angle_deg <= 1e-4;
 
     if is_flat {
@@ -910,17 +911,10 @@ pub(crate) fn compute_polygon_vertex_normals(
         let twice_area_vec = polygon_newell_twice_area_vec(positions, pts);
         let area = 0.5 * twice_area_vec.length();
         let unit = twice_area_vec.normalize_or_zero();
-        face_unit_n[p_idx] = if unit == Vec3::ZERO { Vec3::Y } else { unit };
-        face_area_weight[p_idx] = if weight_power <= 1e-6 {
-            1.0
-        } else if (weight_power - 1.0).abs() < 1e-6 {
-            area.max(1e-12)
-        } else if (weight_power - 2.0).abs() < 1e-6 {
-            let a = area.max(1e-12);
-            a * a
-        } else {
-            libm::powf(area.max(1e-12), weight_power)
-        };
+        let is_valid = unit != Vec3::ZERO && area > 1e-12;
+        face_unit_n[p_idx] = if is_valid { unit } else { Vec3::Y };
+        face_raw_area[p_idx] = if is_valid { area as f64 } else { 0.0 };
+        face_valid_area[p_idx] = is_valid;
 
         let p_u32 = p_idx as u32;
         for i in 0..pts.len() {
@@ -930,12 +924,100 @@ pub(crate) fn compute_polygon_vertex_normals(
             if !inc.contains(&p_u32) {
                 inc.push(p_u32);
             }
-            if u != v {
+            // Skip degenerate zero-area slivers when building edge adjacency so they cannot
+            // bump manifold edge degree to 3 and block coplanar patch merging.
+            if is_valid && u != v {
                 edge_to_polys
                     .entry(packed_edge_key(u, v))
                     .or_default()
                     .push_unique(p_u32);
             }
+        }
+    }
+
+    // For FaceWeighted mode, group edge-adjacent coplanar polygons (dihedral <= 1.5 deg relative
+    // to BOTH neighbor and patch seed, preventing chain drift on high-segment cylinders!) into
+    // planar patches. Each patch is weighted once per vertex fan using scale-normalized `f64`
+    // `(patch_area / max_patch_area)^weight_power` (zero overflow/underflow for all `p in [0, 8]`
+    // and 100% tessellation-invariant!).
+    let mut prim_patch_id = vec![u32::MAX; prim_count];
+    let mut patch_unit_n: Vec<Vec3> = Vec::new();
+    let mut patch_weight: Vec<f32> = Vec::new();
+
+    if mode == NormalsMode::FaceWeighted {
+        const COPLANAR_COS: f32 = 0.99965; // ~1.51 degrees
+        let mut patch_areas: Vec<f64> = Vec::new();
+        let mut patch_queue: Vec<usize> = Vec::with_capacity(16);
+        let mut max_patch_area = 0.0f64;
+
+        for seed in 0..prim_count {
+            if prim_patch_id[seed] != u32::MAX
+                || geo.topology.prim_kind(seed) != PrimKind::Polygon
+                || geo.topology.prim_points(seed).len() < 3
+            {
+                continue;
+            }
+            let pid = patch_areas.len() as u32;
+            prim_patch_id[seed] = pid;
+            let n_seed = face_unit_n[seed];
+            if !face_valid_area[seed] || weight_power <= 1e-6 {
+                patch_areas.push(face_raw_area[seed]);
+                patch_unit_n.push(n_seed);
+                max_patch_area = max_patch_area.max(face_raw_area[seed]);
+                continue;
+            }
+
+            patch_queue.clear();
+            patch_queue.push(seed);
+            let mut total_area = 0.0f64;
+            let mut area_n_sum = glam::DVec3::ZERO;
+
+            while let Some(cur) = patch_queue.pop() {
+                let a = face_raw_area[cur];
+                total_area += a;
+                area_n_sum += face_unit_n[cur].as_dvec3() * a;
+                let n_cur = face_unit_n[cur];
+                let pts = geo.topology.prim_points(cur);
+                for i in 0..pts.len() {
+                    let u = pts[i];
+                    let v = pts[(i + 1) % pts.len()];
+                    if u == v || hard_edges.contains(&sorted_edge(u, v)) {
+                        continue;
+                    }
+                    if let Some(ep) = edge_to_polys.get(&packed_edge_key(u, v))
+                        && ep.len == 2
+                    {
+                        ep.for_each(|nbr| {
+                            if prim_patch_id[nbr] == u32::MAX
+                                && face_valid_area[nbr]
+                                && n_cur.dot(face_unit_n[nbr]) >= COPLANAR_COS
+                                && n_seed.dot(face_unit_n[nbr]) >= COPLANAR_COS
+                            {
+                                prim_patch_id[nbr] = pid;
+                                patch_queue.push(nbr);
+                            }
+                        });
+                    }
+                }
+            }
+
+            let avg_n = area_n_sum.normalize_or_zero().as_vec3();
+            patch_unit_n.push(if avg_n == Vec3::ZERO { n_seed } else { avg_n });
+            patch_areas.push(total_area);
+            max_patch_area = max_patch_area.max(total_area);
+        }
+
+        let norm_denom = max_patch_area.max(1e-30);
+        patch_weight.reserve(patch_areas.len());
+        for area in patch_areas {
+            let w = if weight_power <= 1e-6 {
+                1.0f32
+            } else {
+                let rel = (area / norm_denom).clamp(1e-12, 1.0);
+                let wp = libm::pow(rel, weight_power as f64);
+                (wp as f32).max(1e-30)
+            };
+            patch_weight.push(w);
         }
     }
 
@@ -952,6 +1034,7 @@ pub(crate) fn compute_polygon_vertex_normals(
     let mut out_vtx_n = vec![Vec3::Y; geo.vertex_count()];
     let mut visited_buf: Vec<usize> = Vec::with_capacity(12);
     let mut stack_buf: Vec<usize> = Vec::with_capacity(12);
+    let mut seen_patches: Vec<u32> = Vec::with_capacity(8);
 
     // Precompute per-point shared normal whenever all incident faces around `pt` are mutually smooth
     // and connected through shared edges (eliminates 4x redundant corner fan walks on >90% of vertices!).
@@ -994,14 +1077,19 @@ pub(crate) fn compute_polygon_vertex_normals(
                     );
                     if visited_buf.len() == inc.len() {
                         let mut sum = Vec3::ZERO;
-                        for &f_u32 in inc {
-                            let f = f_u32 as usize;
-                            let w = if mode == NormalsMode::FaceWeighted {
-                                face_area_weight[f]
-                            } else {
-                                1.0
-                            };
-                            sum += face_unit_n[f] * w;
+                        if mode == NormalsMode::FaceWeighted {
+                            seen_patches.clear();
+                            for &f_u32 in inc {
+                                let pid = prim_patch_id[f_u32 as usize];
+                                if pid != u32::MAX && !seen_patches.contains(&pid) {
+                                    seen_patches.push(pid);
+                                    sum += patch_unit_n[pid as usize] * patch_weight[pid as usize];
+                                }
+                            }
+                        } else {
+                            for &f_u32 in inc {
+                                sum += face_unit_n[f_u32 as usize];
+                            }
                         }
                         let unit = sum.normalize_or_zero();
                         fast_pt_normal[pt] = Some(if unit == Vec3::ZERO {
@@ -1036,19 +1124,32 @@ pub(crate) fn compute_polygon_vertex_normals(
             let inc = &pt_incident_polys[pt as usize];
             if !pt_touches_hard[pt as usize] && inc.len() <= 2 {
                 let mut sum = Vec3::ZERO;
-                for &other_u32 in inc {
-                    let other_f = other_u32 as usize;
-                    if other_f == p_idx || n_self.dot(face_unit_n[other_f]) >= cos_thresh {
-                        let w = match mode {
-                            NormalsMode::FaceWeighted => face_area_weight[other_f],
-                            NormalsMode::AngleWeighted => corner_angle_at_point(
-                                positions,
-                                geo.topology.prim_points(other_f),
-                                pt,
-                            ),
-                            NormalsMode::Flat | NormalsMode::Smooth => 1.0,
-                        };
-                        sum += face_unit_n[other_f] * w;
+                if mode == NormalsMode::FaceWeighted {
+                    seen_patches.clear();
+                    for &other_u32 in inc {
+                        let other_f = other_u32 as usize;
+                        if other_f == p_idx || n_self.dot(face_unit_n[other_f]) >= cos_thresh {
+                            let pid = prim_patch_id[other_f];
+                            if pid != u32::MAX && !seen_patches.contains(&pid) {
+                                seen_patches.push(pid);
+                                sum += patch_unit_n[pid as usize] * patch_weight[pid as usize];
+                            }
+                        }
+                    }
+                } else {
+                    for &other_u32 in inc {
+                        let other_f = other_u32 as usize;
+                        if other_f == p_idx || n_self.dot(face_unit_n[other_f]) >= cos_thresh {
+                            let w = match mode {
+                                NormalsMode::AngleWeighted => corner_angle_at_point(
+                                    positions,
+                                    geo.topology.prim_points(other_f),
+                                    pt,
+                                ),
+                                _ => 1.0,
+                            };
+                            sum += face_unit_n[other_f] * w;
+                        }
                     }
                 }
                 let unit = sum.normalize_or_zero();
@@ -1069,15 +1170,25 @@ pub(crate) fn compute_polygon_vertex_normals(
             );
 
             let mut sum = Vec3::ZERO;
-            for &other_f in &visited_buf {
-                let w = match mode {
-                    NormalsMode::FaceWeighted => face_area_weight[other_f],
-                    NormalsMode::AngleWeighted => {
-                        corner_angle_at_point(positions, geo.topology.prim_points(other_f), pt)
+            if mode == NormalsMode::FaceWeighted {
+                seen_patches.clear();
+                for &other_f in &visited_buf {
+                    let pid = prim_patch_id[other_f];
+                    if pid != u32::MAX && !seen_patches.contains(&pid) {
+                        seen_patches.push(pid);
+                        sum += patch_unit_n[pid as usize] * patch_weight[pid as usize];
                     }
-                    NormalsMode::Flat | NormalsMode::Smooth => 1.0,
-                };
-                sum += face_unit_n[other_f] * w;
+                }
+            } else {
+                for &other_f in &visited_buf {
+                    let w = match mode {
+                        NormalsMode::AngleWeighted => {
+                            corner_angle_at_point(positions, geo.topology.prim_points(other_f), pt)
+                        }
+                        _ => 1.0,
+                    };
+                    sum += face_unit_n[other_f] * w;
+                }
             }
             let unit = sum.normalize_or_zero();
             out_vtx_n[v_global] = if unit == Vec3::ZERO { n_self } else { unit };

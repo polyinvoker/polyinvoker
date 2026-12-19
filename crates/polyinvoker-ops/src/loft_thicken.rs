@@ -333,6 +333,491 @@ pub(crate) fn triangulate_planar_loop_3d(positions: &[Vec3], ring: &[u32]) -> Ve
     tris
 }
 
+#[inline]
+fn signed_area_2d_f64(pts: &[(f64, f64)]) -> f64 {
+    let n = pts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for i in 0..n {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % n];
+        sum += x0 * y1 - x1 * y0;
+    }
+    0.5 * sum
+}
+
+#[inline]
+fn cross_2d_f64(u: (f64, f64), v: (f64, f64), w: (f64, f64)) -> f64 {
+    (v.0 - u.0) * (w.1 - u.1) - (v.1 - u.1) * (w.0 - u.0)
+}
+
+#[inline]
+fn point_in_tri_2d_f64(
+    p: (f64, f64),
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    eps: f64,
+) -> bool {
+    let d1 = cross_2d_f64(a, b, p);
+    let d2 = cross_2d_f64(b, c, p);
+    let d3 = cross_2d_f64(c, a, p);
+    let has_neg = d1 < -eps || d2 < -eps || d3 < -eps;
+    let has_pos = d1 > eps || d2 > eps || d3 > eps;
+    !(has_neg && has_pos)
+}
+
+/// Even-odd point-in-polygon test in 2D (`true` iff `p` is strictly inside `ring`).
+fn point_strictly_inside_ring_2d(p: (f64, f64), ring: &[(f64, f64)], eps: f64) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len2 = dx * dx + dy * dy;
+        if len2 > 0.0 {
+            let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2;
+            if (-1e-9..=1.0 + 1e-9).contains(&t) {
+                let px = a.0 + t.clamp(0.0, 1.0) * dx;
+                let py = a.1 + t.clamp(0.0, 1.0) * dy;
+                if (p.0 - px).hypot(p.1 - py) <= eps {
+                    return false;
+                }
+            }
+        }
+        if ((a.1 > p.1) != (b.1 > p.1)) && (p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1)) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn segments_intersect_2d(
+    a: (f64, f64),
+    b: (f64, f64),
+    c: (f64, f64),
+    d: (f64, f64),
+    eps_area: f64,
+    eps_coord: f64,
+) -> bool {
+    if a.0.max(b.0) + eps_coord < c.0.min(d.0) - eps_coord
+        || c.0.max(d.0) + eps_coord < a.0.min(b.0) - eps_coord
+        || a.1.max(b.1) + eps_coord < c.1.min(d.1) - eps_coord
+        || c.1.max(d.1) + eps_coord < a.1.min(b.1) - eps_coord
+    {
+        return false;
+    }
+    let o1 = cross_2d_f64(a, b, c);
+    let o2 = cross_2d_f64(a, b, d);
+    let o3 = cross_2d_f64(c, d, a);
+    let o4 = cross_2d_f64(c, d, b);
+    if (o1 > eps_area && o2 < -eps_area || o1 < -eps_area && o2 > eps_area)
+        && (o3 > eps_area && o4 < -eps_area || o3 < -eps_area && o4 > eps_area)
+    {
+        return true;
+    }
+    let on_seg = |u: (f64, f64), v: (f64, f64), p: (f64, f64)| -> bool {
+        p.0 >= u.0.min(v.0) - eps_coord
+            && p.0 <= u.0.max(v.0) + eps_coord
+            && p.1 >= u.1.min(v.1) - eps_coord
+            && p.1 <= u.1.max(v.1) + eps_coord
+    };
+    (o1.abs() <= eps_area && on_seg(a, b, c))
+        || (o2.abs() <= eps_area && on_seg(a, b, d))
+        || (o3.abs() <= eps_area && on_seg(c, d, a))
+        || (o4.abs() <= eps_area && on_seg(c, d, b))
+}
+
+fn rings_edges_intersect_2d(
+    r1: &[(f64, f64)],
+    r2: &[(f64, f64)],
+    eps_area: f64,
+    eps_coord: f64,
+) -> bool {
+    for i in 0..r1.len() {
+        let a = r1[i];
+        let b = r1[(i + 1) % r1.len()];
+        for j in 0..r2.len() {
+            let c = r2[j];
+            let d = r2[(j + 1) % r2.len()];
+            if segments_intersect_2d(a, b, c, d, eps_area, eps_coord) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Tests whether `curr -> target` lies inside the CCW interior angular wedge `(prev -> curr -> next)`.
+fn in_vertex_cone_2d(
+    prev: (f64, f64),
+    curr: (f64, f64),
+    next: (f64, f64),
+    target: (f64, f64),
+    eps_area: f64,
+) -> bool {
+    let left_in = cross_2d_f64(prev, curr, target);
+    let left_out = cross_2d_f64(curr, next, target);
+    let turn = cross_2d_f64(prev, curr, next);
+    if turn >= -eps_area {
+        left_in >= -eps_area && left_out >= -eps_area
+    } else {
+        left_in >= -eps_area || left_out >= -eps_area
+    }
+}
+
+/// Triangulates a planar 3D outer loop (`CCW` relative to `plane_n`) containing zero or more
+/// coplanar inner hole loops (`CW` relative to `plane_n`) using pure-Rust Eberly bridge-hole
+/// elimination + scale-adaptive `f64` ear clipping.
+pub(crate) fn triangulate_planar_loop_with_holes_3d(
+    positions: &[Vec3],
+    outer: &[u32],
+    holes: &[Vec<u32>],
+    plane_n: Vec3,
+) -> Result<Vec<[u32; 3]>, OpError> {
+    if outer.len() < 3 {
+        return Err(OpError::InvalidParam {
+            op: "extrude",
+            param: "inputs",
+            reason: "outer profile curve must have at least 3 points".to_string(),
+        });
+    }
+    if holes.is_empty() {
+        return Ok(triangulate_planar_loop_3d(positions, outer));
+    }
+
+    let n = plane_n.normalize_or_zero();
+    let plane_n = if n == Vec3::ZERO { Vec3::Y } else { n };
+    let ref_up = if plane_n.y.abs() < 0.9 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let tangent = ref_up.cross(plane_n).normalize().as_dvec3();
+    let bitangent = plane_n.as_dvec3().cross(tangent).normalize_or_zero();
+    let origin = positions[outer[0] as usize].as_dvec3();
+
+    let project = |idx: u32| -> (f64, f64) {
+        let d = positions[idx as usize].as_dvec3() - origin;
+        (d.dot(tangent), d.dot(bitangent))
+    };
+
+    let mut poly: Vec<u32> = outer.to_vec();
+    let mut outer_2d: Vec<(f64, f64)> = poly.iter().map(|&i| project(i)).collect();
+    if signed_area_2d_f64(&outer_2d) < 0.0 {
+        poly.reverse();
+        outer_2d.reverse();
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &(x, y) in &outer_2d {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let scale = ((max_x - min_x).hypot(max_y - min_y)).max(1e-6);
+    let eps_coord = scale * 1e-9;
+    let eps_area = scale * scale * 1e-13;
+
+    struct HoleWork {
+        ring: Vec<u32>,
+        ring_2d: Vec<(f64, f64)>,
+        m_pos: usize,
+        m_xy: (f64, f64),
+    }
+    let mut work_holes: Vec<HoleWork> = Vec::with_capacity(holes.len());
+    for hole in holes {
+        if hole.len() < 3 {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole profile curve must have at least 3 points".to_string(),
+            });
+        }
+        let mut h = hole.clone();
+        let mut h2d: Vec<(f64, f64)> = h.iter().map(|&i| project(i)).collect();
+        let area = signed_area_2d_f64(&h2d);
+        if area.abs() <= eps_area {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole profile curve has zero area in the outer profile plane".to_string(),
+            });
+        }
+        if area > 0.0 {
+            h.reverse();
+            h2d.reverse();
+        }
+        if !h2d
+            .iter()
+            .all(|&pt| point_strictly_inside_ring_2d(pt, &outer_2d, eps_coord))
+            || rings_edges_intersect_2d(&h2d, &outer_2d, eps_area, eps_coord)
+        {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole profile curve must lie strictly inside the outer profile curve without touching or crossing it".to_string(),
+            });
+        }
+        for prev in &work_holes {
+            if rings_edges_intersect_2d(&h2d, &prev.ring_2d, eps_area, eps_coord)
+                || point_strictly_inside_ring_2d(h2d[0], &prev.ring_2d, eps_coord)
+                || point_strictly_inside_ring_2d(prev.ring_2d[0], &h2d, eps_coord)
+            {
+                return Err(OpError::InvalidParam {
+                    op: "extrude",
+                    param: "inputs",
+                    reason: "hole profile curves must be pairwise disjoint and non-nested"
+                        .to_string(),
+                });
+            }
+        }
+        let mut best_i = 0usize;
+        let mut best_xy = h2d[0];
+        for (i, &xy) in h2d.iter().enumerate().skip(1) {
+            if xy.0 > best_xy.0 + eps_coord
+                || ((xy.0 - best_xy.0).abs() <= eps_coord && xy.1 > best_xy.1)
+            {
+                best_i = i;
+                best_xy = xy;
+            }
+        }
+        work_holes.push(HoleWork {
+            ring: h,
+            ring_2d: h2d,
+            m_pos: best_i,
+            m_xy: best_xy,
+        });
+    }
+
+    work_holes.sort_by(|a, b| {
+        b.m_xy
+            .0
+            .total_cmp(&a.m_xy.0)
+            .then_with(|| b.m_xy.1.total_cmp(&a.m_xy.1))
+    });
+
+    for hw in work_holes {
+        let m = hw.m_xy;
+        let pn = poly.len();
+        let poly_xy: Vec<(f64, f64)> = poly.iter().map(|&id| project(id)).collect();
+
+        let resolve_cone_occurrence = |cand_pos: usize| -> usize {
+            let target_id = poly[cand_pos];
+            let prev = poly_xy[(cand_pos + pn - 1) % pn];
+            let curr = poly_xy[cand_pos];
+            let next = poly_xy[(cand_pos + 1) % pn];
+            if in_vertex_cone_2d(prev, curr, next, m, eps_area) {
+                return cand_pos;
+            }
+            for k in 0..pn {
+                if poly[k] == target_id {
+                    let kp = poly_xy[(k + pn - 1) % pn];
+                    let kc = poly_xy[k];
+                    let kn = poly_xy[(k + 1) % pn];
+                    if in_vertex_cone_2d(kp, kc, kn, m, eps_area) {
+                        return k;
+                    }
+                }
+            }
+            cand_pos
+        };
+
+        // Shoot +X ray against UPWARD edges only (`a.1 <= m.1 && b.1 > m.1`), so downward backside
+        // edges of earlier hole bridges are never hit from the wrong side!
+        let mut best_ix = f64::INFINITY;
+        let mut best_edge_start: Option<usize> = None;
+        let mut exact_vertex_hit: Option<usize> = None;
+
+        for i in 0..pn {
+            let a = poly_xy[i];
+            let b = poly_xy[(i + 1) % pn];
+            if a.1 <= m.1 && b.1 > m.1 {
+                let t = (m.1 - a.1) / (b.1 - a.1);
+                let ix = a.0 + t * (b.0 - a.0);
+                if ix >= m.0 - eps_coord && ix < best_ix - eps_coord {
+                    best_ix = ix;
+                    if (a.1 - m.1).abs() <= eps_coord {
+                        exact_vertex_hit = Some(i);
+                        best_edge_start = None;
+                    } else {
+                        best_edge_start = Some(i);
+                        exact_vertex_hit = None;
+                    }
+                }
+            } else if (a.1 - m.1).abs() <= eps_coord && a.0 >= m.0 - eps_coord {
+                let prev = poly_xy[(i + pn - 1) % pn];
+                if in_vertex_cone_2d(prev, a, b, m, eps_area) && a.0 < best_ix - eps_coord {
+                    best_ix = a.0;
+                    exact_vertex_hit = Some(i);
+                    best_edge_start = None;
+                }
+            }
+        }
+
+        let vis_pos = if let Some(vi) = exact_vertex_hit {
+            resolve_cone_occurrence(vi)
+        } else if let Some(ei) = best_edge_start {
+            let i0 = ei;
+            let i1 = (ei + 1) % pn;
+            let p_idx = if poly_xy[i0].0 >= poly_xy[i1].0 {
+                i0
+            } else {
+                i1
+            };
+            let p_xy = poly_xy[p_idx];
+            let i_xy = (best_ix, m.1);
+
+            let mut best_reflex: Option<(usize, f64, f64)> = None;
+            for j in 0..pn {
+                if poly[j] == poly[p_idx] {
+                    continue;
+                }
+                let r_xy = poly_xy[j];
+                if (r_xy.0 - p_xy.0).hypot(r_xy.1 - p_xy.1) <= eps_coord {
+                    continue;
+                }
+                let prev_xy = poly_xy[(j + pn - 1) % pn];
+                let next_xy = poly_xy[(j + 1) % pn];
+                let turn = cross_2d_f64(prev_xy, r_xy, next_xy);
+                if turn > eps_area {
+                    continue;
+                }
+                if point_in_tri_2d_f64(r_xy, m, i_xy, p_xy, eps_area)
+                    && in_vertex_cone_2d(prev_xy, r_xy, next_xy, m, eps_area)
+                {
+                    let dx = r_xy.0 - m.0;
+                    let dy = (r_xy.1 - m.1).abs();
+                    let ang = dy.atan2(dx.max(0.0));
+                    let d2 = dx * dx + dy * dy;
+                    if best_reflex.is_none_or(|(_, ba, bd)| {
+                        ang < ba - 1e-12 || ((ang - ba).abs() <= 1e-12 && d2 < bd)
+                    }) {
+                        best_reflex = Some((j, ang, d2));
+                    }
+                }
+            }
+            resolve_cone_occurrence(best_reflex.map_or(p_idx, |(j, _, _)| j))
+        } else {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole profile curve must lie strictly inside the outer profile curve"
+                    .to_string(),
+            });
+        };
+
+        let v_id = poly[vis_pos];
+        let k = hw.ring.len();
+        let mut spliced = Vec::with_capacity(pn + k + 2);
+        spliced.extend_from_slice(&poly[..=vis_pos]);
+        for s in 0..k {
+            spliced.push(hw.ring[(hw.m_pos + s) % k]);
+        }
+        spliced.push(hw.ring[hw.m_pos]);
+        spliced.push(v_id);
+        spliced.extend_from_slice(&poly[(vis_pos + 1)..]);
+        poly = spliced;
+    }
+
+    let m_total = poly.len();
+    let pts_2d: Vec<(f64, f64)> = poly.iter().map(|&id| project(id)).collect();
+    let mut rem: Vec<usize> = (0..m_total).collect();
+    let mut tris = Vec::with_capacity(m_total.saturating_sub(2));
+    let mut guard = 0usize;
+    let max_guard = m_total.saturating_mul(m_total).saturating_add(16);
+
+    while rem.len() > 3 && guard < max_guard {
+        guard += 1;
+        let m = rem.len();
+        let mut best_ear: Option<(usize, f64)> = None;
+        let mut collinear_ear: Option<usize> = None;
+
+        for i in 0..m {
+            let i_prev = rem[(i + m - 1) % m];
+            let i_curr = rem[i];
+            let i_next = rem[(i + 1) % m];
+            let id_a = poly[i_prev];
+            let id_b = poly[i_curr];
+            let id_c = poly[i_next];
+            if id_a == id_b || id_b == id_c || id_c == id_a {
+                collinear_ear = Some(i);
+                continue;
+            }
+            let a = pts_2d[i_prev];
+            let b = pts_2d[i_curr];
+            let c = pts_2d[i_next];
+            let cross = cross_2d_f64(a, b, c);
+            if cross.abs() <= eps_area {
+                if collinear_ear.is_none() {
+                    collinear_ear = Some(i);
+                }
+                continue;
+            }
+            if cross < 0.0 {
+                continue;
+            }
+            let has_inside = rem.iter().any(|&other| {
+                if other == i_prev || other == i_curr || other == i_next {
+                    return false;
+                }
+                let id_o = poly[other];
+                if id_o == id_a || id_o == id_b || id_o == id_c {
+                    return false;
+                }
+                let p = pts_2d[other];
+                let near = (p.0 - a.0).hypot(p.1 - a.1) <= eps_coord
+                    || (p.0 - b.0).hypot(p.1 - b.1) <= eps_coord
+                    || (p.0 - c.0).hypot(p.1 - c.1) <= eps_coord;
+                !near && point_in_tri_2d_f64(p, a, b, c, eps_area)
+            });
+            if !has_inside {
+                let ab2 = (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2);
+                let bc2 = (c.0 - b.0).powi(2) + (c.1 - b.1).powi(2);
+                let ca2 = (a.0 - c.0).powi(2) + (a.1 - c.1).powi(2);
+                let quality = cross / (ab2 + bc2 + ca2).max(eps_area);
+                if best_ear.is_none_or(|(_, best_q)| quality > best_q) {
+                    best_ear = Some((i, quality));
+                }
+            }
+        }
+
+        if let Some((pick, _)) = best_ear {
+            let i_prev = rem[(pick + m - 1) % m];
+            let i_curr = rem[pick];
+            let i_next = rem[(pick + 1) % m];
+            tris.push([poly[i_prev], poly[i_curr], poly[i_next]]);
+            rem.remove(pick);
+        } else if let Some(pick) = collinear_ear {
+            rem.remove(pick);
+        } else {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "failed to ear-clip perforated profile cleanly (check for self-intersecting outer or hole loops)".to_string(),
+            });
+        }
+    }
+    if rem.len() == 3 {
+        let (id_a, id_b, id_c) = (poly[rem[0]], poly[rem[1]], poly[rem[2]]);
+        if id_a != id_b && id_b != id_c && id_c != id_a {
+            let cross = cross_2d_f64(pts_2d[rem[0]], pts_2d[rem[1]], pts_2d[rem[2]]);
+            if cross > eps_area {
+                tris.push([id_a, id_b, id_c]);
+            }
+        }
+    }
+    Ok(tris)
+}
+
 /// Extracts ordered closed loops from directed boundary half-edges `(u -> v)`.
 fn extract_directed_loops(directed_edges: &[(u32, u32)]) -> Result<Vec<Vec<u32>>, OpError> {
     let mut next_map: HashMap<u32, Vec<u32>> = HashMap::new();

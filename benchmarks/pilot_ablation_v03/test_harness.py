@@ -160,6 +160,43 @@ class TestPhase3HarnessGuards(unittest.TestCase):
             self.assertFalse(checks["effective_param_verified"])
             self.assertEqual(sw["strict_passed_count"], 0)
 
+    def test_folded_elbow_higher_than_vesa_still_passes_lift_y(self) -> None:
+        """A real 2-link arm whose folded elbow rises to 0.55m when retracted (lift_y=0.28)
+        must pass Layer-2 lift_y via distal VESA plate Y measurement."""
+        with tempfile.TemporaryDirectory(prefix="p3_sweep_elbow_") as tmp:
+            sdir = Path(tmp)
+            _write_exec(
+                sdir / "py3d",
+                f"#!/usr/bin/env bash\nexport PYTHONPATH={str(REPO_ROOT / 'sdk/python')!r}\n"
+                f"export POLYINVOKER_BIN={self.polyi.binary!r}\nexec {sys.executable} \"$@\"\n",
+            )
+            (sdir / "model_turn_3.py").write_text(
+                "import argparse\n"
+                "from polyinvoker import Graph, PolyInvoker\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--arm_reach', type=float, default=0.42)\n"
+                "ap.add_argument('--lift_y', type=float, default=0.36)\n"
+                "ap.add_argument('--tilt_deg', type=float, default=0.0)\n"
+                "ns = ap.parse_args()\n"
+                "g = Graph()\n"
+                "base = g.box([0.12, 0.04, 0.12], grounded=True, name='base')\n"
+                "# Tall fixed riser/folded elbow tower rising to 0.56m when retracted (higher than VESA!)\n"
+                "elbow_h = 0.56 if ns.arm_reach < 0.40 else 0.50\n"
+                "post = g.box([0.04, elbow_h, 0.04], grounded=True, name='post')\n"
+                "boom = g.box([0.04, 0.04, ns.arm_reach + 0.02], center=[0.0, ns.lift_y - 0.02, ns.arm_reach * 0.5], name='boom')\n"
+                "vesa = g.box([0.10, 0.10, 0.014], name='v').rotate(ns.tilt_deg, 0.0, 0.0, name='vr').move(0.0, ns.lift_y, ns.arm_reach, name='vp')\n"
+                "g.set_output(base | post | boom | vesa)\n"
+                "PolyInvoker().eval(g, out=ns.out)\n",
+                encoding="utf-8",
+            )
+            sw = run_parametric_sweeps(self.polyi.binary, sdir, "arm_b_py_trimesh", 3, self.a4_task)
+            assert sw is not None
+            checks = sw["parameter_effect_checks"]
+            self.assertTrue(checks["lift_ok"], checks)
+            self.assertTrue(checks["effective_param_verified"], checks)
+            self.assertEqual(sw["strict_passed_count"], 3)
+
     def test_double_blind_manifests_leak_zero_arm_or_secret_info(self) -> None:
         with tempfile.TemporaryDirectory(prefix="p3_blind_iso_") as tmp:
             run_dir = Path(tmp)

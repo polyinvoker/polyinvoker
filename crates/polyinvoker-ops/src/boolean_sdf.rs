@@ -16,47 +16,29 @@ use crate::noise_measure::{
     AttribNoiseParams, FloatOrVec3, NoiseType, sample_fbm_3d, sample_noise_scalar,
 };
 
-/// Computes crease-angle ("auto-smooth") `Vertex` domain normals `@N`:
-/// incident triangle normals at a shared point whose angle is `<= crease_angle_deg`
-/// are smoothly area-weighted together, while sharp edges (`> crease_angle_deg`) stay crisp!
+/// Computes coplanar-patch Face-Weighted (`A^2`) auto-smooth `Vertex` domain normals `@N`:
+/// coplanar triangles on flat machined panels share their full planar patch area so sliver
+/// triangles never bend toward adjacent bevels or curved bores, while edges sharper than
+/// `crease_angle_deg` stay crisp.
 pub fn compute_autosmooth_vertex_normals(
     positions: &[Vec3],
     tris: &[[u32; 3]],
     crease_angle_deg: f32,
 ) -> Vec<Vec3> {
-    let cos_thresh = libm::cosf(crease_angle_deg.clamp(0.0, 180.0).to_radians());
-    let mut face_area_normals: Vec<Vec3> = Vec::with_capacity(tris.len());
-    let mut face_unit_normals: Vec<Vec3> = Vec::with_capacity(tris.len());
-    let mut pt_incident_tris: Vec<Vec<usize>> = vec![Vec::new(); positions.len()];
-
-    for (t_idx, &[a, b, c]) in tris.iter().enumerate() {
-        let pa = positions[a as usize];
-        let pb = positions[b as usize];
-        let pc = positions[c as usize];
-        let cross = (pb - pa).cross(pc - pa);
-        let unit = cross.normalize_or_zero();
-        face_area_normals.push(cross);
-        face_unit_normals.push(if unit == Vec3::ZERO { Vec3::Y } else { unit });
-        pt_incident_tris[a as usize].push(t_idx);
-        pt_incident_tris[b as usize].push(t_idx);
-        pt_incident_tris[c as usize].push(t_idx);
+    if tris.is_empty() {
+        return Vec::new();
     }
-
-    let mut vtx_normals = Vec::with_capacity(tris.len() * 3);
-    for (t_idx, &pts) in tris.iter().enumerate() {
-        let n_self = face_unit_normals[t_idx];
-        for &pt in &pts {
-            let mut sum = Vec3::ZERO;
-            for &other_t in &pt_incident_tris[pt as usize] {
-                if other_t == t_idx || n_self.dot(face_unit_normals[other_t]) >= cos_thresh {
-                    sum += face_area_normals[other_t];
-                }
-            }
-            let n = sum.normalize_or_zero();
-            vtx_normals.push(if n == Vec3::ZERO { n_self } else { n });
-        }
+    if let Ok(geo) = Geometry::from_points_and_polygons(positions.to_vec(), tris) {
+        let empty_hard = std::collections::HashSet::new();
+        return crate::normals::compute_polygon_vertex_normals(
+            &geo,
+            crate::normals::NormalsMode::FaceWeighted,
+            crease_angle_deg,
+            2.0,
+            &empty_hard,
+        );
     }
-    vtx_normals
+    vec![Vec3::Y; tris.len() * 3]
 }
 
 // ============================================================================
@@ -440,10 +422,15 @@ fn manifold_to_geometry_with_provenance(
         .collect();
     let is_keep_mask: Vec<bool> = is_cut_mask.iter().map(|&c| !c).collect();
 
-    let vtx_normals =
-        compute_autosmooth_vertex_normals(&out_positions, &out_tris, crease_angle_deg);
-
     let mut out_geo = Geometry::from_points_and_polygons(out_positions, &out_tris)?;
+    let empty_hard = std::collections::HashSet::new();
+    let vtx_normals = crate::normals::compute_polygon_vertex_normals(
+        &out_geo,
+        crate::normals::NormalsMode::FaceWeighted,
+        crease_angle_deg,
+        2.0,
+        &empty_hard,
+    );
     out_geo.insert_attrib(
         AttributeDomain::Vertex,
         "N",
@@ -511,6 +498,7 @@ fn manifold_to_geometry_with_provenance(
     // would pinch a tight manifold feature into non-manifold edges, non-manifold vertices, or boundary edges.
     let (raw_deg, raw_nm_e, raw_nm_v, raw_bnd) = manifold_mesh_defects(&out_geo);
     let mut final_geo = out_geo;
+    let mut fused_changed = false;
     if raw_deg > 0 || raw_nm_e > 0 || raw_nm_v > 0 || raw_bnd > 0 {
         let mut best_score = (raw_nm_e + raw_nm_v + raw_bnd, raw_deg);
         let raw_geo = final_geo.clone();
@@ -524,11 +512,27 @@ fn manifold_to_geometry_with_provenance(
             if cand_score < best_score {
                 final_geo = cand;
                 best_score = cand_score;
+                fused_changed = true;
                 if best_score == (0, 0) {
                     break;
                 }
             }
         }
+    }
+    if fused_changed {
+        let empty_hard = std::collections::HashSet::new();
+        let healed_vn = crate::normals::compute_polygon_vertex_normals(
+            &final_geo,
+            crate::normals::NormalsMode::FaceWeighted,
+            crease_angle_deg,
+            2.0,
+            &empty_hard,
+        );
+        final_geo.insert_attrib(
+            AttributeDomain::Vertex,
+            "N",
+            AttributeColumn::from_vec3(healed_vn),
+        )?;
     }
     final_geo.validate()?;
     Ok(final_geo)

@@ -43,8 +43,8 @@ pub use crate::colonize_markers::{
 pub use crate::curves_modeling::{
     CurveMode, CurveParams, ExtrudeNormalMode, ExtrudeParams, ResampleParams, RevolveParams,
     ShortestPathParams, SweepParams, build_polyline_geometry, build_polylines_geometry, eval_curve,
-    eval_curve_with_input, eval_extrude, eval_resample, eval_revolve, eval_shortest_path,
-    eval_sweep,
+    eval_curve_with_input, eval_extrude, eval_extrude_with_holes, eval_resample, eval_revolve,
+    eval_shortest_path, eval_sweep,
 };
 pub use crate::deform_mirror::{
     DeformMode, DeformParams, MirrorAxis, MirrorParams, TaperProfile, eval_deform, eval_mirror,
@@ -412,10 +412,7 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             let input = require_one("resample")?;
             eval_resample(input, p)
         }
-        OperatorParams::Extrude(p) => {
-            let input = require_one("extrude")?;
-            eval_extrude(input, p)
-        }
+        OperatorParams::Extrude(p) => eval_extrude_with_holes(inputs, p),
         OperatorParams::Sweep(p) => {
             if inputs.is_empty() || inputs.len() > 2 {
                 return Err(OpError::InputCountMismatch {

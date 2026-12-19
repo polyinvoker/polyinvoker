@@ -518,6 +518,103 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
             self.assertFalse(batch["truncated"])
             self.assertTrue(md_out.is_file())
 
+    def test_v05_cad_builders_and_parametric_linkages(self) -> None:
+        from polyinvoker import expr_acos, expr_atan2, expr_degrees
+
+        g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+        reach = g.param("arm_reach", 0.40)
+        lift = g.param("lift_y", 0.34)
+        tilt = g.param("tilt_deg", 0.0)
+
+        # Base + axis-oriented cylinders + stadium flange
+        base = g.stadium(0.14, 0.08, 0.02, grounded=True, chamfer=0.002, name="base")
+        pin_x = g.cylinder(radius=0.008, height=0.05, axis="x", center=[0.0, 0.06, 0.0], name="pin_x")
+        pin_z = g.cylinder(radius=0.006, height=0.04, axis="z", grounded=True, name="pin_z")
+        riser = g.cylinder(radius=0.018, height=0.22, grounded=True, name="riser")
+
+        # Parametric 2-link arm connecting riser top -> elbow -> VESA hub with zero Euler math!
+        p_sh = [0.0, 0.20, 0.0]
+        p_el = [0.0, lift + 0.06, reach * 0.5]
+        p_wr = [0.0, lift, reach]
+        lower_boom = g.beam_between(p_sh, p_el, width=0.028, height=0.020, corner_radius=0.004, name="lower")
+        upper_rod = g.link_between(p_el, p_wr, radius=0.012, sides=16, name="upper")
+
+        # VESA 100x100 perforated plate with 4 M4 corner holes + center hole in ONE hole-punched extrude!
+        vesa = g.perforated_plate(
+            0.10,
+            0.10,
+            0.006,
+            corner_radius=0.01,
+            holes=[
+                (-0.0375, -0.0375, 0.0025),
+                (0.0375, -0.0375, 0.0025),
+                (0.0375, 0.0375, 0.0025),
+                (-0.0375, 0.0375, 0.0025),
+                (0.0, 0.0, 0.012),
+            ],
+            axis="z",
+            center=[0.0, lift, reach + 0.015],
+            chamfer=0.001,
+            name="vesa",
+        ).rotate(tilt, 0.0, 0.0, pivot=[0.0, lift, reach + 0.015], name="vesa_tilted")
+
+        # Verify standalone `beam_between` and `link_between` pass STRICT validation (outward winding + crisp cap normals!)
+        g_beam = Graph(inspection=Inspection(profile="mechanical"))
+        g_beam.set_output(
+            g_beam.beam_between([0.0, 0.02, 0.0], [0.0, 0.14, 0.20], width=0.028, height=0.020, name="bm")
+        )
+        val_beam = self.polyi.validate(g_beam, profile="mechanical", strict=True)
+        self.assertTrue(val_beam["strict_passed"], json.dumps(val_beam, indent=2))
+
+        g_link = Graph(inspection=Inspection(profile="mechanical"))
+        g_link.set_output(
+            g_link.link_between([0.0, 0.02, 0.0], [0.0, 0.14, 0.20], radius=0.012, name="lk")
+        )
+        val_link = self.polyi.validate(g_link, profile="mechanical", strict=True)
+        self.assertTrue(val_link["strict_passed"], json.dumps(val_link, indent=2))
+
+        # Verify string "$param" / None chamfer / sequence vector literal in expr_distance
+        from polyinvoker import expr_distance
+
+        g_str = Graph()
+        g_str.param("t", 0.01)
+        g_str.param("ch", 0.0)
+        p_str = g_str.perforated_plate(0.10, 0.10, "$t", chamfer="$ch", center=[0.0, "$t", 0.0], name="p_str")
+        p_none = g_str.perforated_plate(0.10, 0.10, 0.01, chamfer=None, name="p_none")
+        dist_e = expr_distance([0.0, 0.2, 0.0], [0.0, lift, reach])
+        self.assertEqual(str(dist_e), "$eval(distance(vec3(0.0, 0.2, 0.0), vec3(0.0, lift_y, arm_reach)))")
+        g_str.set_output(p_str)
+        val_str = self.polyi.validate(g_str, profile="mechanical", strict=True)
+        self.assertTrue(val_str["strict_passed"], json.dumps(val_str, indent=2))
+        self.assertIsNotNone(p_none)
+
+        # Verify new trig expression helpers serialize & evaluate in Rust VM
+        ang = expr_degrees(expr_atan2(lift, reach)) + expr_degrees(expr_acos(0.5))
+        asm = g.merge(base, riser, pin_x, pin_z, lower_boom, upper_rod, vesa, name="asm")
+        asm = asm.attrib_create(domain="detail", attr_name="test_ang", value=ang, name="tagged")
+        g.set_output(asm, assertions=[*default_solid_assertions(), assert_grounded(0.0005)])
+
+        with tempfile.TemporaryDirectory(prefix="polyi_sdk_v05_") as tmp:
+            with self.polyi.session(root=tmp) as mcp:
+                res = mcp.eval_graph(g, compact_report=True)
+                rep = res["report"]
+                self.assertTrue(rep["assertions_passed"], json.dumps(rep, indent=2))
+                self.assertTrue(rep["topology_health"]["is_manifold"])
+                self.assertTrue(rep["topology_health"]["is_watertight"])
+                self.assertAlmostEqual(rep["bounds"]["min"][1], 0.0, places=4)
+                # Sweep across retracted/extended poses to confirm `link_between`/`beam_between` & `perforated_plate` stay watertight!
+                sweeps = mcp.verify_sweeps(
+                    [
+                        {"arm_reach": 0.34, "lift_y": 0.28, "tilt_deg": -8.0},
+                        {"arm_reach": 0.52, "lift_y": 0.44, "tilt_deg": 12.0},
+                    ],
+                    inspection_profile="mechanical",
+                    strict=False,
+                )
+                self.assertEqual(len(sweeps), 2)
+                self.assertTrue(all(item["validation"]["passed"] for item in sweeps), json.dumps(sweeps, indent=2))
+                mcp.close_session()
+
 
 if __name__ == "__main__":
     unittest.main()

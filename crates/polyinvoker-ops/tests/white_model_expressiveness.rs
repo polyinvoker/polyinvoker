@@ -1082,3 +1082,378 @@ fn normals_fix_winding_repairs_flipped_faces_inside_out_solids_sheets_and_nonman
         );
     }
 }
+
+#[test]
+fn v05_coplanar_fwn_merge_normals_and_hole_punched_extrude() {
+    use polyinvoker_geo::Topology;
+
+    // 1. Coplanar-patch FWN: beveled box minus off-center bore via `boolean` must keep top planar
+    // triangles razor-flat (`N.y > 0.999`) even on sliver triangles touching the bevel/bore!
+    let plate = eval_bevel(
+        &eval_box(&BoxParams {
+            size: [0.10, 0.01, 0.10],
+            center: [0.0, 0.005, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &BevelParams {
+            width: 0.001,
+            segments: 2,
+            angle_threshold_deg: 35.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bore = eval_cylinder(&CylinderParams {
+        radius: 0.012,
+        height: 0.03,
+        center: [0.015, 0.005, 0.015],
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let bored = eval_boolean(
+        &[&plate, &bore],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            crease_angle_deg: 40.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&bored, "v05_bored_beveled_plate");
+    let bpos = bored.positions();
+    let bvn = bored
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    let mut top_vtx_checked = 0usize;
+    for pi in 0..bored.prim_count() {
+        let pts = bored.topology.prim_points(pi);
+        let max_y = pts
+            .iter()
+            .map(|&p| bpos[p as usize].y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = pts
+            .iter()
+            .map(|&p| bpos[p as usize].y)
+            .fold(f32::INFINITY, f32::min);
+        if (max_y - 0.01).abs() < 1e-4 && (min_y - 0.01).abs() < 1e-4 {
+            for vi in bored.topology.prim_vertex_range(pi) {
+                assert!(
+                    bvn[vi].y > 0.995,
+                    "top planar boolean vertex normal bent off-plane: {:?}",
+                    bvn[vi]
+                );
+                top_vtx_checked += 1;
+            }
+        }
+    }
+    assert!(
+        top_vtx_checked >= 12,
+        "expected top planar boolean vertices"
+    );
+
+    // 2. `eval_merge` mixing Vertex-@N box + Point-@N sweep + no-@N mesh must NEVER emit zero Vertex @N!
+    let bx = eval_box(&BoxParams {
+        size: [0.05, 0.05, 0.05],
+        center: [0.0, 0.025, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let path = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![[0.05, 0.025, 0.0], [0.15, 0.025, 0.0]],
+        samples: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let rod = eval_sweep(
+        &path,
+        None,
+        &SweepParams {
+            radius: 0.008,
+            sides: 12,
+            caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw_tri = Geometry::from_raw(
+        vec![
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::new(0.25, 0.0, 0.0),
+            Vec3::new(0.2, 0.0, 0.05),
+        ],
+        Topology::from_polygons(&[[0u32, 1, 2]]),
+    )
+    .unwrap();
+    let merged = eval_merge(&[&bx, &rod, &raw_tri]).unwrap();
+    let mvn = merged
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for (vi, &n) in mvn.iter().enumerate() {
+        assert!(
+            n.length_squared() > 0.9,
+            "merge produced zero/corrupted Vertex @N at vertex {vi}: {n:?}"
+        );
+    }
+
+    // 3. Multi-input hole-punched `extrude`: 100x100mm VESA plate with 4 M4 corner holes + center hole
+    // in ONE node -> watertight genus-5 2-manifold with zero booleans!
+    let outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.10,
+        depth: 0.10,
+        corner_radius: 0.01,
+        samples: 32,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut holes = Vec::new();
+    for &(hx, hz) in &[
+        (-0.0375f32, -0.0375f32),
+        (0.0375, -0.0375),
+        (0.0375, 0.0375),
+        (-0.0375, 0.0375),
+    ] {
+        holes.push(
+            eval_curve(&CurveParams {
+                mode: CurveMode::Ngon,
+                center: [hx, 0.0, hz],
+                radius: 0.0025,
+                sides: 12,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
+    holes.push(
+        eval_curve(&CurveParams {
+            mode: CurveMode::Ngon,
+            center: [0.0, 0.0, 0.0],
+            radius: 0.012,
+            sides: 20,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut extrude_inputs: Vec<&Geometry> = vec![&outer];
+    extrude_inputs.extend(holes.iter());
+    let vesa = eval_extrude_with_holes(
+        &extrude_inputs,
+        &ExtrudeParams {
+            distance: 0.006,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&vesa, "v05_vesa_5hole_extrude");
+    let vb = vesa.compute_bounds().unwrap();
+    assert!((vb.size()[0] - 0.10).abs() < 1e-4);
+    assert!((vb.size()[1] - 0.006).abs() < 1e-4);
+    assert!((vb.size()[2] - 0.10).abs() < 1e-4);
+    let vvn = vesa
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    assert!(vvn.iter().all(|n| n.length_squared() > 0.9));
+
+    // 4. Multi-step chamfered hole-punched plate (`steps = [[0.0, 0.005], [0.0008, 0.0008]]`) is also watertight!
+    let vesa_chamf = eval_extrude_with_holes(
+        &extrude_inputs,
+        &ExtrudeParams {
+            steps: vec![[0.0, 0.005], [0.0008, 0.0008]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&vesa_chamf, "v05_vesa_5hole_chamfered_extrude");
+
+    // 5. v0.5 Review Regressions on Eberly hole elimination:
+    // (a) Sloped-edge trapezoid with 2 staggered holes (repro for downward bridge backside hit)
+    let trap_outer = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.2, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let h1 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.5, 0.0, -0.4],
+        radius: 0.1,
+        sides: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let h2 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.3, 0.0, 0.4],
+        radius: 0.1,
+        sides: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let trap_solid = eval_extrude_with_holes(
+        &[&trap_outer, &h1, &h2],
+        &ExtrudeParams {
+            distance: 0.2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&trap_solid, "v05_trapezoid_staggered_holes");
+
+    // (b) Diamond outer with 2 holes sharing the same bridge vertex `(1, 0, 0)` (vertex cone test)
+    let dia_outer = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let dh1 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.2, 0.0, -0.3],
+        radius: 0.05,
+        sides: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let dh2 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [-0.1, 0.0, 0.0],
+        radius: 0.05,
+        sides: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let dia_solid = eval_extrude_with_holes(
+        &[&dia_outer, &dh1, &dh2],
+        &ExtrudeParams {
+            distance: 0.1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&dia_solid, "v05_diamond_shared_bridge_vertex");
+
+    // (c) Reject outside hole, overlapping holes, and off-plane hole cleanly!
+    let outside_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [-2.0, 0.0, 0.0],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &outside_h], &ExtrudeParams::default()).is_err(),
+        "hole outside outer loop must error"
+    );
+    let overlap_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.55, 0.0, -0.4],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &h1, &overlap_h], &ExtrudeParams::default())
+            .is_err(),
+        "overlapping holes must error"
+    );
+    let offplane_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.0, 0.5, 0.0],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &offplane_h], &ExtrudeParams::default()).is_err(),
+        "off-plane hole must error"
+    );
+
+    // 6. v0.5 Review Regressions on Coplanar-Patch FWN:
+    // (a) 256-segment cylinder must NOT chain around into a single flat patch!
+    let fine_cyl = eval_cylinder(&CylinderParams {
+        radius: 0.5,
+        height: 1.0,
+        segments: 256,
+        ..Default::default()
+    })
+    .unwrap();
+    let fine_n = eval_normals(
+        &fine_cyl,
+        &NormalsParams {
+            mode: NormalsMode::FaceWeighted,
+            crease_angle_deg: 42.0,
+            weight_power: 8.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fvn = fine_n
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    assert!(
+        fvn.iter()
+            .all(|n| n.is_finite() && n.length_squared() > 0.9)
+    );
+    // Opposite sides of the cylinder (+X and -X) must have opposite X normals!
+    let has_pos_x = fvn.iter().any(|n| n.x > 0.95);
+    let has_neg_x = fvn.iter().any(|n| n.x < -0.95);
+    assert!(
+        has_pos_x && has_neg_x,
+        "256-seg cylinder normals chained/collapsed!"
+    );
+
+    // (b) Extreme scales (`300m` site slab & `1mm` watch part) with `weight_power = 8.0` never overflow/underflow!
+    for sz in [300.0f32, 0.001f32] {
+        let bx = eval_box(&BoxParams {
+            size: [sz, sz * 0.2, sz],
+            center: [0.0, 0.0, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap();
+        let bn = eval_normals(
+            &bx,
+            &NormalsParams {
+                mode: NormalsMode::FaceWeighted,
+                crease_angle_deg: 42.0,
+                weight_power: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bvn = bn
+            .get_attrib(AttributeDomain::Vertex, "N")
+            .unwrap()
+            .as_vec3()
+            .unwrap();
+        assert!(
+            bvn.iter()
+                .all(|n| n.is_finite() && n.length_squared() > 0.9)
+        );
+    }
+}

@@ -94,8 +94,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             { "op": "blast", "group": "top", "keep_selected": false }
         ),
         entry!(
-            "extrude", [], "modeling", "1", ["geometry_or_closed_curves"],
-            "Extrude polygon faces or cap+extrude closed polyline curves into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
+            "extrude", [], "modeling", "1+", ["geometry_or_outer_curve", "optional_hole_curves..."],
+            "Extrude polygon faces or cap+extrude closed polyline curves (with optional 2nd..Nth coplanar inner hole curves!) into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
             { "op": "extrude", "group": "top", "steps": [[0.0, 0.25], [0.04, 0.03], [0.05, -0.04]] }
         ),
         entry!(

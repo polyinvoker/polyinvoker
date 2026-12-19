@@ -222,17 +222,21 @@ def extract_glb_world_triangles(glb_path: Path) -> list[tuple[tuple[float, float
     return tris
 
 
-def measure_distal_vesa_pitch_deg(glb_path: Path, bounds: dict[str, Any] | None) -> float | None:
-    """Measures the dominant area-weighted pitch angle (degrees around X) of the distal +Z plate."""
+def measure_distal_vesa_kinematics(glb_path: Path, bounds: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """Measures the dominant area-weighted `(pitch_deg, center_y)` of the distal `+Z` VESA plate.
+
+    Measuring distal plate `center_y` rather than whole-mesh `bounds.max[1]` accurately tracks
+    `lift_y` even on real 2-link articulated arms whose folded elbow arches above the lowered plate.
+    """
     if not bounds or not bounds.get("max"):
-        return None
+        return None, None
     tris = extract_glb_world_triangles(glb_path)
     if not tris:
-        return None
+        return None, None
     max_z = float(bounds["max"][2])
     z_cut = max_z - 0.11
 
-    samples: list[tuple[float, float]] = []  # (pitch_deg, area)
+    samples: list[tuple[float, float, float]] = []  # (pitch_deg, area, cy)
     hist: dict[int, float] = {}
     for p0, p1, p2 in tris:
         cz = (p0[2] + p1[2] + p2[2]) / 3.0
@@ -253,26 +257,37 @@ def measure_distal_vesa_pitch_deg(glb_path: Path, bounds: dict[str, Any] | None)
         if nz < 0.0:
             ny, nz = -ny, -nz
         pitch = math.degrees(math.atan2(ny, nz))
-        samples.append((pitch, area))
+        cy = (p0[1] + p1[1] + p2[1]) / 3.0
+        samples.append((pitch, area, cy))
         bucket = int(round(pitch))
         hist[bucket] = hist.get(bucket, 0.0) + area
 
     if not hist:
-        return None
+        return None, None
     peak_bucket = max(hist.items(), key=lambda kv: kv[1])[0]
     w_sum = 0.0
     p_sum = 0.0
-    for pitch, area in samples:
+    y_sum = 0.0
+    for pitch, area, cy in samples:
         if abs(pitch - peak_bucket) <= 3.0:
             w_sum += area
             p_sum += pitch * area
-    return round(p_sum / w_sum, 2) if w_sum > 0.0 else None
+            y_sum += cy * area
+    if w_sum <= 0.0:
+        return None, None
+    return round(p_sum / w_sum, 2), round(y_sum / w_sum, 4)
+
+
+def measure_distal_vesa_pitch_deg(glb_path: Path, bounds: dict[str, Any] | None) -> float | None:
+    """Backward-compatible wrapper returning only the distal VESA plate pitch angle."""
+    pitch, _ = measure_distal_vesa_kinematics(glb_path, bounds)
+    return pitch
 
 
 def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, Any]:
     """3-layer verification proving parametric sweeps actually change geometry & kinematics:
     Layer 1: Distinct output geometry across presets (prevents static/hardcoded models passing).
-    Layer 2: Monotonic distal reach (`bounds.max.z`) and lift (`bounds.max.y`) response to `arm_reach` & `lift_y`.
+    Layer 2: Monotonic distal reach (`bounds.max.z`) and distal VESA plate center Y (`distal_vesa_y`) response to `arm_reach` & `lift_y`.
     Layer 3: Distal VESA plate pitch attitude shifts in proportion to `tilt_deg`.
     """
     valid_items = [d for d in details if d.get("generated") and d.get("bounds")]
@@ -292,33 +307,49 @@ def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, A
     # Layer 2a: arm_reach -> bounds.max.z
     if len(valid_items) >= 2 and all("arm_reach" in d["params"] for d in valid_items):
         by_reach = sorted(valid_items, key=lambda d: float(d["params"]["arm_reach"]))
-        req_span = float(by_reach[-1]["params"]["arm_reach"]) - float(by_reach[0]["params"]["arm_reach"])
+        pvals = [float(d["params"]["arm_reach"]) for d in by_reach]
+        req_span = pvals[-1] - pvals[0]
         zs = [float(d["bounds"]["max"][2]) for d in by_reach]
         measured_span = zs[-1] - zs[0]
-        mono = all(zs[i + 1] > zs[i] + 0.005 for i in range(len(zs) - 1))
+        mono = all(
+            (zs[i + 1] > zs[i] + 0.005)
+            for i in range(len(zs) - 1)
+            if pvals[i + 1] > pvals[i] + 1e-4
+        )
         if req_span > 1e-4 and (not mono or measured_span < 0.60 * req_span):
             reach_ok = False
             diagnostics.append(
                 f"layer2_arm_reach_failed (max_z={[round(z, 4) for z in zs]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
             )
 
-    # Layer 2b: lift_y -> bounds.max.y
+    # Layer 2b: lift_y -> distal VESA plate center Y (falling back to bounds.max.y only if distal_y unavailable)
     if len(valid_items) >= 2 and all("lift_y" in d["params"] for d in valid_items):
         by_lift = sorted(valid_items, key=lambda d: float(d["params"]["lift_y"]))
-        req_span = float(by_lift[-1]["params"]["lift_y"]) - float(by_lift[0]["params"]["lift_y"])
-        ys = [float(d["bounds"]["max"][1]) for d in by_lift]
+        pvals = [float(d["params"]["lift_y"]) for d in by_lift]
+        req_span = pvals[-1] - pvals[0]
+        use_distal = all(d.get("distal_vesa_y") is not None for d in by_lift)
+        ys = [
+            float(d["distal_vesa_y"]) if use_distal else float(d["bounds"]["max"][1])
+            for d in by_lift
+        ]
+        y_label = "distal_vesa_y" if use_distal else "max_y"
         measured_span = ys[-1] - ys[0]
-        mono = all(ys[i + 1] > ys[i] + 0.005 for i in range(len(ys) - 1))
+        mono = all(
+            (ys[i + 1] > ys[i] + 0.005)
+            for i in range(len(ys) - 1)
+            if pvals[i + 1] > pvals[i] + 1e-4
+        )
         if req_span > 1e-4 and (not mono or measured_span < 0.60 * req_span):
             lift_ok = False
             diagnostics.append(
-                f"layer2_lift_y_failed (max_y={[round(y, 4) for y in ys]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
+                f"layer2_lift_y_failed ({y_label}={[round(y, 4) for y in ys]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
             )
 
     # Layer 3: tilt_deg -> distal VESA plate pitch attitude
     if len(valid_items) >= 2 and all("tilt_deg" in d["params"] for d in valid_items):
         by_tilt = sorted(valid_items, key=lambda d: float(d["params"]["tilt_deg"]))
-        req_swing = float(by_tilt[-1]["params"]["tilt_deg"]) - float(by_tilt[0]["params"]["tilt_deg"])
+        pvals = [float(d["params"]["tilt_deg"]) for d in by_tilt]
+        req_swing = pvals[-1] - pvals[0]
         pitches = [d.get("distal_pitch_deg") for d in by_tilt]
         if req_swing > 1.0:
             if any(p is None for p in pitches):
@@ -328,7 +359,11 @@ def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, A
                 pf = [float(p) for p in pitches]  # type: ignore[arg-type]
                 swing = pf[-1] - pf[0]
                 sign = 1.0 if swing >= 0.0 else -1.0
-                mono = all((pf[i + 1] - pf[i]) * sign > 1.0 for i in range(len(pf) - 1))
+                mono = all(
+                    ((pf[i + 1] - pf[i]) * sign > 1.0)
+                    for i in range(len(pf) - 1)
+                    if pvals[i + 1] > pvals[i] + 0.5
+                )
                 if not mono or abs(swing) < 0.60 * req_swing:
                     tilt_ok = False
                     diagnostics.append(
@@ -458,7 +493,7 @@ def run_parametric_sweeps(
             file_sha = hashlib.sha256(out_glb.read_bytes()).hexdigest()[:16]
             bounds = val.get("bounds")
             counts = val.get("counts") or {}
-            distal_pitch = measure_distal_vesa_pitch_deg(out_glb, bounds)
+            distal_pitch, distal_vesa_y = measure_distal_vesa_kinematics(out_glb, bounds)
             fp_payload = json.dumps(
                 {
                     "sha": file_sha,
@@ -479,6 +514,7 @@ def run_parametric_sweeps(
                     "grounded_ok": val.get("grounded_ok"),
                     "bounds": bounds,
                     "distal_pitch_deg": distal_pitch,
+                    "distal_vesa_y": distal_vesa_y,
                     "geometry_fingerprint": hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16],
                     "error_codes": val.get("error_codes", []),
                     "warning_codes": val.get("warning_codes", []),

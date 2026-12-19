@@ -576,6 +576,56 @@ fn merge_domain_attribs(
             let count = g.domain_len(domain);
             if let Some(col) = g.get_attrib(domain, &name) {
                 combined.extend_from(&name, col)?;
+            } else if name == "N" && dt == AttributeType::Vec3 && count > 0 {
+                // Never backfill missing `@N` with `[0, 0, 0]` when merging meshes that have
+                // explicit `Vertex`/`Point`/`Primitive` normals (e.g. `box`/`boolean`) with
+                // meshes that omit them (e.g. `sweep`/`loft`/`sphere`/`revolve`).
+                let fallback_n: Vec<Vec3> = match domain {
+                    AttributeDomain::Vertex => {
+                        let empty_hard = std::collections::HashSet::new();
+                        let fwn = crate::normals::compute_polygon_vertex_normals(
+                            g,
+                            crate::normals::NormalsMode::FaceWeighted,
+                            42.0,
+                            2.0,
+                            &empty_hard,
+                        );
+                        if let Some(pt_n) = g
+                            .get_attrib(AttributeDomain::Point, "N")
+                            .and_then(AttributeColumn::as_vec3)
+                        {
+                            g.topology
+                                .vertex_to_point
+                                .iter()
+                                .enumerate()
+                                .map(|(vi, &pt)| {
+                                    let pn = pt_n[pt as usize].normalize_or_zero();
+                                    if pn != Vec3::ZERO { pn } else { fwn[vi] }
+                                })
+                                .collect()
+                        } else {
+                            fwn
+                        }
+                    }
+                    AttributeDomain::Point => g
+                        .compute_point_normals()
+                        .into_iter()
+                        .map(|n| {
+                            let u = n.normalize_or_zero();
+                            if u == Vec3::ZERO { Vec3::Y } else { u }
+                        })
+                        .collect(),
+                    AttributeDomain::Primitive => g
+                        .compute_prim_normals()
+                        .into_iter()
+                        .map(|n| {
+                            let u = n.normalize_or_zero();
+                            if u == Vec3::ZERO { Vec3::Y } else { u }
+                        })
+                        .collect(),
+                    _ => vec![Vec3::Y; count],
+                };
+                combined.extend_from(&name, &AttributeColumn::from_vec3(fallback_n))?;
             } else {
                 combined.extend_default(&name, count);
             }
