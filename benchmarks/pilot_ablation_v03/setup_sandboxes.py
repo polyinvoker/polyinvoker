@@ -331,7 +331,7 @@ def setup_all(repo_root: Path, run_dir: Path, tasks_file: Path, venv_python: Pat
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo-root", default="/workspace/cantrip/polyinvoker")
+    ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--tasks-file", default=None)
     ap.add_argument("--venv-python", default=None)

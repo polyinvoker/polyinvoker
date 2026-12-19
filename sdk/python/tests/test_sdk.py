@@ -436,6 +436,16 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 )
                 self.assertEqual(len(sweeps), 2)
                 self.assertTrue(all(item["validation"]["strict_passed"] for item in sweeps))
+                # Unknown parameter in verify_sweeps must report failure rather than validating stale state
+                bad_sweeps = mcp.verify_sweeps(
+                    [{"nonexistent_param": 1.0}],
+                    graph_id="sweep_test",
+                    inspection_profile="mechanical",
+                    strict=True,
+                )
+                self.assertEqual(len(bad_sweeps), 1)
+                self.assertFalse(bad_sweeps[0]["validation"]["strict_passed"])
+                self.assertIn("set_params_error", bad_sweeps[0])
                 restored = mcp.inspect_node(graph_id="sweep_test", compact_report=True)
                 self.assertAlmostEqual(restored["report"]["bounds"]["size"][0], 0.10, places=4)
 

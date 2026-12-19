@@ -727,7 +727,7 @@ def aggregate_results(run_dir: Path) -> None:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["standardize", "aggregate"])
-    ap.add_argument("--repo-root", default="/workspace/cantrip/polyinvoker")
+    ap.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[2]))
     ap.add_argument("--run-dir", required=True)
     ap.add_argument("--tasks-file", default=None)
     ns = ap.parse_args()

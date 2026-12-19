@@ -722,13 +722,28 @@ class McpClient:
         results: list[dict[str, Any]] = []
         try:
             for preset in param_sets:
-                self.set_params(
+                sp = self.set_params(
                     preset,
                     graph_id=graph_id,
+                    rollback_on_failure=False,
                     inspection_level="fast",
                     compact_report=True,
                     raise_on_error=False,
                 )
+                if sp.get("isError") or "error" in sp or "report" not in sp:
+                    err_msg = str(sp.get("error") or sp.get("raw") or "set_params failed")
+                    results.append(
+                        {
+                            "params": dict(preset),
+                            "set_params_error": err_msg,
+                            "validation": {
+                                "passed": False,
+                                "strict_passed": False,
+                                "error": err_msg,
+                            },
+                        }
+                    )
+                    continue
                 val = self.validate_asset(
                     graph_id=graph_id,
                     inspection_profile=inspection_profile,

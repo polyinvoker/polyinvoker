@@ -4,7 +4,7 @@ import time
 from pathlib import Path
 
 RUN_DIR = Path(args["run_dir"]).resolve()
-REPO_ROOT = Path(args.get("repo_root", "/workspace/cantrip/polyinvoker")).resolve()
+REPO_ROOT = Path(args.get("repo_root", Path.cwd())).resolve()
 TASKS_FILE = Path(args.get("tasks_file", REPO_ROOT / "benchmarks/pilot_ablation_v03/tasks_pilot.json")).resolve()
 MODEL_TIER = args.get("model", "flash")
 TASKS = json.loads(TASKS_FILE.read_text(encoding="utf-8"))
@@ -25,7 +25,7 @@ def build_standing_prompt(task: dict, arm: str, sdir: Path) -> str:
     common_isolation = (
         f"CRITICAL SANDBOX ISOLATION RULE:\n"
         f"- Your exclusive working directory is `{sdir}`.\n"
-        f"- Do NOT read, search, or access `/workspace/cantrip` or any path outside `{sdir}` under any circumstances.\n"
+        f"- Do NOT read, search, or access `{REPO_ROOT}` or any path outside `{sdir}` under any circumstances.\n"
         f"- Coordinate convention: Right-handed Y-up meters (+Y up, +Z front, -Z rear, +X right, ground at Y = 0.0).\n"
         f"- Pure white-model geometry benchmark: 100% of visual quality is judged under monochrome matte warm-plaster Clay lighting across 6 views (`F, B, T, L, R, ISO`) and normal diagnostics. Focus purely on 3D form, silhouette, crisp chamfers, proportions, watertight manifold topology, exact grounding, and zero floating/interpenetrating parts.\n"
         f"- Keep scripts clean, modular, and deterministic; finish each turn promptly once your deliverable is verified.\n"
