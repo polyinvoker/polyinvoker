@@ -1798,8 +1798,20 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
         "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\nf 1 4 3\nf 2 3 4\n",
     )
     .unwrap();
-    // Hidden directory file must be ignored during recursive walk
+    // Hidden directory file AND non-Graph-IR config files (Cargo.toml, package.json, empty report.json)
+    // must be ignored during recursive directory walk!
     fs::write(hidden_dir.join("ignored.obj"), "not valid obj").unwrap();
+    fs::write(
+        batch_dir.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        batch_dir.join("package.json"),
+        "{\"name\":\"demo\",\"version\":\"1.0.0\"}",
+    )
+    .unwrap();
+    fs::write(batch_dir.join("polyinvoker-validation-report.json"), "").unwrap();
 
     let md_path = tmp_dir.join("summary.md");
     let af_dir = tmp_dir.join("focus_pngs");
@@ -1825,6 +1837,7 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
     assert_eq!(batch_json["passed_count"], 1);
     assert_eq!(batch_json["strict_passed_count"], 1);
     assert_eq!(batch_json["failed_count"], 1);
+    assert_eq!(batch_json["truncated"], false);
     assert!(md_path.is_file());
     let md_text = fs::read_to_string(&md_path).unwrap();
     assert!(md_text.contains("| PASS |"));
@@ -1835,6 +1848,128 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
         af_entries.len(),
         1,
         "expected 1 anomaly auto-focus PNG for failing asset"
+    );
+
+    // M3 Review Regressions:
+    // 1. `**/` glob must NOT match partial filename prefixes (`props/**/chair.glb` vs `props/armchair.glb`).
+    let props_dir = tmp_dir.join("props_glob");
+    fs::create_dir_all(props_dir.join("props/sub")).unwrap();
+    fs::copy(&micro_glb, props_dir.join("props/chair.glb")).unwrap();
+    fs::copy(&micro_glb, props_dir.join("props/sub/chair.glb")).unwrap();
+    fs::copy(&micro_glb, props_dir.join("props/armchair.glb")).unwrap();
+    let dbl_glob = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            props_dir.to_str().unwrap(),
+            "--glob",
+            "props/**/chair.glb",
+            "--profile",
+            "auto",
+            "--strict",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(dbl_glob.status.success());
+    let dbl_json: serde_json::Value = serde_json::from_slice(&dbl_glob.stdout).unwrap();
+    assert_eq!(
+        dbl_json["total_files"], 2,
+        "props/**/chair.glb must exclude props/armchair.glb: {dbl_json}"
+    );
+
+    // 2. Deduplication (`dir/ + dir/clean_box.glb`), `--max-files` truncation flag, and `--fail-fast`.
+    let dedup_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            batch_dir.to_str().unwrap(),
+            batch_dir.join("clean_box.glb").to_str().unwrap(),
+            "--glob",
+            "*.glb",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(dedup_out.status.success());
+    let dedup_json: serde_json::Value = serde_json::from_slice(&dedup_out.stdout).unwrap();
+    assert_eq!(dedup_json["total_files"], 1);
+
+    let trunc_md = tmp_dir.join("truncated.md");
+    let trunc_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            batch_dir.to_str().unwrap(),
+            "--max-files",
+            "1",
+            "--summary-md",
+            trunc_md.to_str().unwrap(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    let trunc_json: serde_json::Value = serde_json::from_slice(&trunc_out.stdout).unwrap();
+    assert_eq!(trunc_json["total_files"], 1);
+    assert_eq!(trunc_json["truncated"], true);
+    assert!(
+        fs::read_to_string(&trunc_md)
+            .unwrap()
+            .contains("--max-files")
+    );
+
+    let ff_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            broken_obj.to_str().unwrap(),
+            batch_dir.join("clean_box.glb").to_str().unwrap(),
+            "--fail-fast",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ff_out.status.code(), Some(2));
+    let ff_json: serde_json::Value = serde_json::from_slice(&ff_out.stdout).unwrap();
+    assert_eq!(
+        ff_json["total_files"], 1,
+        "--fail-fast must stop on first failure"
+    );
+
+    // 3. `--max-files 0` and `--auto-focus` in batch mode must fail explicitly with exit code 1.
+    let bad_max = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args(["validate", batch_dir.to_str().unwrap(), "--max-files", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_max.status.code(), Some(1));
+    let bad_af = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            batch_dir.to_str().unwrap(),
+            "--auto-focus",
+            tmp_dir.join("unused.png").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_af.status.code(), Some(1));
+
+    // 4. Markdown cell escaping prevents backtick breakout and pipe splitting in `--summary-md`.
+    let tricky_name = "a`[evil](evil.example)`|b.glb";
+    let tricky_path = tmp_dir.join(tricky_name);
+    fs::copy(&micro_glb, &tricky_path).unwrap();
+    let safe_md = tmp_dir.join("safe.md");
+    let tricky_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            "--summary-md",
+            safe_md.to_str().unwrap(),
+            "--compact",
+            "--",
+            tricky_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tricky_out.status.success());
+    let safe_md_text = fs::read_to_string(&safe_md).unwrap();
+    assert!(
+        safe_md_text.contains("``") && safe_md_text.contains("&#124;"),
+        "expected fenced backticks and escaped pipe in summary markdown:\n{safe_md_text}"
     );
 
     // `--glob "*.glb"` matches only the clean GLB and exits 0!

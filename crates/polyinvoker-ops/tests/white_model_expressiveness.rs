@@ -931,4 +931,154 @@ fn normals_fix_winding_repairs_flipped_faces_inside_out_solids_sheets_and_nonman
     .unwrap();
     assert_eq!(nm_fixed.prim_count(), 3);
     nm_fixed.validate().unwrap();
+
+    // 5. M3 Review Regression: `transform(group=..., align="ground")` on packed `PrimKind::Instance`
+    // must match ungrouped `align="ground"` (respecting prototype AABB, not just anchor origin).
+    let proto = eval_box(&BoxParams {
+        size: [1.0, 2.0, 1.0],
+        center: [0.0, 0.0, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let pts = Geometry::with_points(vec![Vec3::new(0.0, 0.0, 0.0)]);
+    let inst = eval_copy_to_points(
+        &[&proto, &pts],
+        &CopyToPointsParams {
+            pack_instances: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst_grp = eval_group_by_bounds(
+        &inst,
+        &GroupByBoundsParams {
+            group_name: "all_inst".to_string(),
+            domain: AttributeDomain::Point,
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let inst_aligned = eval_transform(
+        &inst_grp,
+        &TransformParams {
+            group: Some("all_inst".to_string()),
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ib = inst_aligned.compute_bounds().unwrap();
+    assert!(
+        ib.min[1].abs() < 1e-5 && (ib.max[1] - 2.0).abs() < 1e-5,
+        "grouped instance align=ground failed: bounds={ib:?}"
+    );
+
+    // 6. M3 Review Regression: `NormalsMode::Smooth` with `group` + `fix_winding` updates existing
+    // `Vertex @N` on selected polygons rather than leaving stale inverted vertex normals.
+    let inv_box = eval_normals(
+        &eval_box(&BoxParams {
+            size: [1.0, 1.0, 1.0],
+            center: [0.0, 0.5, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inv_grp = eval_group_by_bounds(
+        &inv_box,
+        &GroupByBoundsParams {
+            group_name: "whole".to_string(),
+            domain: AttributeDomain::Primitive,
+            min: [-2.0, -2.0, -2.0],
+            max: [2.0, 2.0, 2.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let smooth_fixed = eval_normals(
+        &inv_grp,
+        &NormalsParams {
+            mode: NormalsMode::Smooth,
+            group: Some("whole".to_string()),
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sf_pos = smooth_fixed.positions();
+    let sf_vn = smooth_fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..smooth_fixed.prim_count() {
+        let range = smooth_fixed.topology.prim_vertex_range(pi);
+        for vi in range {
+            let pt = smooth_fixed.topology.vertex_to_point[vi] as usize;
+            let expected_out = sf_pos[pt] - Vec3::new(0.0, 0.5, 0.0);
+            assert!(
+                sf_vn[vi].dot(expected_out) > 0.0,
+                "Smooth+group+fix_winding left stale inward Vertex @N: {:?}",
+                sf_vn[vi]
+            );
+        }
+    }
+
+    // 7. M3 Review Regression: degenerate `[a, b, a]` sliver attached to an inside-out box must not
+    // prevent the closed box component from flipping outward.
+    let mut box_with_sliver = eval_normals(
+        &eval_box(&BoxParams {
+            size: [1.0, 1.0, 1.0],
+            center: [0.0, 0.5, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut polys: Vec<Vec<u32>> = (0..box_with_sliver.prim_count())
+        .map(|pi| box_with_sliver.topology.prim_points(pi).to_vec())
+        .collect();
+    let e_a = polys[0][0];
+    let e_b = polys[0][1];
+    polys.push(vec![e_a, e_b, e_a]);
+    box_with_sliver = Geometry::from_raw(
+        box_with_sliver.positions().to_vec(),
+        Topology::from_polygons(&polys),
+    )
+    .unwrap();
+    let sliver_fixed = eval_normals(
+        &box_with_sliver,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sl_pos = sliver_fixed.positions();
+    let sl_vn = sliver_fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..6 {
+        let pts = sliver_fixed.topology.prim_points(pi);
+        let centroid: Vec3 =
+            pts.iter().map(|&p| sl_pos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = sliver_fixed.topology.prim_offsets[pi] as usize;
+        assert!(
+            sl_vn[vs].dot(expected_out) > 0.0,
+            "sliver prevented outward flip on face {pi}"
+        );
+    }
 }

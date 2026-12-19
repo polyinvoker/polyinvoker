@@ -59,10 +59,10 @@ pip install -e sdk/python
 
 ## Components
 
-- `polyinvoker.graph`: `Graph`, `Subgraph`, `NodeRef` (all 48 operators, fluent chaining, `+`/`|`/`-`/`&` composition), `Inspection`, `OutputSpec`, assertion helpers.
+- `polyinvoker.graph`: `Graph`, `Subgraph`, `NodeRef` (all 48 operators, fluent chaining including `.align_ground()`, `.center_origin()`, `.fix_winding()`, and `+`/`|`/`-`/`&` composition), `Inspection`, `OutputSpec`, assertion helpers.
 - `polyinvoker.expr`: `ParamRef`, `EvalExpr`, `InputPortRef`, arithmetic overloads compiling to `"$param"` / `"$eval(...)"`, and expression helpers (`expr_int`, `expr_sin`, `expr_cos`, `expr_clamp`, `expr_pow`, ...).
 - `polyinvoker.toml_writer`: Pure-stdlib canonical TOML serializer emitting `[params]`, `[inspection]`, `[subgraphs.*]`, `[nodes.*]`, `[output]`.
-- `polyinvoker.client`: `PolyInvoker` CLI wrapper (`eval`, `inspect`, `validate`, `render`, `schema_list`, `schema_operator`) and `McpClient` persistent stdio JSON-RPC client covering all 9 MCP tools.
+- `polyinvoker.client`: `PolyInvoker` CLI wrapper (`eval`, `inspect`, single-file & batch `validate`, `render`, `schema_list`, `schema_operator`, and `session(root=...)`) and `McpClient` persistent stdio JSON-RPC client covering all 9 MCP tools.
 
 ## Tests & Examples
 

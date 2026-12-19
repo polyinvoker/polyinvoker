@@ -469,13 +469,24 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
         nodes = g.to_dict()["nodes"]
         self.assertEqual(nodes["seated"]["align"], "ground_center")
         self.assertTrue(nodes["repaired"]["fix_winding"])
+        g_only = raw.align_ground(name="g_only")
         centered = raw.center_origin(name="centered")
-        self.assertEqual(g.to_dict()["nodes"]["centered"]["align"], "center")
+        centered_xz = raw.center_origin(xz_only=True, name="centered_xz")
+        repaired_override = inverted.fix_winding(fix_winding=False, name="rep_override")
+        nodes2 = g.to_dict()["nodes"]
+        self.assertEqual(nodes2["g_only"]["align"], "ground")
+        self.assertEqual(nodes2["centered"]["align"], "center")
+        self.assertEqual(nodes2["centered_xz"]["align"], "center_xz")
+        self.assertTrue(nodes2["rep_override"]["fix_winding"])
+        self.assertIsNotNone(g_only)
         self.assertIsNotNone(centered)
+        self.assertIsNotNone(centered_xz)
+        self.assertIsNotNone(repaired_override)
 
-        # End-to-end via `PolyInvoker.session(root=...)`
+        # End-to-end via `PolyInvoker.session(root=...)` + batch `PolyInvoker.validate(...)`
         with tempfile.TemporaryDirectory(prefix="polyi_sdk_v04_") as tmp:
-            with self.polyi.session(root=tmp) as mcp:
+            tmp_dir = Path(tmp)
+            with self.polyi.session(root=tmp_dir) as mcp:
                 res = mcp.eval_graph(g, compact_report=True)
                 rep = res["report"]
                 self.assertTrue(rep["assertions_passed"], json.dumps(rep, indent=2))
@@ -488,7 +499,24 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 self.assertAlmostEqual(cz, 0.0, places=4)
                 val = mcp.validate_asset(inspection_profile="mechanical", strict=True)
                 self.assertTrue(val["strict_passed"], json.dumps(val, indent=2))
+                mcp.export_asset("ok.glb", verify_roundtrip=True, overwrite=True)
                 mcp.close_session()
+
+            # Batch validate directory via Python SDK with `glob`, `summary_md`, `max_files`
+            md_out = tmp_dir / "qa.md"
+            batch = self.polyi.validate(
+                tmp_dir,
+                glob="*.glb",
+                profile="mechanical",
+                detect_intersections=True,
+                strict=True,
+                max_files=10,
+                summary_md=md_out,
+            )
+            self.assertEqual(batch["total_files"], 1)
+            self.assertTrue(batch["strict_passed"])
+            self.assertFalse(batch["truncated"])
+            self.assertTrue(md_out.is_file())
 
 
 if __name__ == "__main__":

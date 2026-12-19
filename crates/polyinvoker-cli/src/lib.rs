@@ -385,7 +385,7 @@ enum Commands {
         blind_clay: bool,
 
         /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (single-file mode)
-        #[arg(long, value_name = "PNG_PATH")]
+        #[arg(long, value_name = "PNG_PATH", conflicts_with = "auto_focus_dir")]
         auto_focus: Option<PathBuf>,
 
         /// Directory to save zoomed-in anomaly diagnostic PNGs for failing assets in batch mode
@@ -900,18 +900,72 @@ struct BatchValidationReport {
     strict_passed_count: usize,
     failed_count: usize,
     intersections_truncated_count: usize,
+    truncated: bool,
     files: Vec<BatchValidationFileEntry>,
 }
 
-fn is_supported_validation_path(path: &Path) -> bool {
+fn is_mesh_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "glb" | "gltf" | "obj" | "toml" | "json"
-            )
-        })
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "glb" | "gltf" | "obj"))
+}
+
+fn is_graph_ir_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "toml" | "json"))
+}
+
+fn glob_explicitly_targets_graph_ir(glob: Option<&str>) -> bool {
+    let Some(pat) = glob else {
+        return false;
+    };
+    let lower = pat.trim().to_ascii_lowercase();
+    lower.ends_with(".toml") || lower.ends_with(".json")
+}
+
+/// Cheaply sniffs whether a `.toml` or `.json` file looks like a PolyInvoker Graph IR
+/// so recursive directory scans skip unrelated `Cargo.toml`, `package.json`, `tsconfig.json`,
+/// or validation report JSON files.
+fn looks_like_graph_ir_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("toml") => head.contains("[nodes.") || head.contains("[nodes]"),
+        Some("json") => {
+            let trimmed = head.trim_start();
+            trimmed.starts_with('{') && head.contains("\"nodes\"") && head.contains("\"op\"")
+        }
+        _ => false,
+    }
+}
+
+fn is_discoverable_validation_file(path: &Path, glob: Option<&str>) -> bool {
+    if is_mesh_extension(path) {
+        return true;
+    }
+    if is_graph_ir_extension(path) {
+        if glob_explicitly_targets_graph_ir(glob) {
+            return true;
+        }
+        return looks_like_graph_ir_file(path);
+    }
+    false
 }
 
 fn glob_match_pattern(pattern: &str, text: &str) -> bool {
@@ -927,11 +981,23 @@ fn glob_match_pattern(pattern: &str, text: &str) -> bool {
         } else if p[pi] == '*' {
             let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
             if is_double {
-                let mut next_pi = pi + 2;
-                if next_pi < p.len() && p[next_pi] == '/' {
-                    next_pi += 1;
+                if pi + 2 < p.len() && p[pi + 2] == '/' {
+                    // `**/` matches either 0 directory segments or 1+ whole segments ending at `/`.
+                    let mut matched = dp(p, t, pi + 3, ti, memo);
+                    if !matched {
+                        for k in ti..t.len() {
+                            if t[k] == '/' {
+                                if dp(p, t, pi, k + 1, memo) {
+                                    matched = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    matched
+                } else {
+                    dp(p, t, pi + 2, ti, memo) || (ti < t.len() && dp(p, t, pi, ti + 1, memo))
                 }
-                dp(p, t, next_pi, ti, memo) || (ti < t.len() && dp(p, t, pi, ti + 1, memo))
             } else {
                 dp(p, t, pi + 1, ti, memo)
                     || (ti < t.len() && t[ti] != '/' && dp(p, t, pi, ti + 1, memo))
@@ -968,15 +1034,36 @@ fn matches_optional_glob(path: &Path, root: Option<&Path>, glob: Option<&str>) -
     }
 }
 
+fn push_unique_target(
+    path: PathBuf,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+    truncated: &mut bool,
+) {
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if !seen.insert(key) {
+        return;
+    }
+    if out.len() >= max_files {
+        *truncated = true;
+        return;
+    }
+    out.push(path);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_validation_dir(
     root: &Path,
     dir: &Path,
     glob: Option<&str>,
     max_files: usize,
     depth: usize,
+    seen: &mut std::collections::HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
+    truncated: &mut bool,
 ) -> Result<()> {
-    if depth > 32 || out.len() >= max_files {
+    if depth > 32 || *truncated {
         return Ok(());
     }
     let mut entries: Vec<_> = fs::read_dir(dir)
@@ -986,7 +1073,7 @@ fn walk_validation_dir(
     entries.sort_by_key(|e| e.path());
 
     for entry in entries {
-        if out.len() >= max_files {
+        if *truncated {
             break;
         }
         let ft = entry
@@ -1003,12 +1090,21 @@ fn walk_validation_dir(
             if name_s.starts_with('.') || matches!(name_s.as_ref(), "target" | "node_modules") {
                 continue;
             }
-            walk_validation_dir(root, &path, glob, max_files, depth + 1, out)?;
+            walk_validation_dir(
+                root,
+                &path,
+                glob,
+                max_files,
+                depth + 1,
+                seen,
+                out,
+                truncated,
+            )?;
         } else if ft.is_file()
-            && is_supported_validation_path(&path)
+            && is_discoverable_validation_file(&path, glob)
             && matches_optional_glob(&path, Some(root), glob)
         {
-            out.push(path);
+            push_unique_target(path, seen, max_files, out, truncated);
         }
     }
     Ok(())
@@ -1018,13 +1114,25 @@ fn collect_validation_targets(
     inputs: &[PathBuf],
     glob: Option<&str>,
     max_files: usize,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, bool)> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stdin_seen = false;
+    let mut truncated = false;
+
     for input in inputs {
-        if out.len() >= max_files {
+        if truncated {
             break;
         }
         if input == Path::new("-") {
+            if stdin_seen {
+                bail!("stdin input '-' may only be specified once");
+            }
+            stdin_seen = true;
+            if out.len() >= max_files {
+                truncated = true;
+                break;
+            }
             out.push(input.clone());
             continue;
         }
@@ -1037,12 +1145,27 @@ fn collect_validation_targets(
             );
         }
         if meta.is_dir() {
-            walk_validation_dir(input, input, glob, max_files, 0, &mut out)?;
+            walk_validation_dir(
+                input,
+                input,
+                glob,
+                max_files,
+                0,
+                &mut seen,
+                &mut out,
+                &mut truncated,
+            )?;
         } else if matches_optional_glob(input, None, glob) {
-            out.push(input.clone());
+            push_unique_target(
+                input.clone(),
+                &mut seen,
+                max_files,
+                &mut out,
+                &mut truncated,
+            );
         }
     }
-    Ok(out)
+    Ok((out, truncated))
 }
 
 fn sanitize_filename_stem(raw: &str) -> String {
@@ -1154,11 +1277,55 @@ fn evaluate_single_validation_target(
     }
 }
 
-fn md_escape_cell(raw: &str) -> String {
-    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+fn md_escape_prose_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '`' => out.push_str("\\`"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
-fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool) -> String {
+/// Formats untrusted text as a GFM table-safe inline code span that cannot break out of
+/// backtick fences or split table columns on `|`.
+fn md_code_span_cell(raw: &str) -> String {
+    let sanitized = raw.replace(['\r', '\n'], " ").replace('|', "&#124;");
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in sanitized.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            max_run = max_run.max(cur_run);
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = sanitized.starts_with('`')
+        || sanitized.ends_with('`')
+        || sanitized.starts_with(' ')
+        || sanitized.ends_with(' ');
+    if needs_pad {
+        format!("{fence} {sanitized} {fence}")
+    } else {
+        format!("{fence}{sanitized}{fence}")
+    }
+}
+
+fn render_validation_markdown(
+    entries: &[BatchValidationFileEntry],
+    strict: bool,
+    truncated: bool,
+) -> String {
     let total = entries.len();
     let ok_count = entries
         .iter()
@@ -1168,9 +1335,15 @@ fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool
     let mut out = String::new();
     out.push_str("## PolyInvoker Spatial Inspector Report\n\n");
     out.push_str(&format!(
-        "- **Mode**: `{}` | **Passed**: `{ok_count}/{total}` | **Failed**: `{failed_count}`\n\n",
+        "- **Mode**: `{}` | **Passed**: `{ok_count}/{total}` | **Failed**: `{failed_count}`\n",
         if strict { "strict" } else { "standard" }
     ));
+    if truncated {
+        out.push_str(
+            "- **Notice**: Asset discovery reached `--max-files` limit and was truncated; raise `--max-files` or narrow `--glob` to inspect all files.\n",
+        );
+    }
+    out.push('\n');
     out.push_str(
         "| Status | Asset | Prims | Manifold | Watertight | Errors | Warnings | Top Issue |\n",
     );
@@ -1182,7 +1355,7 @@ fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool
             entry.passed
         };
         let status = if is_ok { "PASS" } else { "FAIL" };
-        let path_cell = md_escape_cell(&entry.path);
+        let path_cell = md_code_span_cell(&entry.path);
         if let Some(val) = &entry.validation {
             let th = val.topology_health;
             let top_issue = val
@@ -1190,10 +1363,16 @@ fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool
                 .first()
                 .or_else(|| val.warnings.first())
                 .or_else(|| val.hints.first())
-                .map(|iss| format!("`{}`: {}", iss.code, md_escape_cell(&iss.message)))
+                .map(|iss| {
+                    format!(
+                        "{}: {}",
+                        md_code_span_cell(&iss.code),
+                        md_escape_prose_cell(&iss.message)
+                    )
+                })
                 .unwrap_or_else(|| "-".to_string());
             out.push_str(&format!(
-                "| {status} | `{path_cell}` | {} | {} | {} | {} | {} | {top_issue} |\n",
+                "| {status} | {path_cell} | {} | {} | {} | {} | {} | {top_issue} |\n",
                 val.counts.primitives,
                 if th.is_manifold { "yes" } else { "no" },
                 if th.is_watertight { "yes" } else { "no" },
@@ -1203,8 +1382,8 @@ fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool
         } else {
             let err_msg = entry.error.as_deref().unwrap_or("validation failed");
             out.push_str(&format!(
-                "| {status} | `{path_cell}` | - | - | - | 1 | 0 | {} |\n",
-                md_escape_cell(err_msg)
+                "| {status} | {path_cell} | - | - | - | 1 | 0 | {} |\n",
+                md_escape_prose_cell(err_msg)
             ));
         }
     }
@@ -1537,12 +1716,24 @@ fn run() -> Result<ExitCode> {
             inspection,
         } => {
             let single_file_mode = inputs.len() == 1
-                && !inputs[0].is_dir()
+                && (inputs[0] == Path::new("-")
+                    || !fs::symlink_metadata(&inputs[0]).is_ok_and(|m| m.is_dir()))
                 && glob.is_none()
                 && auto_focus_dir.is_none();
 
             if single_file_mode {
                 let input = &inputs[0];
+                if input != Path::new("-") {
+                    let meta = fs::symlink_metadata(input).with_context(|| {
+                        format!("validation input '{}' not found", input.display())
+                    })?;
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "refusing to traverse symlink validation input '{}'",
+                            input.display()
+                        );
+                    }
+                }
                 let (geo, report) = evaluate_single_validation_target(
                     input,
                     &params,
@@ -1571,6 +1762,7 @@ fn run() -> Result<ExitCode> {
                             validation: Some(validation.clone()),
                         }],
                         strict,
+                        false,
                     );
                     write_text_with_parents(md_path, &md)?;
                 }
@@ -1587,8 +1779,16 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
 
-            let capped_max = max_files.clamp(1, 10_000);
-            let files = collect_validation_targets(&inputs, glob.as_deref(), capped_max)?;
+            if auto_focus.is_some() {
+                bail!(
+                    "--auto-focus is only supported in single-file mode; use --auto-focus-dir for directories or multiple files"
+                );
+            }
+            if max_files == 0 || max_files > 10_000 {
+                bail!("--max-files must be between 1 and 10000 (got {max_files})");
+            }
+            let (files, truncated) =
+                collect_validation_targets(&inputs, glob.as_deref(), max_files)?;
             if files.is_empty() {
                 bail!("no supported 3D assets (.glb/.gltf/.obj/.toml/.json) matched inputs");
             }
@@ -1644,9 +1844,8 @@ fn run() -> Result<ExitCode> {
                                     .unwrap_or("asset"),
                             );
                             let out_png = dir.join(format!("{stem}_{idx:03}_focus.png"));
-                            if render_validation_focus_png(&geo, &out_png, fb).is_ok() {
-                                af_written = Some(out_png.display().to_string());
-                            }
+                            render_validation_focus_png(&geo, &out_png, fb)?;
+                            af_written = Some(out_png.display().to_string());
                         }
                         BatchValidationFileEntry {
                             path: file_path.display().to_string(),
@@ -1681,7 +1880,7 @@ fn run() -> Result<ExitCode> {
             }
 
             if let Some(md_path) = &summary_md {
-                let md = render_validation_markdown(&entries, strict);
+                let md = render_validation_markdown(&entries, strict, truncated);
                 write_text_with_parents(md_path, &md)?;
             }
 
@@ -1694,6 +1893,7 @@ fn run() -> Result<ExitCode> {
                 strict_passed_count,
                 failed_count,
                 intersections_truncated_count,
+                truncated,
                 files: entries,
             };
             print_json(&batch, compact)?;

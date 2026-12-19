@@ -6,14 +6,14 @@ Headless, deterministic, scale-aware 3D geometry QA for **any** `.glb`, `.gltf`,
 
 ```bash
 # Validate a single external mesh with scale-aware tolerances + intersection detection + anomaly close-up
-npx -y polyinvoker@0.3.0 validate part.glb \
+npx -y polyinvoker@latest validate part.glb \
   --profile auto \
   --detect-intersections \
   --strict \
   --auto-focus anomaly.png
 
-# Batch-validate an entire asset folder and emit a GitHub-Flavored Markdown summary table
-npx -y polyinvoker@0.3.0 validate assets/ \
+# Batch-validate an entire asset folder and emit a GitHub-Flavored Markdown summary table (v0.4+)
+npx -y polyinvoker@latest validate assets/ \
   --glob "*.glb" \
   --profile auto \
   --detect-intersections \
@@ -31,26 +31,28 @@ Exit codes:
 
 | Profile | Typical Asset Scale | Contact Tolerance | Ground Tolerance | Min Triangle Area |
 | :--- | :--- | ---: | ---: | ---: |
-| `auto` (recommended) | Derived from asset AABB diagonal | adaptive | adaptive | adaptive |
-| `standard` | Furniture, game props (`0.3m–3m`) | `10 mm` | `20 mm` | `1e-9 m²` |
-| `architectural` | Buildings, terrain, rooms (`> 3m`) | `20 mm` | `30 mm` | `1e-8 m²` |
-| `mechanical` | Precision hardware (`30–300 mm`) | `0.5 mm` | `0.5 mm` | `1e-12 m²` |
-| `miniature` | Watchmaking, micro parts (`< 30 mm`) | `0.1 mm` | `0.1 mm` | `1e-14 m²` |
+| `auto` (recommended) | Derived from asset AABB diagonal `d` | `clamp(0.002·d, 1e-6, 10 mm)` | `clamp(0.002·d, 1e-6, 5 mm)` | `clamp((1e-5·d)², 1e-15, 5e-10 m²)` |
+| `standard` | Furniture, game props (`0.3m–3m`) | `10 mm` (`0.01 m`) | `5 mm` (`0.005 m`) | `5e-10 m²` |
+| `architectural` | Buildings, terrain, rooms (`> 3m`) | `10 mm` (`0.01 m`) | `5 mm` (`0.005 m`) | `5e-10 m²` |
+| `mechanical` | Precision hardware (`30–300 mm`) | `0.5 mm` (`0.0005 m`) | `0.5 mm` (`0.0005 m`) | `1e-12 m²` |
+| `miniature` | Watchmaking, micro parts (`< 30 mm`) | `0.15 mm` (`0.00015 m`) | `0.2 mm` (`0.0002 m`) | `1e-13 m²` |
+
+Any tolerance can also be overridden explicitly via `--contact-tolerance`, `--ground-tolerance`, or `--min-triangle-area`.
 
 ## What Spatial Inspector Checks
 
-- **Errors (`passed = false`)**: `has_nan`, `non_manifold_edges`, `non_manifold_vertices`, `degenerate_faces`, failed custom assertions.
+- **Errors (`passed = false`)**: `empty_geometry`, `nan_coordinates`, `degenerate_faces`, `non_manifold_edges`, `non_manifold_vertices`, `failed_assertion`.
 - **Warnings (`strict_passed = false`)**:
   - `floating_component`: disconnected shells hovering beyond `contact_tolerance` / `ground_tolerance` (with localized `suggested_focus_bounds`).
-  - `component_intersection`: BVH-accelerated interior edge-triangle penetrations between separate components while ignoring flush surface contact (`intersections_truncated: true` if > 64 pairs exist).
-  - `open_boundary`: non-watertight boundary edges on closed-solid targets.
-  - `coplanar_overlapping_faces`: Z-fighting between overlapping coplanar shells.
-  - `uv_flipped_faces` / `uv_out_of_bounds`: UV map defects when UVs are present.
-- **Hints**: actionable craft diagnostics (`micro_floating_gap`, `unbeveled_sharp_box`, `collapsed_instance_prototype`, etc.).
+  - `component_intersection`: BVH-accelerated interior edge-triangle penetrations between separate components while ignoring flush surface contact (`intersections_truncated` warning emitted if > 64 pairs exist).
+  - `open_boundary_edges`: non-watertight boundary edges on closed-solid targets.
+  - `uv_flipped_faces`: inverted UV winding when UV attributes are present.
+  - `coplanar_overlapping_faces`, `stale_or_inverted_normals`, `collapsed_instance_prototype`: critical craft anomalies promoted to warnings so `--strict` catches them.
+- **Hints**: advisory craft diagnostics (`micro_floating_gap` when not already reported as `floating_component`, `unbeveled_sharp_box`, `heavy_instance_prototype`, etc.).
 
 ## Reusable GitHub Action (`action.yml`)
 
-Gate every pull request containing 3D assets directly in GitHub Actions:
+Gate every pull request containing 3D assets directly in GitHub Actions (available in v0.4+):
 
 ```yaml
 name: 3D Asset QA
@@ -64,7 +66,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: polyinvoker/polyinvoker@v0.3.0
+      - uses: polyinvoker/polyinvoker@v0.4.0
         with:
           paths: assets/
           glob: "*.glb"

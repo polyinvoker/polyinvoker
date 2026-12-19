@@ -65,8 +65,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         // ---- modeling ----
         entry!(
             "transform", [], "modeling", "1", ["geometry"],
-            "Translate, rotate, scale, pivot-transform, or auto-align (`ground`, `center`, `center_xz`, `ground_center`) geometry or a target group.",
-            { "op": "transform", "translate": [0.0, 1.0, 0.0], "rotate_deg": [0.0, 45.0, 0.0], "scale": [1.0, 1.0, 1.0], "align": "ground" }
+            "Translate, rotate, scale, pivot-transform, or post-TRS auto-align (`ground`, `center`, `center_xz`, `ground_center`) geometry or a target group.",
+            { "op": "transform", "translate": [1.0, 0.0, 0.0], "rotate_deg": [0.0, 45.0, 0.0], "scale": [1.0, 1.0, 1.0], "align": "ground" }
         ),
         entry!(
             "merge", [], "modeling", "1+", ["geo_0", "geo_1", "..."],

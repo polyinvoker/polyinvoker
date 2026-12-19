@@ -264,7 +264,9 @@ class NodeRef:
 
     def fix_winding(self, *, name: str | None = None, **params: Any) -> "NodeRef":
         """Unify manifold winding outward and recompute normals (`normals(fix_winding=True)`)."""
-        return self.normals(fix_winding=True, name=name, **params)
+        params = dict(params)
+        params["fix_winding"] = True
+        return self.normals(name=name, **params)
 
     def tag_material(self, material: Any, *, group: str | None = None, name: str | None = None) -> "NodeRef":
         return self.attrib_create(

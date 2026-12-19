@@ -292,13 +292,18 @@ class PolyInvoker:
 
     def validate(
         self,
-        graph_or_path: Graph | str | Path,
+        graph_or_path: Graph | str | Path | Sequence[str | Path],
         *,
         params: Mapping[str, Any] | None = None,
         node: str | None = None,
         strict: bool = False,
         blind_clay: bool = False,
         auto_focus: str | Path | None = None,
+        auto_focus_dir: str | Path | None = None,
+        summary_md: str | Path | None = None,
+        glob: str | None = None,
+        max_files: int | None = None,
+        fail_fast: bool = False,
         profile: str | None = None,
         level: str | None = None,
         contact_tolerance: float | None = None,
@@ -308,14 +313,19 @@ class PolyInvoker:
         compact: bool = True,
         raise_on_failure: bool = False,
     ) -> dict[str, Any]:
+        """Validate a single Graph/asset (`ValidationReport`) or directory/batch (`BatchValidationReport`)."""
         stdin_text = None
         if isinstance(graph_or_path, Graph):
-            input_arg = "-"
+            input_args = ["-"]
             stdin_text = graph_or_path.to_toml()
+        elif isinstance(graph_or_path, (str, Path)):
+            input_args = [str(graph_or_path)]
         else:
-            input_arg = str(graph_or_path)
+            input_args = [str(p) for p in graph_or_path]
+            if not input_args:
+                raise ValueError("validate requires at least one graph, file, or directory path")
 
-        cmd = ["validate", input_arg]
+        cmd = ["validate"]
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -327,6 +337,16 @@ class PolyInvoker:
             cmd.append("--blind-clay")
         if auto_focus is not None:
             cmd.append(f"--auto-focus={auto_focus}")
+        if auto_focus_dir is not None:
+            cmd.append(f"--auto-focus-dir={auto_focus_dir}")
+        if summary_md is not None:
+            cmd.append(f"--summary-md={summary_md}")
+        if glob is not None:
+            cmd.append(f"--glob={glob}")
+        if max_files is not None:
+            cmd.append(f"--max-files={max_files}")
+        if fail_fast:
+            cmd.append("--fail-fast")
         _append_inspection_flags(
             cmd,
             profile=profile,
@@ -338,6 +358,8 @@ class PolyInvoker:
         )
         if compact:
             cmd.append("--compact")
+        cmd.append("--")
+        cmd.extend(input_args)
         return self._run_json(cmd, stdin_text=stdin_text, allow_exit_2=not raise_on_failure)  # type: ignore[return-value]
 
     def render(
@@ -467,12 +489,14 @@ class McpClient:
             )
             self._stderr_thread.start()
         try:
+            from . import __version__
+
             init_res = self._rpc(
                 "initialize",
                 {
                     "protocolVersion": "2025-03-26",
                     "capabilities": {},
-                    "clientInfo": {"name": "polyinvoker-python-sdk", "version": "0.3.0"},
+                    "clientInfo": {"name": "polyinvoker-python-sdk", "version": __version__},
                 },
             )
             self._notify("notifications/initialized", {})

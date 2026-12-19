@@ -263,7 +263,8 @@ fn reverse_selected_primitives(
 fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<Geometry, OpError> {
     let prim_count = geo.prim_count();
     let mut is_target_poly = vec![false; prim_count];
-    let mut edge_inc: HashMap<(u32, u32), Vec<(usize, bool)>> = HashMap::new();
+    // Use BTreeMap so adjacency order is 100% deterministic across processes (critical for SHA-256 caching).
+    let mut edge_inc: BTreeMap<(u32, u32), Vec<(usize, bool)>> = BTreeMap::new();
     let mut any_poly = false;
 
     for p_idx in 0..prim_count {
@@ -275,6 +276,20 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
         }
         let pts = geo.topology.prim_points(p_idx);
         if pts.len() < 3 {
+            continue;
+        }
+        // Skip degenerate polygons with fewer than 3 distinct vertex indices (e.g. `[a, b, a]`)
+        // so they cannot pollute neighbor edge incidence counts.
+        let mut distinct = 0usize;
+        for (i, &p) in pts.iter().enumerate() {
+            if !pts[..i].contains(&p) {
+                distinct += 1;
+                if distinct >= 3 {
+                    break;
+                }
+            }
+        }
+        if distinct < 3 {
             continue;
         }
         is_target_poly[p_idx] = true;
@@ -297,7 +312,7 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
         return Ok(geo.clone());
     }
 
-    // Build manifold 2-face adjacency list (ignoring non-manifold >2-face edges for safety).
+    // Build deterministic manifold 2-face adjacency list (skipping non-manifold >2-face edges for safety).
     let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); prim_count];
     for inc in edge_inc.values() {
         if inc.len() == 2 && inc[0].0 != inc[1].0 {
@@ -309,10 +324,14 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
             adj[f1].push((f0, same_dir));
         }
     }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+    }
 
     let positions = geo.positions();
     let mut visited = vec![false; prim_count];
     let mut flip = vec![false; prim_count];
+    let mut in_comp = vec![false; prim_count];
     let mut queue = std::collections::VecDeque::new();
     let mut comp_faces = Vec::new();
 
@@ -328,6 +347,7 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
 
         while let Some(cur) = queue.pop_front() {
             comp_faces.push(cur);
+            in_comp[cur] = true;
             for &(nbr, same_dir) in &adj[cur] {
                 if !visited[nbr] {
                     visited[nbr] = true;
@@ -337,7 +357,9 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
             }
         }
 
-        // Check whether this component is closed and consistently 2-manifold after `flip`.
+        // Check whether THIS component is closed and consistently 2-manifold after `flip`,
+        // filtering edge incidences to `comp_faces` so two closed shells touching at a shared
+        // non-manifold edge still orient outward independently.
         let mut is_closed_consistent = true;
         'closed_check: for &fi in &comp_faces {
             let pts = geo.topology.prim_points(fi);
@@ -352,13 +374,28 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
                     is_closed_consistent = false;
                     break 'closed_check;
                 };
-                if inc.len() != 2 || inc[0].0 == inc[1].0 {
+                let mut c0: Option<(usize, bool)> = None;
+                let mut c1: Option<(usize, bool)> = None;
+                let mut count = 0usize;
+                for &(f, d) in inc {
+                    if in_comp[f] {
+                        count += 1;
+                        if count == 1 {
+                            c0 = Some((f, d));
+                        } else if count == 2 {
+                            c1 = Some((f, d));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if count != 2 {
                     is_closed_consistent = false;
                     break 'closed_check;
                 }
-                let (f0, d0) = inc[0];
-                let (f1, d1) = inc[1];
-                if (d0 ^ flip[f0]) == (d1 ^ flip[f1]) {
+                let (f0, d0) = c0.unwrap();
+                let (f1, d1) = c1.unwrap();
+                if f0 == f1 || (d0 ^ flip[f0]) == (d1 ^ flip[f1]) {
                     is_closed_consistent = false;
                     break 'closed_check;
                 }
@@ -392,6 +429,10 @@ fn fix_consistent_winding(geo: &Geometry, sel_mask: Option<&[bool]>) -> Result<G
                     flip[fi] = !flip[fi];
                 }
             }
+        }
+
+        for &fi in &comp_faces {
+            in_comp[fi] = false;
         }
     }
 
@@ -489,7 +530,25 @@ pub fn eval_normals(input: &Geometry, params: &NormalsParams) -> Result<Geometry
                 // Preserve non-polygon scatter/marker point normals if present
                 merge_polygon_point_normals(&work, new_pt_n, existing_pt_n.as_deref())
             };
-            if prim_sel.is_none() {
+            if let Some(sel) = &prim_sel {
+                // If `Vertex @N` already exists (e.g. from `box`/`bevel`), update the selected
+                // polygons' vertex normals from `final_pt_n` so stale/inverted vertex `@N` does
+                // not override smooth normals during export or rendering.
+                if let Some(vcol) = work.vertex_attribs.get_mut("N")
+                    && let Some(vns) = vcol.make_mut_vec3()
+                {
+                    let topo = &work.topology;
+                    for (p_idx, &is_sel) in sel.iter().enumerate() {
+                        if is_sel && topo.prim_kind(p_idx) == PrimKind::Polygon {
+                            let range = topo.prim_vertex_range(p_idx);
+                            for v_idx in range {
+                                let pt = topo.vertex_to_point[v_idx] as usize;
+                                vns[v_idx] = final_pt_n[pt];
+                            }
+                        }
+                    }
+                }
+            } else {
                 work.vertex_attribs.remove("N");
             }
             work.insert_attrib(

@@ -19,6 +19,10 @@ inputs:
     description: "Scale-aware inspection profile: auto | standard | architectural | mechanical | miniature."
     required: false
     default: "auto"
+  level:
+    description: "Optional inspection detail level: standard | full."
+    required: false
+    default: ""
   strict:
     description: "Fail CI (exit code 2) on warnings (floating parts, intersections, open boundaries, Z-fighting, flipped UVs)."
     required: false
@@ -27,6 +31,10 @@ inputs:
     description: "Enable BVH inter-component penetration detection."
     required: false
     default: "true"
+  fail-fast:
+    description: "Stop batch validation immediately after the first failing asset."
+    required: false
+    default: "false"
   auto-focus-dir:
     description: "Optional directory where zoomed diagnostic anomaly PNGs are saved for failing assets."
     required: false
@@ -40,13 +48,13 @@ inputs:
     required: false
     default: "polyinvoker-validation-report.json"
   max-files:
-    description: "Maximum number of assets to validate in directory/batch mode."
+    description: "Maximum number of assets to validate in directory/batch mode (1..10000)."
     required: false
     default: "512"
   version:
-    description: "PolyInvoker npm package version to run via npx (e.g. '0.3.0' or 'latest')."
+    description: "PolyInvoker npm package version to run via npx (e.g. '0.4.0' or 'latest')."
     required: false
-    default: "0.3.0"
+    default: "latest"
 
 outputs:
   passed:
@@ -62,7 +70,7 @@ outputs:
     description: "Path to the JSON validation report file."
     value: ${{ steps.validate.outputs.report_path }}
   summary_path:
-    description: "Path to the Markdown summary file."
+    description: "Path to the Markdown summary file (empty if no summary was generated)."
     value: ${{ steps.validate.outputs.summary_path }}
 
 runs:
@@ -75,18 +83,30 @@ runs:
         INPUT_PATHS: ${{ inputs.paths }}
         INPUT_GLOB: ${{ inputs.glob }}
         INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_LEVEL: ${{ inputs.level }}
         INPUT_STRICT: ${{ inputs.strict }}
         INPUT_DETECT_INTERSECTIONS: ${{ inputs.detect-intersections }}
+        INPUT_FAIL_FAST: ${{ inputs.fail-fast }}
         INPUT_AUTO_FOCUS_DIR: ${{ inputs.auto-focus-dir }}
         INPUT_SUMMARY_MD: ${{ inputs.summary-md }}
         INPUT_REPORT_JSON: ${{ inputs.report-json }}
         INPUT_MAX_FILES: ${{ inputs.max-files }}
         INPUT_VERSION: ${{ inputs.version }}
       run: |
-        set -uo pipefail
-        # Parse newline- or space-separated paths safely into an array without eval
+        # Disable shell pathname expansion (`-f`) so globs/wildcards in inputs never expand in bash.
+        set -fuo pipefail
+
+        is_true() {
+          local v="${1:-}"
+          v="${v%$'\r'}"
+          v="$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')"
+          [ "$v" = "true" ]
+        }
+
+        # Parse newline- or space-separated paths safely without globbing or eval, stripping Windows CR.
         ARGS=()
-        while IFS= read -r line; do
+        while IFS= read -r line || [ -n "$line" ]; do
+          line="${line%$'\r'}"
           for token in $line; do
             if [ -n "$token" ]; then
               ARGS+=("$token")
@@ -99,48 +119,89 @@ runs:
           exit 1
         fi
 
-        CMD=(npx -y "polyinvoker@${INPUT_VERSION}" validate "${ARGS[@]}" --profile "$INPUT_PROFILE" --max-files "$INPUT_MAX_FILES" --compact)
-        if [ -n "$INPUT_GLOB" ]; then
-          CMD+=(--glob "$INPUT_GLOB")
+        REPORT_PATH="${INPUT_REPORT_JSON%$'\r'}"
+        if [ -z "$REPORT_PATH" ]; then
+          REPORT_PATH="${RUNNER_TEMP:-/tmp}/polyinvoker-validation-report-$$.json"
         fi
-        if [ "$INPUT_STRICT" = "true" ]; then
+        TMP_REPORT="${RUNNER_TEMP:-/tmp}/polyinvoker-validation-tmp-$$.json"
+        trap 'rm -f -- "$TMP_REPORT"' EXIT
+
+        SUMMARY_PATH="${INPUT_SUMMARY_MD%$'\r'}"
+
+        CMD=(
+          npx -y "polyinvoker@${INPUT_VERSION}" validate
+          "--profile=${INPUT_PROFILE}"
+          "--max-files=${INPUT_MAX_FILES}"
+          --compact
+        )
+        if [ -n "$INPUT_LEVEL" ]; then
+          CMD+=("--level=${INPUT_LEVEL}")
+        fi
+        if [ -n "$INPUT_GLOB" ]; then
+          CMD+=("--glob=${INPUT_GLOB}")
+        fi
+        if is_true "$INPUT_STRICT"; then
           CMD+=(--strict)
         fi
-        if [ "$INPUT_DETECT_INTERSECTIONS" = "true" ]; then
+        if is_true "$INPUT_DETECT_INTERSECTIONS"; then
           CMD+=(--detect-intersections)
         fi
+        if is_true "$INPUT_FAIL_FAST"; then
+          CMD+=(--fail-fast)
+        fi
         if [ -n "$INPUT_AUTO_FOCUS_DIR" ]; then
-          CMD+=(--auto-focus-dir "$INPUT_AUTO_FOCUS_DIR")
+          CMD+=("--auto-focus-dir=${INPUT_AUTO_FOCUS_DIR}")
         fi
-        if [ -n "$INPUT_SUMMARY_MD" ]; then
-          CMD+=(--summary-md "$INPUT_SUMMARY_MD")
+        if [ -n "$SUMMARY_PATH" ]; then
+          CMD+=("--summary-md=${SUMMARY_PATH}")
         fi
+        # Separate all options from positional paths so leading-dash filenames cannot inject flags.
+        CMD+=(-- "${ARGS[@]}")
 
+        # Write JSON stdout to a temp file outside the workspace first so scanning `.` never sees it.
         set +e
-        "${CMD[@]}" > "$INPUT_REPORT_JSON"
+        "${CMD[@]}" > "$TMP_REPORT"
         RC=$?
         set -e
 
-        if [ -n "$INPUT_SUMMARY_MD" ] && [ -f "$INPUT_SUMMARY_MD" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-          cat "$INPUT_SUMMARY_MD" >> "$GITHUB_STEP_SUMMARY"
+        mkdir -p -- "$(dirname -- "$REPORT_PATH")"
+        mv -f -- "$TMP_REPORT" "$REPORT_PATH"
+
+        if [ -n "$SUMMARY_PATH" ] && [ -f "$SUMMARY_PATH" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat -- "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
         fi
 
-        node -e '
+        REPORT_PATH="$REPORT_PATH" SUMMARY_PATH="$SUMMARY_PATH" node -e '
           const fs = require("fs");
+          const crypto = require("crypto");
           const out = process.env.GITHUB_OUTPUT;
+          const reportPath = process.env.REPORT_PATH || "";
+          const summaryPath = process.env.SUMMARY_PATH || "";
+          const strictMode = String(process.env.INPUT_STRICT || "").trim().toLowerCase() === "true";
           let passed = "false", strictPassed = "false", failedCount = "1";
           try {
-            const rep = JSON.parse(fs.readFileSync(process.env.INPUT_REPORT_JSON, "utf8"));
+            const rep = JSON.parse(fs.readFileSync(reportPath, "utf8"));
             passed = String(Boolean(rep.passed));
             strictPassed = String(Boolean(rep.strict_passed));
             if (typeof rep.failed_count === "number") {
               failedCount = String(rep.failed_count);
             } else {
-              const ok = process.env.INPUT_STRICT === "true" ? Boolean(rep.strict_passed) : Boolean(rep.passed);
+              const ok = strictMode ? Boolean(rep.strict_passed) : Boolean(rep.passed);
               failedCount = ok ? "0" : "1";
             }
           } catch (_) {}
-          fs.appendFileSync(out, `passed=${passed}\nstrict_passed=${strictPassed}\nfailed_count=${failedCount}\nreport_path=${process.env.INPUT_REPORT_JSON}\nsummary_path=${process.env.INPUT_SUMMARY_MD}\n`);
+          if (out) {
+            const delim = "POLYINVOKER_EOF_" + crypto.randomBytes(12).toString("hex");
+            const writeOut = (k, v) => `${k}<<${delim}\n${v}\n${delim}\n`;
+            const emittedSummary = summaryPath && fs.existsSync(summaryPath) ? summaryPath : "";
+            const payload =
+              writeOut("passed", passed) +
+              writeOut("strict_passed", strictPassed) +
+              writeOut("failed_count", failedCount) +
+              writeOut("report_path", reportPath) +
+              writeOut("summary_path", emittedSummary);
+            fs.appendFileSync(out, payload);
+          }
         '
 
         exit "$RC"

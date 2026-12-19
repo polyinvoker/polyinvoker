@@ -262,6 +262,86 @@ pub(crate) fn apply_matrix_to_geometry(
     }
 }
 
+fn compute_masked_bounds(geo: &Geometry, mask: &[bool]) -> Option<polyinvoker_geo::Aabb> {
+    use polyinvoker_geo::{Aabb, PrimKind};
+    let positions = geo.positions();
+    if geo.prototypes.is_empty() {
+        let mut acc: Option<Aabb> = None;
+        for (idx, &p) in positions.iter().enumerate() {
+            if mask.get(idx).copied().unwrap_or(false) && p.is_finite() {
+                let b = Aabb::new(p, p);
+                acc = Some(acc.map_or(b, |cur| cur.union(&b)));
+            }
+        }
+        return acc;
+    }
+
+    let mut instance_pts = vec![false; geo.point_count()];
+    let mut non_instance_pts = vec![false; geo.point_count()];
+    for prim_idx in 0..geo.prim_count() {
+        if matches!(geo.topology.prim_kind(prim_idx), PrimKind::Instance { .. }) {
+            for &pt in geo.topology.prim_points(prim_idx) {
+                if let Some(slot) = instance_pts.get_mut(pt as usize) {
+                    *slot = true;
+                }
+            }
+        } else {
+            for &pt in geo.topology.prim_points(prim_idx) {
+                if let Some(slot) = non_instance_pts.get_mut(pt as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    let mut acc: Option<Aabb> = None;
+    for (idx, &p) in positions.iter().enumerate() {
+        if mask.get(idx).copied().unwrap_or(false)
+            && (non_instance_pts[idx] || !instance_pts[idx])
+            && p.is_finite()
+        {
+            let b = Aabb::new(p, p);
+            acc = Some(acc.map_or(b, |cur| cur.union(&b)));
+        }
+    }
+
+    let proto_bounds: Vec<Option<Aabb>> = geo
+        .prototypes
+        .iter()
+        .map(|g| g.compute_bounds().filter(Aabb::is_finite))
+        .collect();
+    for prim_idx in 0..geo.prim_count() {
+        let pts = geo.topology.prim_points(prim_idx);
+        let Some(&pt_raw) = pts.first() else {
+            continue;
+        };
+        if !mask.get(pt_raw as usize).copied().unwrap_or(false) {
+            continue;
+        }
+        if let Some((asset_id, t, r, s)) = geo.instance_trs(prim_idx) {
+            if let Some(Some(pb)) = proto_bounds.get(asset_id as usize) {
+                let lo = pb.min_vec();
+                let hi = pb.max_vec();
+                for cx in [lo.x, hi.x] {
+                    for cy in [lo.y, hi.y] {
+                        for cz in [lo.z, hi.z] {
+                            let wp = t + r * (Vec3::new(cx, cy, cz) * s);
+                            if wp.is_finite() {
+                                let wb = Aabb::new(wp, wp);
+                                acc = Some(acc.map_or(wb, |cur| cur.union(&wb)));
+                            }
+                        }
+                    }
+                }
+            } else if t.is_finite() {
+                let wb = Aabb::new(t, t);
+                acc = Some(acc.map_or(wb, |cur| cur.union(&wb)));
+            }
+        }
+    }
+    acc
+}
+
 pub fn eval_transform(input: &Geometry, params: &TransformParams) -> Result<Geometry, OpError> {
     let translate =
         crate::limits::EvalLimits::require_finite_vec3("transform", "translate", params.translate)?;
@@ -317,32 +397,36 @@ pub fn eval_transform(input: &Geometry, params: &TransformParams) -> Result<Geom
     }
 
     if let Some(align) = params.align {
-        let bounds_pair: Option<(Vec3, Vec3)> = if let Some(mask) = pt_mask.as_deref() {
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            let mut any = false;
-            for (idx, &p) in out.positions().iter().enumerate() {
-                if mask[idx] && p.is_finite() {
-                    lo = lo.min(p);
-                    hi = hi.max(p);
-                    any = true;
-                }
-            }
-            any.then_some((lo, hi))
+        let bounds_opt = if let Some(mask) = pt_mask.as_deref() {
+            compute_masked_bounds(&out, mask)
         } else {
             out.compute_bounds()
-                .filter(polyinvoker_geo::Aabb::is_finite)
-                .map(|b| (b.min_vec(), b.max_vec()))
         };
-        if let Some((lo, hi)) = bounds_pair {
-            let center = (lo + hi) * 0.5;
+        if let Some(b) = bounds_opt {
+            if !b.is_finite() {
+                return Err(OpError::InvalidParam {
+                    op: "transform",
+                    param: "align",
+                    reason: "geometry bounds overflowed to non-finite values".to_string(),
+                });
+            }
+            let lo = b.min_vec();
+            let hi = b.max_vec();
+            let center = lo * 0.5 + hi * 0.5;
             let delta = match align {
                 TransformAlign::Ground => Vec3::new(0.0, -lo.y, 0.0),
                 TransformAlign::Center => -center,
                 TransformAlign::CenterXz => Vec3::new(-center.x, 0.0, -center.z),
                 TransformAlign::GroundCenter => Vec3::new(-center.x, -lo.y, -center.z),
             };
-            if delta.is_finite() && delta.length_squared() > 0.0 {
+            if !delta.is_finite() {
+                return Err(OpError::InvalidParam {
+                    op: "transform",
+                    param: "align",
+                    reason: "alignment offset overflowed to non-finite values".to_string(),
+                });
+            }
+            if delta.length_squared() > 0.0 {
                 apply_matrix_to_geometry(
                     &mut out,
                     Mat4::from_translation(delta),
