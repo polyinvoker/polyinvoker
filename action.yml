@@ -1,0 +1,146 @@
+name: "PolyInvoker 3D Spatial Inspector"
+description: "Headless scale-aware 3D mesh & Graph IR QA gate (manifold, watertight, floating parts, intersections, Z-fighting, UV health) with Markdown summaries and auto-focus anomaly PNGs."
+author: "PolyInvoker Contributors"
+
+branding:
+  icon: "box"
+  color: "blue"
+
+inputs:
+  paths:
+    description: "Space- or newline-separated list of 3D files (.glb/.gltf/.obj/.toml/.json) or directories to validate."
+    required: false
+    default: "."
+  glob:
+    description: "Optional glob filter when scanning directories (e.g. '*.glb', 'props/**/*.glb')."
+    required: false
+    default: ""
+  profile:
+    description: "Scale-aware inspection profile: auto | standard | architectural | mechanical | miniature."
+    required: false
+    default: "auto"
+  strict:
+    description: "Fail CI (exit code 2) on warnings (floating parts, intersections, open boundaries, Z-fighting, flipped UVs)."
+    required: false
+    default: "true"
+  detect-intersections:
+    description: "Enable BVH inter-component penetration detection."
+    required: false
+    default: "true"
+  auto-focus-dir:
+    description: "Optional directory where zoomed diagnostic anomaly PNGs are saved for failing assets."
+    required: false
+    default: ""
+  summary-md:
+    description: "Path to write a Markdown validation summary table (automatically appended to GITHUB_STEP_SUMMARY when set)."
+    required: false
+    default: "polyinvoker-validation-summary.md"
+  report-json:
+    description: "Path to write the full JSON validation report."
+    required: false
+    default: "polyinvoker-validation-report.json"
+  max-files:
+    description: "Maximum number of assets to validate in directory/batch mode."
+    required: false
+    default: "512"
+  version:
+    description: "PolyInvoker npm package version to run via npx (e.g. '0.3.0' or 'latest')."
+    required: false
+    default: "0.3.0"
+
+outputs:
+  passed:
+    description: "Whether all validated assets passed baseline error checks ('true' or 'false')."
+    value: ${{ steps.validate.outputs.passed }}
+  strict_passed:
+    description: "Whether all validated assets passed strict (errors + warnings) checks ('true' or 'false')."
+    value: ${{ steps.validate.outputs.strict_passed }}
+  failed_count:
+    description: "Number of assets that failed validation."
+    value: ${{ steps.validate.outputs.failed_count }}
+  report_path:
+    description: "Path to the JSON validation report file."
+    value: ${{ steps.validate.outputs.report_path }}
+  summary_path:
+    description: "Path to the Markdown summary file."
+    value: ${{ steps.validate.outputs.summary_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run PolyInvoker Spatial Inspector
+      id: validate
+      shell: bash
+      env:
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_GLOB: ${{ inputs.glob }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_STRICT: ${{ inputs.strict }}
+        INPUT_DETECT_INTERSECTIONS: ${{ inputs.detect-intersections }}
+        INPUT_AUTO_FOCUS_DIR: ${{ inputs.auto-focus-dir }}
+        INPUT_SUMMARY_MD: ${{ inputs.summary-md }}
+        INPUT_REPORT_JSON: ${{ inputs.report-json }}
+        INPUT_MAX_FILES: ${{ inputs.max-files }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -uo pipefail
+        # Parse newline- or space-separated paths safely into an array without eval
+        ARGS=()
+        while IFS= read -r line; do
+          for token in $line; do
+            if [ -n "$token" ]; then
+              ARGS+=("$token")
+            fi
+          done
+        done <<< "$INPUT_PATHS"
+
+        if [ "${#ARGS[@]}" -eq 0 ]; then
+          echo "No paths provided to PolyInvoker Spatial Inspector" >&2
+          exit 1
+        fi
+
+        CMD=(npx -y "polyinvoker@${INPUT_VERSION}" validate "${ARGS[@]}" --profile "$INPUT_PROFILE" --max-files "$INPUT_MAX_FILES" --compact)
+        if [ -n "$INPUT_GLOB" ]; then
+          CMD+=(--glob "$INPUT_GLOB")
+        fi
+        if [ "$INPUT_STRICT" = "true" ]; then
+          CMD+=(--strict)
+        fi
+        if [ "$INPUT_DETECT_INTERSECTIONS" = "true" ]; then
+          CMD+=(--detect-intersections)
+        fi
+        if [ -n "$INPUT_AUTO_FOCUS_DIR" ]; then
+          CMD+=(--auto-focus-dir "$INPUT_AUTO_FOCUS_DIR")
+        fi
+        if [ -n "$INPUT_SUMMARY_MD" ]; then
+          CMD+=(--summary-md "$INPUT_SUMMARY_MD")
+        fi
+
+        set +e
+        "${CMD[@]}" > "$INPUT_REPORT_JSON"
+        RC=$?
+        set -e
+
+        if [ -n "$INPUT_SUMMARY_MD" ] && [ -f "$INPUT_SUMMARY_MD" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$INPUT_SUMMARY_MD" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        node -e '
+          const fs = require("fs");
+          const out = process.env.GITHUB_OUTPUT;
+          let passed = "false", strictPassed = "false", failedCount = "1";
+          try {
+            const rep = JSON.parse(fs.readFileSync(process.env.INPUT_REPORT_JSON, "utf8"));
+            passed = String(Boolean(rep.passed));
+            strictPassed = String(Boolean(rep.strict_passed));
+            if (typeof rep.failed_count === "number") {
+              failedCount = String(rep.failed_count);
+            } else {
+              const ok = process.env.INPUT_STRICT === "true" ? Boolean(rep.strict_passed) : Boolean(rep.passed);
+              failedCount = ok ? "0" : "1";
+            }
+          } catch (_) {}
+          fs.appendFileSync(out, `passed=${passed}\nstrict_passed=${strictPassed}\nfailed_count=${failedCount}\nreport_path=${process.env.INPUT_REPORT_JSON}\nsummary_path=${process.env.INPUT_SUMMARY_MD}\n`);
+        '
+
+        exit "$RC"

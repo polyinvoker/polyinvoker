@@ -4,6 +4,7 @@ pub mod serve;
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -353,10 +354,23 @@ enum Commands {
         inspection: InspectionArgs,
     },
 
-    /// Validate any mesh (.glb/.gltf/.obj) or Graph IR (.toml/.json) with tiered errors/warnings/hints and spatial focus bounds
+    /// Validate one or more meshes (.glb/.gltf/.obj), Graph IRs (.toml/.json), or directories with tiered errors/warnings/hints and spatial focus bounds
     Validate {
-        /// Path to mesh file (.glb/.gltf/.obj), Graph IR (.toml/.json), or '-' to read Graph IR from stdin
-        input: PathBuf,
+        /// Path(s) to mesh file(s), Graph IR file(s), directory/directories, or '-' to read Graph IR from stdin
+        #[arg(required = true, num_args = 1..)]
+        inputs: Vec<PathBuf>,
+
+        /// Optional glob filter when scanning directories (e.g. `*.glb`, `props/**/*.obj`)
+        #[arg(long, value_name = "PATTERN")]
+        glob: Option<String>,
+
+        /// Maximum number of assets to validate in directory/batch mode (capped at 10000)
+        #[arg(long, default_value_t = 512)]
+        max_files: usize,
+
+        /// Stop batch validation immediately after the first failing asset
+        #[arg(long)]
+        fail_fast: bool,
 
         /// Override top-level `[params]` entries when validating a Graph IR
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
@@ -370,9 +384,17 @@ enum Commands {
         #[arg(long)]
         blind_clay: bool,
 
-        /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (floating gap, intersection, or Z-fighting)
+        /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (single-file mode)
         #[arg(long, value_name = "PNG_PATH")]
         auto_focus: Option<PathBuf>,
+
+        /// Directory to save zoomed-in anomaly diagnostic PNGs for failing assets in batch mode
+        #[arg(long, value_name = "DIR")]
+        auto_focus_dir: Option<PathBuf>,
+
+        /// Write a GitHub-Flavored Markdown validation summary table to this path (great for `$GITHUB_STEP_SUMMARY`)
+        #[arg(long, value_name = "MD_PATH")]
+        summary_md: Option<PathBuf>,
 
         /// Treat warnings (floating parts, intersections, open boundaries, Z-fighting, flipped UVs) as validation failure (exit code 2)
         #[arg(long)]
@@ -855,6 +877,340 @@ pub(crate) fn verify_exported_mesh_roundtrip(
     })
 }
 
+#[derive(Serialize)]
+struct BatchValidationFileEntry {
+    path: String,
+    passed: bool,
+    strict_passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_focus_png: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    validation: Option<polyinvoker_inspect::ValidationReport>,
+}
+
+#[derive(Serialize)]
+struct BatchValidationReport {
+    passed: bool,
+    strict_passed: bool,
+    strict_mode: bool,
+    total_files: usize,
+    passed_count: usize,
+    strict_passed_count: usize,
+    failed_count: usize,
+    intersections_truncated_count: usize,
+    files: Vec<BatchValidationFileEntry>,
+}
+
+fn is_supported_validation_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "glb" | "gltf" | "obj" | "toml" | "json"
+            )
+        })
+}
+
+fn glob_match_pattern(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo: Vec<Vec<Option<bool>>> = vec![vec![None; t.len() + 1]; p.len() + 1];
+    fn dp(p: &[char], t: &[char], pi: usize, ti: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
+        if let Some(v) = memo[pi][ti] {
+            return v;
+        }
+        let res = if pi == p.len() {
+            ti == t.len()
+        } else if p[pi] == '*' {
+            let is_double = pi + 1 < p.len() && p[pi + 1] == '*';
+            if is_double {
+                let mut next_pi = pi + 2;
+                if next_pi < p.len() && p[next_pi] == '/' {
+                    next_pi += 1;
+                }
+                dp(p, t, next_pi, ti, memo) || (ti < t.len() && dp(p, t, pi, ti + 1, memo))
+            } else {
+                dp(p, t, pi + 1, ti, memo)
+                    || (ti < t.len() && t[ti] != '/' && dp(p, t, pi, ti + 1, memo))
+            }
+        } else if ti < t.len() && (p[pi] == '?' && t[ti] != '/' || p[pi] == t[ti]) {
+            dp(p, t, pi + 1, ti + 1, memo)
+        } else {
+            false
+        };
+        memo[pi][ti] = Some(res);
+        res
+    }
+    dp(&p, &t, 0, 0, &mut memo)
+}
+
+fn matches_optional_glob(path: &Path, root: Option<&Path>, glob: Option<&str>) -> bool {
+    let Some(pat) = glob else {
+        return true;
+    };
+    let norm_pat = pat.replace('\\', "/");
+    let rel = root
+        .and_then(|r| path.strip_prefix(r).ok())
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    if norm_pat.contains('/') {
+        glob_match_pattern(&norm_pat, &rel)
+    } else {
+        let base = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel.as_str());
+        glob_match_pattern(&norm_pat, base)
+    }
+}
+
+fn walk_validation_dir(
+    root: &Path,
+    dir: &Path,
+    glob: Option<&str>,
+    max_files: usize,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if depth > 32 || out.len() >= max_files {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory '{}'", dir.display()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("failed to iterate directory '{}'", dir.display()))?;
+    entries.sort_by_key(|e| e.path());
+
+    for entry in entries {
+        if out.len() >= max_files {
+            break;
+        }
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("failed to inspect entry '{}'", entry.path().display()))?;
+        // Never follow symlinks during recursive directory scans (prevents loops and sandbox escapes).
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') || matches!(name_s.as_ref(), "target" | "node_modules") {
+                continue;
+            }
+            walk_validation_dir(root, &path, glob, max_files, depth + 1, out)?;
+        } else if ft.is_file()
+            && is_supported_validation_path(&path)
+            && matches_optional_glob(&path, Some(root), glob)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn collect_validation_targets(
+    inputs: &[PathBuf],
+    glob: Option<&str>,
+    max_files: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for input in inputs {
+        if out.len() >= max_files {
+            break;
+        }
+        if input == Path::new("-") {
+            out.push(input.clone());
+            continue;
+        }
+        let meta = fs::symlink_metadata(input)
+            .with_context(|| format!("validation input '{}' not found", input.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to traverse symlink validation input '{}'",
+                input.display()
+            );
+        }
+        if meta.is_dir() {
+            walk_validation_dir(input, input, glob, max_files, 0, &mut out)?;
+        } else if matches_optional_glob(input, None, glob) {
+            out.push(input.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn sanitize_filename_stem(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() {
+        s.push_str("asset");
+    }
+    if s.len() > 64 {
+        s.truncate(64);
+    }
+    s
+}
+
+fn write_text_with_parents(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
+    }
+    fs::write(path, content).with_context(|| format!("failed to write '{}'", path.display()))
+}
+
+fn render_validation_focus_png(
+    geo: &Geometry,
+    out_path: &Path,
+    fb: polyinvoker_inspect::BoundsReport,
+) -> Result<()> {
+    let opts = RenderOptions {
+        size: 768,
+        color_mode: RenderColorMode::Clay,
+        view_preset: RenderViewPreset::Diagnostic,
+        outlines: true,
+        show_grid: true,
+        focus_bounds: Some(Aabb::new(
+            Vec3::from_array(fb.min),
+            Vec3::from_array(fb.max),
+        )),
+        focus_group: None,
+    };
+    render_quad_sheet_to_file(geo, out_path, &opts)
+        .with_context(|| format!("failed to render --auto-focus PNG '{}'", out_path.display()))
+}
+
+fn evaluate_single_validation_target(
+    input: &Path,
+    params: &[String],
+    node: Option<&str>,
+    blind_clay: bool,
+    inspection: &InspectionArgs,
+) -> Result<(Geometry, GeoReport)> {
+    if is_mesh_asset_path(input) {
+        let mut insp_opts = inspection.resolve_over(None)?;
+        insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+        let raw_geo = import_mesh_for_inspection(input, &insp_opts)
+            .with_context(|| format!("failed to import mesh '{}'", input.display()))?;
+        let geo = if blind_clay {
+            normalize_for_double_blind_clay(&raw_geo)?
+        } else {
+            raw_geo
+        };
+        let target_label = input
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported_mesh");
+        let report =
+            inspect_geometry_with_options(target_label, &geo, None, 0.0, false, &[], &insp_opts)?;
+        Ok((geo, report))
+    } else {
+        let mut ir = load_graph_ir(input)?;
+        let overrides = parse_param_overrides(params, &ir)?;
+        ir.set_params(&overrides)?;
+        let mut insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
+        insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
+        let engine = DagEngine::new();
+        let eval_out = if let Some(target_node) = node {
+            let assertions = match &ir.output {
+                Some(out) if out.target == target_node => out.assertions.as_slice(),
+                _ => &[],
+            };
+            engine.eval_node_with_inspection(&ir, target_node, assertions, &insp_opts)?
+        } else {
+            engine.eval_graph_with_inspection(&ir, &insp_opts)?
+        };
+        if blind_clay {
+            let b_geo = normalize_for_double_blind_clay(&eval_out.geometry)?;
+            let b_rep = inspect_geometry_with_options(
+                &eval_out.report.node,
+                &b_geo,
+                None,
+                eval_out.report.eval_time_ms,
+                eval_out.report.cache_hit,
+                &[],
+                &insp_opts,
+            )?;
+            Ok((b_geo, b_rep))
+        } else {
+            Ok(((*eval_out.geometry).clone(), eval_out.report))
+        }
+    }
+}
+
+fn md_escape_cell(raw: &str) -> String {
+    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn render_validation_markdown(entries: &[BatchValidationFileEntry], strict: bool) -> String {
+    let total = entries.len();
+    let ok_count = entries
+        .iter()
+        .filter(|e| if strict { e.strict_passed } else { e.passed })
+        .count();
+    let failed_count = total.saturating_sub(ok_count);
+    let mut out = String::new();
+    out.push_str("## PolyInvoker Spatial Inspector Report\n\n");
+    out.push_str(&format!(
+        "- **Mode**: `{}` | **Passed**: `{ok_count}/{total}` | **Failed**: `{failed_count}`\n\n",
+        if strict { "strict" } else { "standard" }
+    ));
+    out.push_str(
+        "| Status | Asset | Prims | Manifold | Watertight | Errors | Warnings | Top Issue |\n",
+    );
+    out.push_str("| :--- | :--- | ---: | :---: | :---: | ---: | ---: | :--- |\n");
+    for entry in entries {
+        let is_ok = if strict {
+            entry.strict_passed
+        } else {
+            entry.passed
+        };
+        let status = if is_ok { "PASS" } else { "FAIL" };
+        let path_cell = md_escape_cell(&entry.path);
+        if let Some(val) = &entry.validation {
+            let th = val.topology_health;
+            let top_issue = val
+                .errors
+                .first()
+                .or_else(|| val.warnings.first())
+                .or_else(|| val.hints.first())
+                .map(|iss| format!("`{}`: {}", iss.code, md_escape_cell(&iss.message)))
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "| {status} | `{path_cell}` | {} | {} | {} | {} | {} | {top_issue} |\n",
+                val.counts.primitives,
+                if th.is_manifold { "yes" } else { "no" },
+                if th.is_watertight { "yes" } else { "no" },
+                val.summary.error_count,
+                val.summary.warning_count,
+            ));
+        } else {
+            let err_msg = entry.error.as_deref().unwrap_or("validation failed");
+            out.push_str(&format!(
+                "| {status} | `{path_cell}` | - | - | - | 1 | 0 | {} |\n",
+                md_escape_cell(err_msg)
+            ));
+        }
+    }
+    out
+}
+
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
@@ -1166,100 +1522,182 @@ fn run() -> Result<ExitCode> {
         }
 
         Commands::Validate {
-            input,
+            inputs,
+            glob,
+            max_files,
+            fail_fast,
             params,
             node,
             blind_clay,
             auto_focus,
+            auto_focus_dir,
+            summary_md,
             strict,
             compact,
             inspection,
         } => {
-            let (geo, report) = if is_mesh_asset_path(&input) {
-                let mut insp_opts = inspection.resolve_over(None)?;
-                insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
-                let raw_geo = import_mesh_for_inspection(&input, &insp_opts)
-                    .with_context(|| format!("failed to import mesh '{}'", input.display()))?;
-                let geo = if blind_clay {
-                    normalize_for_double_blind_clay(&raw_geo)?
-                } else {
-                    raw_geo
-                };
-                let target_label = input
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("imported_mesh");
-                let report = inspect_geometry_with_options(
-                    target_label,
-                    &geo,
-                    None,
-                    0.0,
-                    false,
-                    &[],
-                    &insp_opts,
-                )?;
-                (geo, report)
-            } else {
-                let mut ir = load_graph_ir(&input)?;
-                let overrides = parse_param_overrides(&params, &ir)?;
-                ir.set_params(&overrides)?;
-                let mut insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
-                insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
-                let engine = DagEngine::new();
-                let eval_out = if let Some(target_node) = node {
-                    let assertions = match &ir.output {
-                        Some(out) if out.target == target_node => out.assertions.as_slice(),
-                        _ => &[],
-                    };
-                    engine.eval_node_with_inspection(&ir, &target_node, assertions, &insp_opts)?
-                } else {
-                    engine.eval_graph_with_inspection(&ir, &insp_opts)?
-                };
-                if blind_clay {
-                    let b_geo = normalize_for_double_blind_clay(&eval_out.geometry)?;
-                    let b_rep = inspect_geometry_with_options(
-                        &eval_out.report.node,
-                        &b_geo,
-                        None,
-                        eval_out.report.eval_time_ms,
-                        eval_out.report.cache_hit,
-                        &[],
-                        &insp_opts,
-                    )?;
-                    (b_geo, b_rep)
-                } else {
-                    ((*eval_out.geometry).clone(), eval_out.report)
-                }
-            };
+            let single_file_mode = inputs.len() == 1
+                && !inputs[0].is_dir()
+                && glob.is_none()
+                && auto_focus_dir.is_none();
 
-            let validation = build_validation_report(&report);
-            if let Some(af_path) = &auto_focus
-                && let Some(fb) = validation.primary_focus_bounds
-            {
-                let opts = RenderOptions {
-                    size: 768,
-                    color_mode: RenderColorMode::Clay,
-                    view_preset: RenderViewPreset::Diagnostic,
-                    outlines: true,
-                    show_grid: true,
-                    focus_bounds: Some(Aabb::new(
-                        Vec3::from_array(fb.min),
-                        Vec3::from_array(fb.max),
-                    )),
-                    focus_group: None,
+            if single_file_mode {
+                let input = &inputs[0];
+                let (geo, report) = evaluate_single_validation_target(
+                    input,
+                    &params,
+                    node.as_deref(),
+                    blind_clay,
+                    &inspection,
+                )?;
+
+                let validation = build_validation_report(&report);
+                if let Some(af_path) = &auto_focus
+                    && let Some(fb) = validation.primary_focus_bounds
+                {
+                    render_validation_focus_png(&geo, af_path, fb)?;
+                }
+                if let Some(md_path) = &summary_md {
+                    let md = render_validation_markdown(
+                        &[BatchValidationFileEntry {
+                            path: input.display().to_string(),
+                            passed: validation.passed,
+                            strict_passed: validation.strict_passed,
+                            error: None,
+                            auto_focus_png: auto_focus
+                                .as_ref()
+                                .filter(|p| p.exists())
+                                .map(|p| p.display().to_string()),
+                            validation: Some(validation.clone()),
+                        }],
+                        strict,
+                    );
+                    write_text_with_parents(md_path, &md)?;
+                }
+
+                print_json(&validation, compact)?;
+                let ok = if strict {
+                    validation.strict_passed
+                } else {
+                    validation.passed
                 };
-                render_quad_sheet_to_file(&geo, af_path, &opts).with_context(|| {
-                    format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                if !ok {
+                    return Ok(ExitCode::from(2));
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+
+            let capped_max = max_files.clamp(1, 10_000);
+            let files = collect_validation_targets(&inputs, glob.as_deref(), capped_max)?;
+            if files.is_empty() {
+                bail!("no supported 3D assets (.glb/.gltf/.obj/.toml/.json) matched inputs");
+            }
+            if let Some(dir) = &auto_focus_dir {
+                fs::create_dir_all(dir).with_context(|| {
+                    format!("failed to create --auto-focus-dir '{}'", dir.display())
                 })?;
             }
 
-            print_json(&validation, compact)?;
-            let ok = if strict {
-                validation.strict_passed
-            } else {
-                validation.passed
+            let mut entries = Vec::with_capacity(files.len());
+            let mut passed_count = 0usize;
+            let mut strict_passed_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut intersections_truncated_count = 0usize;
+
+            for (idx, file_path) in files.iter().enumerate() {
+                let eval_res = evaluate_single_validation_target(
+                    file_path,
+                    &params,
+                    node.as_deref(),
+                    blind_clay,
+                    &inspection,
+                );
+                let entry = match eval_res {
+                    Ok((geo, report)) => {
+                        let validation = build_validation_report(&report);
+                        if validation.topology_health.intersections_truncated {
+                            intersections_truncated_count += 1;
+                        }
+                        if validation.passed {
+                            passed_count += 1;
+                        }
+                        if validation.strict_passed {
+                            strict_passed_count += 1;
+                        }
+                        let file_ok = if strict {
+                            validation.strict_passed
+                        } else {
+                            validation.passed
+                        };
+                        if !file_ok {
+                            failed_count += 1;
+                        }
+                        let mut af_written = None;
+                        if !file_ok
+                            && let Some(dir) = &auto_focus_dir
+                            && let Some(fb) = validation.primary_focus_bounds
+                        {
+                            let stem = sanitize_filename_stem(
+                                file_path
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("asset"),
+                            );
+                            let out_png = dir.join(format!("{stem}_{idx:03}_focus.png"));
+                            if render_validation_focus_png(&geo, &out_png, fb).is_ok() {
+                                af_written = Some(out_png.display().to_string());
+                            }
+                        }
+                        BatchValidationFileEntry {
+                            path: file_path.display().to_string(),
+                            passed: validation.passed,
+                            strict_passed: validation.strict_passed,
+                            error: None,
+                            auto_focus_png: af_written,
+                            validation: Some(validation),
+                        }
+                    }
+                    Err(err) => {
+                        failed_count += 1;
+                        BatchValidationFileEntry {
+                            path: file_path.display().to_string(),
+                            passed: false,
+                            strict_passed: false,
+                            error: Some(format!("{err:#}")),
+                            auto_focus_png: None,
+                            validation: None,
+                        }
+                    }
+                };
+                let failed_now = if strict {
+                    !entry.strict_passed
+                } else {
+                    !entry.passed
+                };
+                entries.push(entry);
+                if fail_fast && failed_now {
+                    break;
+                }
+            }
+
+            if let Some(md_path) = &summary_md {
+                let md = render_validation_markdown(&entries, strict);
+                write_text_with_parents(md_path, &md)?;
+            }
+
+            let batch = BatchValidationReport {
+                passed: passed_count == entries.len(),
+                strict_passed: strict_passed_count == entries.len(),
+                strict_mode: strict,
+                total_files: entries.len(),
+                passed_count,
+                strict_passed_count,
+                failed_count,
+                intersections_truncated_count,
+                files: entries,
             };
-            if !ok {
+            print_json(&batch, compact)?;
+            if failed_count > 0 {
                 return Ok(ExitCode::from(2));
             }
             Ok(ExitCode::SUCCESS)

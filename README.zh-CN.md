@@ -116,9 +116,12 @@ PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（
 # 内置交互式 WebGL2 示例：fractured_pillar（默认）、clay_chronometer、smart_mask_shrine、rope_bridge、stone_archway、stylized_tree
 npx -y polyinvoker serve --demo --open
 npx -y polyinvoker serve --demo clay_chronometer --open
+
+# 独立 Spatial Inspector：一键批量体检任意外部 .glb/.gltf/.obj 或目录并输出 Markdown 质检表
+npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-intersections --strict --summary-md qa.md
 ```
 
-也可以直接用 `npx -y polyinvoker mcp --root .` 将带沙箱的有状态 MCP 服务器接入 **Cursor**、**Claude Code** 或 **Antigravity**。预编译二进制同步发布于 [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases)。
+详见 [docs/spatial-inspector.md](docs/spatial-inspector.md)（含可复用 GitHub Action `action.yml` 跨工具 CI 门禁）与 [sdk/python/README.md](sdk/python/README.md)（零依赖 Python Graph Builder SDK）。也可以直接用 `npx -y polyinvoker mcp --root .` 将带沙箱的有状态 MCP 服务器接入 **Cursor**、**Claude Code** 或 **Antigravity**。预编译二进制同步发布于 [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases)。
 
 ### 从源码编译（Rust >= 1.90）
 

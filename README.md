@@ -116,9 +116,12 @@ Export any recipe or multi-variant scene pack with `--target web | godot | unity
 # Built-in interactive WebGL2 demos: fractured_pillar (default), clay_chronometer, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree
 npx -y polyinvoker serve --demo --open
 npx -y polyinvoker serve --demo clay_chronometer --open
+
+# Standalone Spatial Inspector: validate any external .glb/.gltf/.obj or asset folder in CI
+npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-intersections --strict --summary-md qa.md
 ```
 
-Or connect the sandboxed MCP server directly into **Cursor**, **Claude Code**, or **Antigravity** via `npx -y polyinvoker mcp --root .`. Prebuilt native binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases).
+See [docs/spatial-inspector.md](docs/spatial-inspector.md) for the reusable GitHub Action (`action.yml`) and cross-tool QA workflow, or [sdk/python/README.md](sdk/python/README.md) for the zero-dependency Python Graph Builder SDK. Or connect the sandboxed MCP server directly into **Cursor**, **Claude Code**, or **Antigravity** via `npx -y polyinvoker mcp --root .`. Prebuilt native binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases).
 
 ### Build from Source (Rust >= 1.90)
 

@@ -293,6 +293,25 @@ jobs:
             echo "Publishing ${pkg}@${VER}..."
             (cd "dist/npm/platforms/${plat}" && npm publish --access public --provenance)
           done
+          echo "Waiting for all 5 platform packages to become visible on npm before publishing wrapper..."
+          for attempt in $(seq 1 24); do
+            missing=0
+            for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+              if ! npm view "@polyinvoker/cli-${plat}@${VER}" version >/dev/null 2>&1; then
+                missing=$((missing + 1))
+              fi
+            done
+            if [ "$missing" -eq 0 ]; then
+              echo "All 5 platform packages visible on npm (attempt ${attempt})."
+              break
+            fi
+            if [ "$attempt" -eq 24 ]; then
+              echo "Warning: ${missing} platform package(s) still propagating after 240s; proceeding with wrapper publish."
+            else
+              echo "Waiting 10s for ${missing} platform package(s) to index (attempt ${attempt}/24)..."
+              sleep 10
+            fi
+          done
           if npm view "polyinvoker@${VER}" version >/dev/null 2>&1; then
             echo "Skipping polyinvoker@${VER} (already published)"
           else

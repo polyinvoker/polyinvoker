@@ -1784,5 +1784,81 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
     );
     assert_eq!(micro_insp_json["topology_health"]["is_manifold"], true);
 
+    // M1 Batch Validate: directory scan with `--glob`, `--summary-md`, `--auto-focus-dir`, and `--fail-fast`
+    let batch_dir = tmp_dir.join("batch_assets");
+    let sub_dir = batch_dir.join("nested");
+    let hidden_dir = batch_dir.join(".hidden");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::create_dir_all(&hidden_dir).unwrap();
+    fs::copy(&micro_glb, batch_dir.join("clean_box.glb")).unwrap();
+    // Write a floating/intersecting TOML and a broken flipped-face OBJ
+    let broken_obj = sub_dir.join("broken_tet.obj");
+    fs::write(
+        &broken_obj,
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\nf 1 4 3\nf 2 3 4\n",
+    )
+    .unwrap();
+    // Hidden directory file must be ignored during recursive walk
+    fs::write(hidden_dir.join("ignored.obj"), "not valid obj").unwrap();
+
+    let md_path = tmp_dir.join("summary.md");
+    let af_dir = tmp_dir.join("focus_pngs");
+    let batch_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            batch_dir.to_str().unwrap(),
+            "--profile",
+            "auto",
+            "--detect-intersections",
+            "--strict",
+            "--summary-md",
+            md_path.to_str().unwrap(),
+            "--auto-focus-dir",
+            af_dir.to_str().unwrap(),
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(batch_out.status.code(), Some(2));
+    let batch_json: serde_json::Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(batch_json["total_files"], 2);
+    assert_eq!(batch_json["passed_count"], 1);
+    assert_eq!(batch_json["strict_passed_count"], 1);
+    assert_eq!(batch_json["failed_count"], 1);
+    assert!(md_path.is_file());
+    let md_text = fs::read_to_string(&md_path).unwrap();
+    assert!(md_text.contains("| PASS |"));
+    assert!(md_text.contains("| FAIL |"));
+    assert!(md_text.contains("non_manifold_edges"));
+    let af_entries: Vec<_> = fs::read_dir(&af_dir).unwrap().collect();
+    assert_eq!(
+        af_entries.len(),
+        1,
+        "expected 1 anomaly auto-focus PNG for failing asset"
+    );
+
+    // `--glob "*.glb"` matches only the clean GLB and exits 0!
+    let glob_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "validate",
+            batch_dir.to_str().unwrap(),
+            "--glob",
+            "*.glb",
+            "--profile",
+            "auto",
+            "--strict",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        glob_out.status.success(),
+        "glob *.glb batch validate failed: {}",
+        String::from_utf8_lossy(&glob_out.stderr)
+    );
+    let glob_json: serde_json::Value = serde_json::from_slice(&glob_out.stdout).unwrap();
+    assert_eq!(glob_json["total_files"], 1);
+    assert_eq!(glob_json["strict_passed"], true);
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }
