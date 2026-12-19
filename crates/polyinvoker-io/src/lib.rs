@@ -26,8 +26,8 @@ pub use crate::glb_import::{
     import_glb_file_with_options,
 };
 pub use crate::obj::{
-    import_obj_file, import_obj_file_with_weld, import_obj_str, import_obj_str_with_weld,
-    to_obj_string, try_to_obj_string,
+    import_obj_file, import_obj_file_auto_weld, import_obj_file_with_weld, import_obj_str,
+    import_obj_str_with_auto_weld, import_obj_str_with_weld, to_obj_string, try_to_obj_string,
 };
 pub use crate::pack::{
     PackedAssetEntry, ScenePlacement, SharedPackStats, compile_shared_scene_glb,
@@ -57,6 +57,29 @@ pub fn import_mesh_file_with_weld(
     match ext.as_str() {
         "glb" | "gltf" => import_glb_file(p, weld_distance),
         "obj" => import_obj_file_with_weld(p, weld_distance),
+        _ => Err(IoError::UnsupportedFormat(p.to_path_buf())),
+    }
+}
+
+/// Imports a mesh file (`.glb`, `.gltf`, or `.obj`) from `path` into a [`Geometry`],
+/// deriving seam-welding tolerance from the raw vertex AABB diagonal before welding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_mesh_file_auto_weld(path: impl AsRef<Path>) -> Result<Geometry, IoError> {
+    let p = path.as_ref();
+    let ext = p
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "glb" | "gltf" => import_glb_file_with_options(
+            p,
+            &GlbImportOptions {
+                auto_weld: true,
+                ..Default::default()
+            },
+        ),
+        "obj" => import_obj_file_auto_weld(p),
         _ => Err(IoError::UnsupportedFormat(p.to_path_buf())),
     }
 }

@@ -811,4 +811,31 @@ asset_class = "prop"
     assert!(out2.report.report_cache_hit);
     assert_eq!(out1.report.content_hash, out2.report.content_hash);
     assert!(out2.geometry.gltf_extras_json().is_some());
+
+    // Regression R-L1: invalid SubgraphDef.inspection must fail on parse (inline & external)!
+    let bad_inline_sg = r#"
+[subgraphs.bad]
+[subgraphs.bad.inspection]
+contact_tolerance = -1.0
+[subgraphs.bad.nodes.b]
+op = "box"
+[subgraphs.bad.output]
+target = "b"
+[nodes.inst]
+op = "subgraph"
+subgraph = "bad"
+[output]
+target = "inst"
+"#;
+    assert!(GraphIr::from_toml_str(bad_inline_sg).is_err());
+
+    let bad_ext_sg = r#"
+[inspection]
+ground_tolerance = -0.5
+[nodes.b]
+op = "box"
+[output]
+target = "b"
+"#;
+    assert!(polyinvoker_dag::SubgraphDef::parse_auto(bad_ext_sg).is_err());
 }

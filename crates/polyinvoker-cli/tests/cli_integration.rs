@@ -1627,7 +1627,108 @@ assertions = ["attrib.wear.mean >= 0.4", "bbox.size.x <= 0.3"]
         "stale checkpoint survived eval_graph reload!"
     );
 
+    // Regression R-M4: validate_asset accepts inline `graph`, and null inspection fields inherit TOML defaults!
+    let va_inline = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {
+                "name": "validate_asset",
+                "arguments": {
+                    "graph": attrib_recipe,
+                    "inspection_profile": null,
+                    "detect_intersections": null
+                }
+            }
+        }),
+    );
+    assert_eq!(va_inline["result"]["isError"], false, "{va_inline}");
+    let va_inline_json: serde_json::Value =
+        serde_json::from_str(va_inline["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(va_inline_json["inspection"]["profile"], "mechanical");
+
+    // Regression R-L3: eval_graph failing on invalid render_path must NOT overwrite session or wipe checkpoints!
+    let _cp2 = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+            "params": { "name": "patch_node", "arguments": { "action": "checkpoint", "checkpoint": "keep_me" } }
+        }),
+    );
+    let eval_bad_render = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+            "params": {
+                "name": "eval_graph",
+                "arguments": {
+                    "graph": "[nodes.z]\nop = \"box\"\n",
+                    "render_path": "rs.png",
+                    "overwrite": false
+                }
+            }
+        }),
+    );
+    assert_eq!(eval_bad_render["result"]["isError"], true);
+    let restore_kept = call(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+            "params": { "name": "patch_node", "arguments": { "action": "restore", "checkpoint": "keep_me" } }
+        }),
+    );
+    assert_eq!(
+        restore_kept["result"]["isError"], false,
+        "failed eval_graph wiped session checkpoint!"
+    );
+
     drop(stdin);
     assert!(child.wait().unwrap().success());
+
+    // Regression R-C2: `polyi validate` on unwelded OBJ with a flipped face returns exit code 2 (`non_manifold_edges`).
+    let bad_obj = sandbox_dir.join("bad_flipped.obj");
+    fs::write(
+        &bad_obj,
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\nf 1 2 4\nf 1 4 3\nf 2 3 4\n",
+    )
+    .unwrap();
+    let val_bad = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args(["validate", bad_obj.to_str().unwrap(), "--compact"])
+        .output()
+        .unwrap();
+    assert_eq!(val_bad.status.code(), Some(2));
+    let val_bad_json: serde_json::Value = serde_json::from_slice(&val_bad.stdout).unwrap();
+    assert!(
+        val_bad_json["topology_health"]["non_manifold_edges"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+
+    // Regression R-H1: Mixed polygon + packed-instance open foliage recipe passes `--verify-export`!
+    let tree_recipe = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/threejs/courtyard/recipes/courtyard_tree.toml");
+    let tree_glb = tmp_dir.join("courtyard_tree.glb");
+    let tree_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "eval",
+            tree_recipe.to_str().unwrap(),
+            "--out",
+            tree_glb.to_str().unwrap(),
+            "--verify-export",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        tree_out.status.success(),
+        "courtyard_tree --verify-export failed: {}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+
     let _ = fs::remove_dir_all(&tmp_dir);
 }

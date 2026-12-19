@@ -834,6 +834,9 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
     let step_eps = (diag * 1e-6).clamp(1e-7, 1e-5);
     let origin = PVec::new(point.x, point.y, point.z);
 
+    let mut inside_votes = 0u8;
+    let mut valid_votes = 0u8;
+
     'next_dir: for dir in dirs {
         let mut t_acc = 0.0f32;
         let mut hits = 0usize;
@@ -841,21 +844,57 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
             let start = origin + PVec::new(dir.x, dir.y, dir.z) * t_acc;
             let ray = Ray::new(start, PVec::new(dir.x, dir.y, dir.z));
             let Some(hit) = tm.cast_local_ray_and_get_normal(&ray, max_dist - t_acc, false) else {
-                return hits % 2 == 1;
+                valid_votes += 1;
+                if hits % 2 == 1 {
+                    inside_votes += 1;
+                }
+                continue 'next_dir;
             };
             let n_hit = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
             if dir.dot(n_hit).abs() < 1e-3 {
-                // Grazing hit near silhouette/edge: retry with a different irrational ray direction.
+                // Grazing hit near silhouette/edge: skip this ray direction.
                 continue 'next_dir;
             }
             hits += 1;
             t_acc += hit.time_of_impact + step_eps;
             if t_acc >= max_dist {
-                return hits % 2 == 1;
+                valid_votes += 1;
+                if hits % 2 == 1 {
+                    inside_votes += 1;
+                }
+                continue 'next_dir;
             }
         }
     }
-    false
+    valid_votes > 0 && inside_votes * 2 > valid_votes
+}
+
+fn clip_segment_to_aabb(p0: Vec3, p1: Vec3, aabb: &Aabb) -> Option<(f32, f32)> {
+    let d = p1 - p0;
+    let bmin = aabb.min_vec();
+    let bmax = aabb.max_vec();
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    for axis in 0..3 {
+        if d[axis].abs() <= 1e-12 {
+            if p0[axis] < bmin[axis] - 1e-5 || p0[axis] > bmax[axis] + 1e-5 {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d[axis];
+            let mut ta = (bmin[axis] - p0[axis]) * inv;
+            let mut tb = (bmax[axis] - p0[axis]) * inv;
+            if ta > tb {
+                std::mem::swap(&mut ta, &mut tb);
+            }
+            t0 = t0.max(ta);
+            t1 = t1.min(tb);
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((t0, t1))
 }
 
 fn aabb_contains(outer: &Aabb, inner: &Aabb, eps: f32) -> bool {
@@ -923,27 +962,24 @@ fn detect_component_intersections(
                     if !segment_overlaps_aabb(p0, p1, &ov_aabb) {
                         continue;
                     }
-                    // Coplanar-slab overlap fallback: when two overlapping closed solids share flush
-                    // boundary planes (e.g. identical Z range), an edge spanning between those planes
-                    // may hit no transverse face yet have its midpoint strictly inside `dst`.
-                    if dst_closed {
-                        let mid = (p0 + p1) * 0.5;
-                        if ov_aabb.contains(mid) {
-                            let proj =
-                                dst.project_local_point(PVec::new(mid.x, mid.y, mid.z), false);
-                            let d_mid =
-                                mid.distance(Vec3::new(proj.point.x, proj.point.y, proj.point.z));
-                            if d_mid > surface_eps
-                                && is_point_inside_closed_trimesh(dst, mid, dst_diag)
-                            {
-                                hit_count += 1;
-                                hit_min = hit_min.min(mid);
-                                hit_max = hit_max.max(mid);
-                                if hit_count >= 16 {
-                                    return;
-                                }
-                                continue;
+                    // Coplanar-slab overlap fallback: clip edge to `ov_aabb` and test the clipped midpoint
+                    // so asymmetric longitudinal edges crossing flush boundary planes are still caught.
+                    if dst_closed
+                        && let Some((t_enter, t_exit)) = clip_segment_to_aabb(p0, p1, &ov_aabb)
+                    {
+                        let mid = p0 + (p1 - p0) * ((t_enter + t_exit) * 0.5);
+                        let proj = dst.project_local_point(PVec::new(mid.x, mid.y, mid.z), false);
+                        let d_mid =
+                            mid.distance(Vec3::new(proj.point.x, proj.point.y, proj.point.z));
+                        if d_mid > surface_eps && is_point_inside_closed_trimesh(dst, mid, dst_diag)
+                        {
+                            hit_count += 1;
+                            hit_min = hit_min.min(mid);
+                            hit_max = hit_max.max(mid);
+                            if hit_count >= 16 {
+                                return;
                             }
+                            continue;
                         }
                     }
                     let d = p1 - p0;
@@ -1051,7 +1087,25 @@ fn detect_component_intersections(
             probe_edges(&comps[i], tm_j, comps[j].is_closed, diag_j);
             probe_edges(&comps[j], tm_i, comps[i].is_closed, diag_i);
 
-            // Containment fallback: a closed solid completely nested inside another closed solid produces 0 edge hits.
+            // Containment & symmetric cross-joint fallback (`+`-joints / `T`-joints / enclosed solids):
+            // 1. Check whether `ov_aabb` centroid lies strictly inside BOTH closed solids.
+            if hit_count == 0 && comps[i].is_closed && comps[j].is_closed {
+                let c_ov = (ov_min + ov_max) * 0.5;
+                let p_i = tm_i.project_local_point(PVec::new(c_ov.x, c_ov.y, c_ov.z), false);
+                let p_j = tm_j.project_local_point(PVec::new(c_ov.x, c_ov.y, c_ov.z), false);
+                let d_i = c_ov.distance(Vec3::new(p_i.point.x, p_i.point.y, p_i.point.z));
+                let d_j = c_ov.distance(Vec3::new(p_j.point.x, p_j.point.y, p_j.point.z));
+                if d_i > surface_eps
+                    && d_j > surface_eps
+                    && is_point_inside_closed_trimesh(tm_i, c_ov, diag_i)
+                    && is_point_inside_closed_trimesh(tm_j, c_ov, diag_j)
+                {
+                    hit_count = 1;
+                    hit_min = ov_min;
+                    hit_max = ov_max;
+                }
+            }
+            // 2. Containment fallback: a closed solid completely nested inside another closed solid produces 0 edge hits.
             if hit_count == 0 {
                 let check_contained = |outer: &CompGeometry,
                                        outer_tm: &TriMesh,
@@ -1157,14 +1211,22 @@ fn detect_floating_and_intersections(
                 let l2 = pt_local_idx[pts[k + 1] as usize];
                 if l0 != l1 && l1 != l2 && l2 != l0 {
                     comp_tris[cid].push([l0, l1, l2]);
+                    if run_intersections {
+                        for (u, v) in [(l0, l1), (l1, l2), (l2, l0)] {
+                            let key = if u < v { (u, v) } else { (v, u) };
+                            comp_edge_sets[cid].insert(key);
+                        }
+                    }
                 }
             }
-            for i in 0..pts.len() {
-                let u = pt_local_idx[pts[i] as usize];
-                let v = pt_local_idx[pts[(i + 1) % pts.len()] as usize];
-                if u != v {
-                    let key = if u < v { (u, v) } else { (v, u) };
-                    comp_edge_sets[cid].insert(key);
+            if !run_intersections {
+                for i in 0..pts.len() {
+                    let u = pt_local_idx[pts[i] as usize];
+                    let v = pt_local_idx[pts[(i + 1) % pts.len()] as usize];
+                    if u != v {
+                        let key = if u < v { (u, v) } else { (v, u) };
+                        comp_edge_sets[cid].insert(key);
+                    }
                 }
             }
         }
@@ -1182,15 +1244,31 @@ fn detect_floating_and_intersections(
         let is_closed = if tris.is_empty() {
             false
         } else {
-            let mut ec: HashMap<(u32, u32), u8> = HashMap::with_capacity(tris.len() * 2);
+            let mut ec: HashMap<(u32, u32), (u8, u8)> = HashMap::with_capacity(tris.len() * 2);
+            let mut signed_vol6 = 0.0f64;
+            let origin = pts[tris[0][0] as usize].as_dvec3();
             for &[a, b, c] in &tris {
+                let pa = pts[a as usize].as_dvec3() - origin;
+                let pb = pts[b as usize].as_dvec3() - origin;
+                let pc = pts[c as usize].as_dvec3() - origin;
+                signed_vol6 += pa.dot(pb.cross(pc));
                 for (u, v) in [(a, b), (b, c), (c, a)] {
-                    let key = if u < v { (u, v) } else { (v, u) };
-                    let cnt = ec.entry(key).or_insert(0);
-                    *cnt = cnt.saturating_add(1);
+                    let (key, fwd) = if u < v {
+                        ((u, v), true)
+                    } else {
+                        ((v, u), false)
+                    };
+                    let entry = ec.entry(key).or_insert((0, 0));
+                    if fwd {
+                        entry.0 = entry.0.saturating_add(1);
+                    } else {
+                        entry.1 = entry.1.saturating_add(1);
+                    }
                 }
             }
-            !ec.is_empty() && ec.values().all(|&c| c == 2)
+            !ec.is_empty()
+                && ec.values().all(|&(f, r)| f == 1 && r == 1)
+                && signed_vol6.abs() > 1e-17
         };
         let trimesh = if !tris.is_empty() {
             let pverts: Vec<PVec> = pts.iter().map(|p| PVec::new(p.x, p.y, p.z)).collect();
@@ -2922,7 +3000,11 @@ pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
     };
     let passed = errors.is_empty();
     let strict_passed = errors.is_empty() && warnings.is_empty();
-    let primary_focus_bounds = report.primary_focus_bounds();
+    let primary_focus_bounds = errors
+        .iter()
+        .find_map(|i| i.suggested_focus_bounds)
+        .or_else(|| warnings.iter().find_map(|i| i.suggested_focus_bounds))
+        .or_else(|| hints.iter().find_map(|i| i.suggested_focus_bounds));
 
     ValidationReport {
         passed,
@@ -4578,5 +4660,85 @@ mod tests {
                 .any(|w| w.code == "component_intersection")
         );
         assert!(val.primary_focus_bounds.is_some());
+
+        // 4. Regression R-H2: Equal-height `+`-joint crossing beams are detected!
+        let cross_beams = merge_two(
+            box_mesh(Vec3::new(-1.0, 0.0, -0.1), Vec3::new(1.0, 0.1, 0.1)),
+            box_mesh(Vec3::new(-0.1, 0.0, -1.0), Vec3::new(0.1, 0.1, 1.0)),
+        );
+        let rep_cross = inspect_geometry_with_options(
+            "cross_beams",
+            &cross_beams,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep_cross.topology_health.intersecting_pairs, 1);
+
+        // 5. Regression R-M3: Zero-volume double-sided triangle card near a separate small box => 0 intersections!
+        let double_card = (
+            vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 1.0),
+            ],
+            vec![vec![0u32, 1, 2], vec![0u32, 2, 1]],
+        );
+        let card_and_box = merge_two(
+            double_card,
+            box_mesh(Vec3::new(0.2, 0.2, 0.05), Vec3::new(0.3, 0.3, 0.12)),
+        );
+        let rep_card = inspect_geometry_with_options(
+            "card_and_box",
+            &card_and_box,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_card.topology_health.intersecting_pairs, 0,
+            "{:?}",
+            rep_card.intersecting_pairs
+        );
+
+        // 6. Regression R-L2: Warning focus bounds preempt Hint focus bounds in build_validation_report!
+        let mut mixed_rep = rep_ov.clone();
+        let hint_fb = BoundsReport {
+            min: [9.0, 9.0, 9.0],
+            max: [10.0, 10.0, 10.0],
+            size: [1.0, 1.0, 1.0],
+            centroid: [9.5, 9.5, 9.5],
+        };
+        let warn_fb = BoundsReport {
+            min: [1.0, 1.0, 1.0],
+            max: [2.0, 2.0, 2.0],
+            size: [1.0, 1.0, 1.0],
+            centroid: [1.5, 1.5, 1.5],
+        };
+        mixed_rep.floating_details.clear();
+        mixed_rep.intersecting_pairs.clear();
+        mixed_rep.topology_focus_bounds = None;
+        mixed_rep.craft_hints = vec![
+            CraftHint {
+                code: "micro_floating_gap".into(),
+                message: "hint".into(),
+                suggestion: "fix".into(),
+                focus_bounds: Some(hint_fb),
+            },
+            CraftHint {
+                code: "coplanar_overlapping_faces".into(),
+                message: "warn".into(),
+                suggestion: "fix".into(),
+                focus_bounds: Some(warn_fb),
+            },
+        ];
+        let mixed_val = build_validation_report(&mixed_rep);
+        assert_eq!(mixed_val.primary_focus_bounds, Some(warn_fb));
     }
 }

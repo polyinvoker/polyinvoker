@@ -51,9 +51,8 @@ struct ReportCacheEntry {
     last_used_seq: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct ExtrasMemoEntry {
-    geo: Arc<Geometry>,
     content_hash: ContentHash,
     last_used_seq: u64,
 }
@@ -713,47 +712,46 @@ impl DagEngine {
             hasher.update(extras_json.as_bytes());
             let memo_key = hasher.finalize();
 
-            let hit = {
+            let cached_hash = {
                 let mut guard = self.lock_cache();
                 guard.next_seq = guard.next_seq.saturating_add(1);
                 let seq = guard.next_seq;
                 guard.extras_memo.get_mut(&memo_key).map(|entry| {
                     entry.last_used_seq = seq;
-                    (Arc::clone(&entry.geo), entry.content_hash)
+                    entry.content_hash
                 })
             };
-            if let Some(pair) = hit {
-                pair
+            // `Geometry` is CoW `Arc`-backed, so cloning the handle + attaching detail extras
+            // is O(1) without pinning full evicted mesh buffers inside `extras_memo`.
+            let mut g = (**base_target_geo).clone();
+            g.set_gltf_extras_json(extras_json);
+            let full_hash = if let Some(h) = cached_hash {
+                h
             } else {
-                let mut g = (**base_target_geo).clone();
-                g.set_gltf_extras_json(extras_json);
-                let full_hash = g.content_hash();
-                let arc_g = Arc::new(g);
+                let h = g.content_hash();
+                let mut guard = self.lock_cache();
+                guard.next_seq = guard.next_seq.saturating_add(1);
+                let seq = guard.next_seq;
+                if !guard.extras_memo.contains_key(&memo_key)
+                    && guard.extras_memo.len() >= MAX_EXTRAS_MEMO_ENTRIES
+                    && let Some(&oldest_key) = guard
+                        .extras_memo
+                        .iter()
+                        .min_by_key(|(_, e)| e.last_used_seq)
+                        .map(|(k, _)| k)
                 {
-                    let mut guard = self.lock_cache();
-                    guard.next_seq = guard.next_seq.saturating_add(1);
-                    let seq = guard.next_seq;
-                    if !guard.extras_memo.contains_key(&memo_key)
-                        && guard.extras_memo.len() >= MAX_EXTRAS_MEMO_ENTRIES
-                        && let Some(&oldest_key) = guard
-                            .extras_memo
-                            .iter()
-                            .min_by_key(|(_, e)| e.last_used_seq)
-                            .map(|(k, _)| k)
-                    {
-                        guard.extras_memo.remove(&oldest_key);
-                    }
-                    guard.extras_memo.insert(
-                        memo_key,
-                        ExtrasMemoEntry {
-                            geo: Arc::clone(&arc_g),
-                            content_hash: full_hash,
-                            last_used_seq: seq,
-                        },
-                    );
+                    guard.extras_memo.remove(&oldest_key);
                 }
-                (arc_g, full_hash)
-            }
+                guard.extras_memo.insert(
+                    memo_key,
+                    ExtrasMemoEntry {
+                        content_hash: h,
+                        last_used_seq: seq,
+                    },
+                );
+                h
+            };
+            (Arc::new(g), full_hash)
         } else {
             (Arc::clone(base_target_geo), base_hash)
         };

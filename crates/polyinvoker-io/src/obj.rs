@@ -515,9 +515,23 @@ pub fn import_obj_str(src: &str) -> Result<Geometry, IoError> {
     import_obj_str_with_weld(src, 1e-5)
 }
 
+/// Parses a Wavefront `.obj` string into a [`Geometry`], deriving seam-welding tolerance
+/// from the raw vertex bounding-box diagonal (`(diag * 2.5e-6).clamp(1e-7, 1e-5)`).
+pub fn import_obj_str_with_auto_weld(src: &str) -> Result<Geometry, IoError> {
+    import_obj_str_impl(src, 0.0, true)
+}
+
 /// Parses a Wavefront `.obj` string into a [`Geometry`], supporting triangles, quads, arbitrary n-gons,
 /// polylines (`l`), `v/vt/vn` / `v//vn` / `v/vt`, negative relative indices (`-1`), `usemtl`, and `o`/`g`.
 pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometry, IoError> {
+    import_obj_str_impl(src, weld_distance, false)
+}
+
+fn import_obj_str_impl(
+    src: &str,
+    weld_distance: f32,
+    auto_weld: bool,
+) -> Result<Geometry, IoError> {
     use std::collections::HashMap;
 
     let mut raw_positions: Vec<Vec3> = Vec::new();
@@ -724,14 +738,39 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
     }
 
     // Optional spatial-grid vertex welding (preserves per-corner Vertex @uv and @N!)
-    let mut final_positions = if weld_distance > 0.0 && !raw_positions.is_empty() {
+    let effective_weld = if auto_weld && !raw_positions.is_empty() {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &p in &raw_positions {
+            if p.is_finite() {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+        }
+        let diag = if lo.is_finite() && hi.is_finite() {
+            (hi - lo).length()
+        } else {
+            0.0
+        };
+        if diag.is_finite() && diag > 0.0 {
+            (diag * 2.5e-6).clamp(1e-7, 1e-5)
+        } else {
+            1e-7
+        }
+    } else {
+        weld_distance
+    };
+
+    let mut point_was_welded: Vec<bool> = Vec::new();
+    let mut final_positions = if effective_weld > 0.0 && !raw_positions.is_empty() {
         const CELL_LO: f64 = -1.0e15;
         const CELL_HI: f64 = 1.0e15;
-        let tol_d = weld_distance.max(0.0) as f64;
+        let tol_d = effective_weld.max(0.0) as f64;
         let inv = 1.0 / tol_d.max(1e-12);
         let mut cell_map: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
         let mut welded_pos: Vec<Vec3> = Vec::with_capacity(raw_positions.len());
         let mut remap: Vec<u32> = Vec::with_capacity(raw_positions.len());
+        point_was_welded.reserve(raw_positions.len());
         let tol_sq = tol_d * tol_d;
 
         for &p in &raw_positions {
@@ -749,6 +788,7 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
             {
                 let id = welded_pos.len() as u32;
                 welded_pos.push(p);
+                point_was_welded.push(false);
                 remap.push(id);
                 continue;
             }
@@ -776,10 +816,12 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
                 }
             }
             if let Some(existing) = found {
+                point_was_welded[existing as usize] = true;
                 remap.push(existing);
             } else {
                 let id = welded_pos.len() as u32;
                 welded_pos.push(p);
+                point_was_welded.push(false);
                 cell_map.entry((cx, cy, cz)).or_default().push(id);
                 remap.push(id);
             }
@@ -856,12 +898,13 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
     }
 
     // Split any non-manifold edges or pinch vertices introduced when distinct shells kiss under welding.
-    if weld_distance > 0.0 && !clean_kinds.is_empty() {
+    if effective_weld > 0.0 && !clean_kinds.is_empty() && !point_was_welded.is_empty() {
         crate::weld::resolve_non_manifold_polygons(
             &mut final_positions,
             &mut clean_v2p,
             &clean_offsets,
             &clean_kinds,
+            &point_was_welded,
             2_000_000,
         )?;
     }
@@ -903,6 +946,27 @@ pub fn import_obj_str_with_weld(src: &str, weld_distance: f32) -> Result<Geometr
 /// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`] with default `1e-5` m welding.
 pub fn import_obj_file(path: impl AsRef<std::path::Path>) -> Result<Geometry, IoError> {
     import_obj_file_with_weld(path, 1e-5)
+}
+
+/// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`] with adaptive AABB-scaled welding.
+pub fn import_obj_file_auto_weld(path: impl AsRef<std::path::Path>) -> Result<Geometry, IoError> {
+    let p = path.as_ref();
+    let meta = std::fs::metadata(p).map_err(|source| IoError::Fs {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    if meta.len() > 256 * 1024 * 1024 {
+        return Err(IoError::ExportBudgetExceeded(format!(
+            "OBJ file '{}' ({} bytes) exceeds 256 MiB safety cap",
+            p.display(),
+            meta.len()
+        )));
+    }
+    let text = std::fs::read_to_string(p).map_err(|source| IoError::Fs {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    import_obj_str_with_auto_weld(&text)
 }
 
 /// Reads and parses a Wavefront `.obj` file from disk into a [`Geometry`] with explicit vertex welding tolerance.

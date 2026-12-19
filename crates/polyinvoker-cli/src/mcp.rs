@@ -13,9 +13,7 @@ use polyinvoker_inspect::{
     RenderOptions, RenderViewPreset, build_validation_report, inspect_geometry_with_options,
     render_quad_sheet_png, render_quad_sheet_to_file,
 };
-use polyinvoker_io::{
-    EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
-};
+use polyinvoker_io::{EngineTarget, GlbExportOptions, export_geometry_with_options};
 use polyinvoker_ops::{OperatorParams, list_operators_filtered, operator_schema_for};
 use schemars::schema_for;
 use serde::Deserialize;
@@ -123,16 +121,20 @@ fn parse_inspection_options(
                 for (k, v) in map {
                     match k.as_str() {
                         "profile" => {
-                            let s = v
-                                .as_str()
-                                .ok_or_else(|| anyhow!("'inspection.profile' must be a string"))?;
-                            opts.profile = s.parse::<InspectionProfile>()?;
+                            if !v.is_null() {
+                                let s = v.as_str().ok_or_else(|| {
+                                    anyhow!("'inspection.profile' must be a string")
+                                })?;
+                                opts.profile = s.parse::<InspectionProfile>()?;
+                            }
                         }
                         "level" => {
-                            let s = v
-                                .as_str()
-                                .ok_or_else(|| anyhow!("'inspection.level' must be a string"))?;
-                            opts.level = s.parse::<InspectionLevel>()?;
+                            if !v.is_null() {
+                                let s = v.as_str().ok_or_else(|| {
+                                    anyhow!("'inspection.level' must be a string")
+                                })?;
+                                opts.level = s.parse::<InspectionLevel>()?;
+                            }
                         }
                         "contact_tolerance" => {
                             opts.contact_tolerance = if v.is_null() {
@@ -162,9 +164,11 @@ fn parse_inspection_options(
                             };
                         }
                         "detect_intersections" => {
-                            opts.detect_intersections = v.as_bool().ok_or_else(|| {
-                                anyhow!("'inspection.detect_intersections' must be a boolean")
-                            })?;
+                            if !v.is_null() {
+                                opts.detect_intersections = v.as_bool().ok_or_else(|| {
+                                    anyhow!("'inspection.detect_intersections' must be a boolean")
+                                })?;
+                            }
                         }
                         other => bail!("unknown key '{other}' in 'inspection' options object"),
                     }
@@ -173,13 +177,17 @@ fn parse_inspection_options(
             _ => bail!("'inspection' must be a JSON object or null"),
         }
     }
-    if let Some(v) = args.get("inspection_profile") {
+    if let Some(v) = args.get("inspection_profile")
+        && !v.is_null()
+    {
         let p = v
             .as_str()
             .ok_or_else(|| anyhow!("'inspection_profile' must be a string"))?;
         opts.profile = p.parse::<InspectionProfile>()?;
     }
-    if let Some(v) = args.get("inspection_level") {
+    if let Some(v) = args.get("inspection_level")
+        && !v.is_null()
+    {
         let l = v
             .as_str()
             .ok_or_else(|| anyhow!("'inspection_level' must be a string"))?;
@@ -218,7 +226,9 @@ fn parse_inspection_options(
             )
         };
     }
-    if let Some(v) = args.get("detect_intersections") {
+    if let Some(v) = args.get("detect_intersections")
+        && !v.is_null()
+    {
         opts.detect_intersections = v
             .as_bool()
             .ok_or_else(|| anyhow!("'detect_intersections' must be a boolean"))?;
@@ -837,6 +847,38 @@ impl McpServer {
                 };
                 assertions.extend(extra_assertions);
 
+                let overwrite = args
+                    .get("overwrite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                // Pre-validate output paths and render options before mutating the session cache.
+                let safe_export_path = args
+                    .get("export_path")
+                    .and_then(Value::as_str)
+                    .map(|p| {
+                        self.resolve_sandbox_write_path(
+                            p,
+                            &["glb", "gltf", "obj", "usda"],
+                            overwrite,
+                        )
+                    })
+                    .transpose()?;
+                let safe_render_path = args
+                    .get("render_path")
+                    .and_then(Value::as_str)
+                    .map(|p| self.resolve_sandbox_write_path(p, &["png"], overwrite))
+                    .transpose()?;
+                let render_opts = if safe_render_path.is_some() {
+                    Some(parse_render_options(&args)?)
+                } else {
+                    None
+                };
+                let safe_save_path = args
+                    .get("save_path")
+                    .and_then(Value::as_str)
+                    .map(|p| self.resolve_sandbox_write_path(p, &["toml", "json"], overwrite))
+                    .transpose()?;
+
                 let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
                 let mut eval_out = if let Some(t) = target_override {
                     self.engine
@@ -857,44 +899,32 @@ impl McpServer {
                     .get("quantize")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let overwrite = args
-                    .get("overwrite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
                 let mut exported_bytes: Option<u64> = None;
                 let mut export_time_ms: Option<f64> = None;
-                if let Some(export_path) = args.get("export_path").and_then(Value::as_str) {
-                    let safe_export = self.resolve_sandbox_write_path(
-                        export_path,
-                        &["glb", "gltf", "obj", "usda"],
-                        overwrite,
-                    )?;
+                if let Some(safe_export) = &safe_export_path {
                     let glb_opts = if quantize {
                         GlbExportOptions::quantized()
                     } else {
                         GlbExportOptions::default()
                     };
                     let exp_t0 = Instant::now();
-                    export_geometry_with_options(&eval_out.geometry, &safe_export, glb_opts)?;
+                    export_geometry_with_options(&eval_out.geometry, safe_export, glb_opts)?;
                     let ms = (exp_t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
                     export_time_ms = Some(ms);
                     eval_out.report.export_time_ms = Some(ms);
-                    exported_bytes = fs::metadata(&safe_export).ok().map(|m| m.len());
+                    exported_bytes = fs::metadata(safe_export).ok().map(|m| m.len());
                 }
 
-                if let Some(render_path) = args.get("render_path").and_then(Value::as_str) {
-                    let safe_render =
-                        self.resolve_sandbox_write_path(render_path, &["png"], overwrite)?;
-                    let render_opts = parse_render_options(&args)?;
-                    render_quad_sheet_to_file(&eval_out.geometry, &safe_render, &render_opts)?;
+                if let (Some(safe_render), Some(ropts)) = (&safe_render_path, &render_opts) {
+                    render_quad_sheet_to_file(&eval_out.geometry, safe_render, ropts)?;
                 }
 
-                let saved_graph_bytes =
-                    if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
-                        Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
-                    } else {
-                        None
-                    };
+                let saved_graph_bytes = if safe_save_path.is_some() {
+                    let save_path = args.get("save_path").and_then(Value::as_str).unwrap();
+                    Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
+                } else {
+                    None
+                };
 
                 let compact_report = args
                     .get("compact_report")
@@ -993,13 +1023,23 @@ impl McpServer {
 
                 if !should_eval {
                     ir.expand_subgraphs()?.topological_order()?;
-                    let saved_graph_bytes =
-                        if let Some(save_path) = args.get("save_path").and_then(Value::as_str) {
-                            Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
-                        } else {
-                            None
-                        };
+                    let safe_save_path = args
+                        .get("save_path")
+                        .and_then(Value::as_str)
+                        .map(|p| self.resolve_sandbox_write_path(p, &["toml", "json"], overwrite))
+                        .transpose()?;
+                    let save_ir = if safe_save_path.is_some() {
+                        Some(ir.clone())
+                    } else {
+                        None
+                    };
                     self.store_session(graph_id.clone(), ir, false)?;
+                    let saved_graph_bytes = if let Some(ref saved) = save_ir {
+                        let save_path = args.get("save_path").and_then(Value::as_str).unwrap();
+                        Some(self.write_graph_ir_file(saved, save_path, overwrite)?)
+                    } else {
+                        None
+                    };
                     let mut resp = json!({
                         "graph_id": graph_id,
                         "patched": true,
@@ -1069,23 +1109,28 @@ impl McpServer {
                 let rolled_back = assertions_failed && rollback_on_failure;
                 let is_error = assertions_failed && !allow_failed;
 
-                let saved_graph_bytes = if !rolled_back && safe_save_path.is_some() {
-                    let save_path = args.get("save_path").and_then(Value::as_str).unwrap();
-                    Some(self.write_graph_ir_file(&ir, save_path, overwrite)?)
-                } else {
-                    None
-                };
                 let failed_params_snapshot = rolled_back.then(|| ir.params.clone());
                 let params_snapshot = if rolled_back {
                     prev_ir.params.clone()
                 } else {
                     ir.params.clone()
                 };
+                let save_ir = if !rolled_back && safe_save_path.is_some() {
+                    Some(ir.clone())
+                } else {
+                    None
+                };
                 if rolled_back {
                     self.store_session(graph_id.clone(), prev_ir, false)?;
                 } else {
                     self.store_session(graph_id.clone(), ir, false)?;
                 }
+                let saved_graph_bytes = if let Some(ref saved) = save_ir {
+                    let save_path = args.get("save_path").and_then(Value::as_str).unwrap();
+                    Some(self.write_graph_ir_file(saved, save_path, overwrite)?)
+                } else {
+                    None
+                };
 
                 let cached_nodes = eval_out.cached_nodes;
                 let recomputed_nodes = eval_out.recomputed_nodes;
@@ -1273,6 +1318,7 @@ impl McpServer {
                     .unwrap_or(false);
                 let safe_output =
                     self.resolve_sandbox_write_path(output_path, &["png"], overwrite)?;
+                let render_opts = parse_render_options(&args)?;
                 let no_inspect = InspectionOptions {
                     level: InspectionLevel::None,
                     ..Default::default()
@@ -1288,7 +1334,6 @@ impl McpServer {
                     self.store_session(graph_id.clone(), ir, true)?;
                 }
 
-                let render_opts = parse_render_options(&args)?;
                 let actual_size_px = render_opts.size.clamp(128, 4096) & !1;
                 let png_bytes = render_quad_sheet_png(&eval_out.geometry, &render_opts)?;
                 if let Some(parent) = safe_output.parent()
@@ -1469,7 +1514,7 @@ impl McpServer {
                     )?;
                     let mut insp_opts = parse_inspection_options(&args, None)?;
                     insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
-                    let imported = import_mesh_file(&safe_in)?;
+                    let imported = crate::import_mesh_for_inspection(&safe_in, &insp_opts)?;
                     let label = safe_in
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -1865,7 +1910,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number", "description": "Explicit assembly contact tolerance in meters." },
                     "ground_tolerance": { "type": "number", "description": "Explicit Y=0 ground-seating tolerance in meters." },
                     "min_triangle_area": { "type": "number", "description": "Explicit minimum non-degenerate triangle area in m^2." },
-                    "detect_intersections": { "type": "boolean", "default": false, "description": "Detect inter-component mesh penetrations via BVH." },
+                    "detect_intersections": { "type": "boolean", "description": "Detect inter-component mesh penetrations via BVH (inherits [inspection].detect_intersections when omitted)." },
                     "color_mode": { "type": "string", "enum": ["material", "clay", "cd_rgb", "cd_a", "normal", "uv_checker"] },
                     "views": { "type": "string", "enum": ["quad", "turntable", "orbit6", "diagnostic"], "default": "quad" },
                     "focus_group": { "type": "string", "description": "Optional group name for 3D section-box close-up rendering." },
@@ -1894,7 +1939,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number" },
                     "ground_tolerance": { "type": "number" },
                     "min_triangle_area": { "type": "number" },
-                    "detect_intersections": { "type": "boolean", "default": false },
+                    "detect_intersections": { "type": "boolean" },
                     "patches": { "type": "array", "description": "Atomic array of patch steps when action='batch' ({action, node, node_def, from, to, params, output}).", "items": { "type": "object" } },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides applied to the active session." },
                     "node": { "type": "string", "description": "Node name to upsert, remove, or rename." },
@@ -1937,7 +1982,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number" },
                     "ground_tolerance": { "type": "number" },
                     "min_triangle_area": { "type": "number" },
-                    "detect_intersections": { "type": "boolean", "default": false },
+                    "detect_intersections": { "type": "boolean" },
                     "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a close-up diagnostic view around the primary detected anomaly." },
                     "overwrite": { "type": "boolean", "default": false }
                 }
@@ -1950,6 +1995,7 @@ fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "graph_id": { "type": "string", "default": "default" },
+                    "graph": { "type": ["string", "object"], "description": "Inline TOML or JSON GraphIr source to validate without mutating active sessions." },
                     "path": { "type": "string", "description": "Path inside --root to a .glb/.gltf/.obj mesh or .toml/.json GraphIr." },
                     "params": { "type": "object", "description": "Optional top-level [params] overrides when validating a GraphIr." },
                     "node": { "type": "string" },
@@ -1958,7 +2004,7 @@ fn tool_definitions() -> Vec<Value> {
                     "contact_tolerance": { "type": "number" },
                     "ground_tolerance": { "type": "number" },
                     "min_triangle_area": { "type": "number" },
-                    "detect_intersections": { "type": "boolean", "default": false },
+                    "detect_intersections": { "type": "boolean" },
                     "strict": { "type": "boolean", "default": false, "description": "Set isError=true on warnings as well as errors." },
                     "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a zoomed-in diagnostic sheet of the worst anomaly." },
                     "compact_report": { "type": "boolean", "default": false },

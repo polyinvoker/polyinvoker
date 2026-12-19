@@ -22,7 +22,7 @@ use polyinvoker_inspect::{
 };
 use polyinvoker_io::{
     EngineTarget, GlbExportOptions, export_geometry_with_options, import_mesh_file,
-    import_mesh_file_with_weld,
+    import_mesh_file_auto_weld, import_mesh_file_with_weld,
 };
 use polyinvoker_ops::{OperatorParams, list_operators_filtered};
 use schemars::schema_for;
@@ -640,6 +640,92 @@ fn resolve_graph_target(ir: &GraphIr) -> Result<String> {
     }
 }
 
+pub(crate) fn import_weld_tolerance(
+    insp_opts: &InspectionOptions,
+    bounds: Option<&polyinvoker_inspect::BoundsReport>,
+) -> f32 {
+    let resolved = insp_opts.resolve(bounds);
+    (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5)
+}
+
+pub(crate) fn import_mesh_for_inspection(
+    path: &Path,
+    insp_opts: &InspectionOptions,
+) -> Result<Geometry> {
+    if insp_opts.profile == polyinvoker_inspect::InspectionProfile::Auto
+        && insp_opts.min_triangle_area.is_none()
+    {
+        Ok(import_mesh_file_auto_weld(path)?)
+    } else {
+        let weld_tol = import_weld_tolerance(insp_opts, None);
+        Ok(import_mesh_file_with_weld(path, weld_tol)?)
+    }
+}
+
+fn count_expected_exported_prims(
+    geo: &Geometry,
+    is_obj: bool,
+    depth: usize,
+    fast_opts: &InspectionOptions,
+) -> (usize, bool, bool) {
+    if depth > 16 {
+        return (0, true, true);
+    }
+    let mut expected = 0usize;
+    let mut all_manifold = true;
+    let mut all_watertight = true;
+    let mut proto_cache: Vec<Option<(usize, bool, bool)>> = vec![None; geo.prototypes.len()];
+
+    for prim_idx in 0..geo.prim_count() {
+        match geo.topology.prim_kind(prim_idx) {
+            polyinvoker_geo::PrimKind::Polygon => {
+                let n = geo.topology.prim_points(prim_idx).len();
+                if n >= 3 {
+                    expected += if is_obj { 1 } else { n - 2 };
+                }
+            }
+            polyinvoker_geo::PrimKind::Polyline { .. } => {
+                if is_obj {
+                    expected += 1;
+                }
+            }
+            polyinvoker_geo::PrimKind::Instance { asset_id } => {
+                let idx = asset_id as usize;
+                if let Some(proto) = geo.prototypes.get(idx) {
+                    let entry = if let Some(cached) = proto_cache[idx] {
+                        cached
+                    } else {
+                        let (pe, mut pm, mut pw) =
+                            count_expected_exported_prims(proto, is_obj, depth + 1, fast_opts);
+                        if proto.prim_count() > 0
+                            && let Ok(prep) = inspect_geometry_with_options(
+                                "proto",
+                                proto,
+                                None,
+                                0.0,
+                                false,
+                                &[],
+                                fast_opts,
+                            )
+                            && prep.counts.primitives > prep.counts.instances
+                        {
+                            pm = pm && prep.topology_health.is_manifold;
+                            pw = pw && prep.topology_health.is_watertight;
+                        }
+                        let val = (pe, pm, pw);
+                        proto_cache[idx] = Some(val);
+                        val
+                    };
+                    expected += entry.0;
+                    all_manifold = all_manifold && entry.1;
+                    all_watertight = all_watertight && entry.2;
+                }
+            }
+        }
+    }
+    (expected, all_manifold, all_watertight)
+}
+
 pub(crate) fn verify_exported_mesh_roundtrip(
     out_path: &Path,
     src_geo: &Geometry,
@@ -648,11 +734,13 @@ pub(crate) fn verify_exported_mesh_roundtrip(
 ) -> Result<(polyinvoker_inspect::TopologyHealth, bool)> {
     let mut rt_opts = base_insp_opts.clone();
     rt_opts.level = rt_opts.level.at_least(InspectionLevel::Fast);
-    let resolved = src_report
+    let weld_tol = match src_report
         .inspection
         .filter(|i| i.level.rank() >= InspectionLevel::Fast.rank())
-        .unwrap_or_else(|| rt_opts.resolve(src_report.bounds.as_ref()));
-    let weld_tol = (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5);
+    {
+        Some(resolved) => (resolved.min_triangle_area.sqrt() * 0.25).clamp(1e-7, 1e-5),
+        None => import_weld_tolerance(&rt_opts, src_report.bounds.as_ref()),
+    };
     let reimp = import_mesh_file_with_weld(out_path, weld_tol)
         .with_context(|| format!("failed to re-import '{}'", out_path.display()))?;
     let rt = inspect_geometry_with_options(
@@ -675,25 +763,45 @@ pub(crate) fn verify_exported_mesh_roundtrip(
         src_report.topology_health
     };
 
+    let is_obj = out_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("obj"));
+    let (expected_prims, protos_manifold, protos_watertight) =
+        count_expected_exported_prims(src_geo, is_obj, 0, &rt_opts);
+
     let rt_h = rt.topology_health;
     let src_has_instances = src_report.counts.instances > 0;
     let src_has_surface = src_report.counts.primitives > src_report.counts.instances;
-    let prims_collapsed = !src_has_instances && src_has_surface && rt.counts.primitives == 0;
-    let prims_lost = !src_has_instances
-        && src_has_surface
-        && rt.counts.primitives < src_report.counts.primitives;
+    let prims_lost = expected_prims > 0 && rt.counts.primitives < expected_prims;
+
+    let expect_manifold = if src_has_instances && !src_has_surface {
+        protos_manifold
+    } else {
+        src_h.is_manifold && protos_manifold
+    };
+    let expect_watertight = if src_has_instances && !src_has_surface {
+        protos_watertight
+    } else {
+        src_h.is_watertight && protos_watertight
+    };
 
     let regressed = if src_has_instances && !src_has_surface {
-        // Packed-instance scenes bake prototype meshes into world triangles on export; verify no corruption was introduced.
-        rt_h.has_nan || rt_h.degenerate_faces > 0 || rt_h.non_manifold_edges > 0
+        prims_lost
+            || rt_h.has_nan
+            || (expect_manifold && !rt_h.is_manifold)
+            || (expect_watertight && !rt_h.is_watertight)
+            || rt_h.degenerate_faces > 0
+            || rt_h.non_manifold_edges > 0
+            || rt_h.non_manifold_vertices > 0
     } else {
-        prims_collapsed
-            || prims_lost
-            || (src_h.is_manifold && !rt_h.is_manifold)
-            || (src_h.is_watertight && !rt_h.is_watertight)
-            || rt_h.non_manifold_edges > src_h.non_manifold_edges
-            || rt_h.non_manifold_vertices > src_h.non_manifold_vertices
-            || rt_h.degenerate_faces > src_h.degenerate_faces
+        prims_lost
+            || rt_h.has_nan
+            || (expect_manifold && !rt_h.is_manifold)
+            || (expect_watertight && !rt_h.is_watertight)
+            || (expect_manifold && rt_h.non_manifold_edges > src_h.non_manifold_edges)
+            || (expect_manifold && rt_h.non_manifold_vertices > src_h.non_manifold_vertices)
+            || (expect_manifold && rt_h.degenerate_faces > src_h.degenerate_faces)
     };
     Ok((rt_h, regressed))
 }
@@ -894,7 +1002,7 @@ fn run() -> Result<ExitCode> {
         } => {
             if is_mesh_asset_path(&graph) {
                 let insp_opts = inspection.resolve_over(None)?;
-                let raw_geo = import_mesh_file(&graph)
+                let raw_geo = import_mesh_for_inspection(&graph, &insp_opts)
                     .with_context(|| format!("failed to import mesh '{}'", graph.display()))?;
                 let geo = if blind_clay {
                     normalize_for_double_blind_clay(&raw_geo)?
@@ -1017,7 +1125,7 @@ fn run() -> Result<ExitCode> {
             let (geo, report) = if is_mesh_asset_path(&input) {
                 let mut insp_opts = inspection.resolve_over(None)?;
                 insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
-                let raw_geo = import_mesh_file(&input)
+                let raw_geo = import_mesh_for_inspection(&input, &insp_opts)
                     .with_context(|| format!("failed to import mesh '{}'", input.display()))?;
                 let geo = if blind_clay {
                     normalize_for_double_blind_clay(&raw_geo)?

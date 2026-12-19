@@ -24,6 +24,9 @@ use crate::error::IoError;
 pub struct GlbImportOptions {
     /// Seam welding tolerance in meters within each imported mesh node (`<= 0.0` disables welding).
     pub weld_distance: f32,
+    /// When `true`, derives seam welding tolerance per mesh node from its world-space AABB diagonal
+    /// (`(diag * 2.5e-6).clamp(1e-7, 1e-5)`), preserving sub-millimeter details under `Auto` profile.
+    pub auto_weld: bool,
     /// When non-empty, only nodes whose name starts with any prefix here are imported.
     pub node_prefixes: Vec<String>,
     /// Any node whose name starts with any prefix here is skipped.
@@ -38,6 +41,7 @@ impl Default for GlbImportOptions {
     fn default() -> Self {
         Self {
             weld_distance: 1e-5,
+            auto_weld: false,
             node_prefixes: Vec::new(),
             exclude_prefixes: Vec::new(),
             material_filter: Vec::new(),
@@ -1185,6 +1189,7 @@ fn import_gltf_or_glb_bytes(
         .map(|(lo, hi)| Aabb::new(lo.min(hi), lo.max(hi)));
 
     let mut all_positions: Vec<Vec3> = Vec::new();
+    let mut point_was_welded: Vec<bool> = Vec::new();
     let mut all_tris: Vec<[u32; 3]> = Vec::new();
     let mut all_vtx_normals: Vec<Vec3> = Vec::new();
     let mut all_vtx_uvs: Vec<Vec2> = Vec::new();
@@ -1469,6 +1474,7 @@ fn import_gltf_or_glb_bytes(
                 linear
             };
             let mut node_weld_grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+            let mut node_auto_weld: Option<f32> = None;
 
             for prim in &mesh.primitives {
                 if prim.mode != 4 {
@@ -1587,10 +1593,28 @@ fn import_gltf_or_glb_bytes(
                     None => (0..raw_pos.len() as u32).collect(),
                 };
 
-                let weld_dist = options.weld_distance;
+                let weld_dist = if options.auto_weld {
+                    *node_auto_weld.get_or_insert_with(|| {
+                        let mut lo = Vec3::splat(f32::INFINITY);
+                        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                        for &wp in &world_positions {
+                            lo = lo.min(wp);
+                            hi = hi.max(wp);
+                        }
+                        let diag = (hi - lo).length();
+                        if diag.is_finite() && diag > 0.0 {
+                            (diag * 2.5e-6).clamp(1e-7, 1e-5)
+                        } else {
+                            1e-7
+                        }
+                    })
+                } else {
+                    options.weld_distance
+                };
                 let mut prim_point_remap: Vec<Option<u32>> = vec![None; world_positions.len()];
                 let resolve_point = |rv_idx: usize,
                                      all_pos: &mut Vec<Vec3>,
+                                     welded_flags: &mut Vec<bool>,
                                      remap: &mut [Option<u32>],
                                      weld_grid: &mut HashMap<(i64, i64, i64), Vec<u32>>|
                  -> Result<u32, IoError> {
@@ -1600,7 +1624,7 @@ fn import_gltf_or_glb_bytes(
                     let wp = world_positions[rv_idx];
                     let pt_idx = if weld_dist > 0.0 {
                         let dist = weld_dist.max(1e-8);
-                        let dist_sq = dist * dist;
+                        let dist_sq = (dist as f64) * (dist as f64);
                         let inv_cell = 1.0 / dist as f64;
                         let fx = (wp.x as f64 * inv_cell).floor();
                         let fy = (wp.y as f64 * inv_cell).floor();
@@ -1630,7 +1654,9 @@ fn import_gltf_or_glb_bytes(
                                         && let Some(bucket) = weld_grid.get(&(nx, ny, nz))
                                     {
                                         for &cand_global_pt in bucket {
-                                            if all_pos[cand_global_pt as usize].distance_squared(wp)
+                                            if all_pos[cand_global_pt as usize]
+                                                .as_dvec3()
+                                                .distance_squared(wp.as_dvec3())
                                                 <= dist_sq
                                             {
                                                 found = Some(cand_global_pt);
@@ -1642,6 +1668,7 @@ fn import_gltf_or_glb_bytes(
                             }
                         }
                         if let Some(existing) = found {
+                            welded_flags[existing as usize] = true;
                             existing
                         } else {
                             if all_pos.len().saturating_add(imported_markers.len())
@@ -1655,6 +1682,7 @@ fn import_gltf_or_glb_bytes(
                                 IoError::GlbImport("imported point count exceeds u32::MAX".into())
                             })?;
                             all_pos.push(wp);
+                            welded_flags.push(false);
                             weld_grid.entry((cx, cy, cz)).or_default().push(new_pt);
                             new_pt
                         }
@@ -1670,6 +1698,7 @@ fn import_gltf_or_glb_bytes(
                             IoError::GlbImport("imported point count exceeds u32::MAX".into())
                         })?;
                         all_pos.push(wp);
+                        welded_flags.push(false);
                         new_pt
                     };
                     remap[rv_idx] = Some(pt_idx);
@@ -1707,18 +1736,21 @@ fn import_gltf_or_glb_bytes(
                     let p0 = resolve_point(
                         r0,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
                     let p1 = resolve_point(
                         r1,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
                     let p2 = resolve_point(
                         r2,
                         &mut all_positions,
+                        &mut point_was_welded,
                         &mut prim_point_remap,
                         &mut node_weld_grid,
                     )?;
@@ -1777,10 +1809,11 @@ fn import_gltf_or_glb_bytes(
     // or flush along a shared edge/face (4-face non-manifold edge). Use cyclic half-edge pairing
     // around non-manifold edges and split multi-fan vertices so each kissing shell stays a clean
     // 2-manifold while hard-edge seams within each shell remain watertight.
-    if options.weld_distance > 0.0 && !all_tris.is_empty() {
+    if (options.weld_distance > 0.0 || options.auto_weld) && !all_tris.is_empty() {
         crate::weld::resolve_non_manifold_tris(
             &mut all_positions,
             &mut all_tris,
+            &point_was_welded,
             imported_markers.len(),
             MAX_GLB_IMPORT_POINTS,
         )?;

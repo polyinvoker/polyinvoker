@@ -109,11 +109,19 @@ fn pick_opposite_pt(positions: &[Vec3], pts: &[u32], next_idx: usize, u: u32, v:
 pub(crate) fn resolve_non_manifold_tris(
     positions: &mut Vec<Vec3>,
     tris: &mut [[u32; 3]],
+    point_was_welded: &[bool],
     reserved_markers: usize,
     max_points: usize,
 ) -> Result<(), IoError> {
     let mut topo = FaceTopology::Tris(tris);
-    resolve_non_manifold_welds_impl(positions, &mut topo, reserved_markers, max_points, true)
+    resolve_non_manifold_welds_impl(
+        positions,
+        &mut topo,
+        point_was_welded,
+        reserved_markers,
+        max_points,
+        true,
+    )
 }
 
 pub(crate) fn resolve_non_manifold_polygons(
@@ -121,6 +129,7 @@ pub(crate) fn resolve_non_manifold_polygons(
     v2p: &mut [u32],
     offsets: &[u32],
     kinds: &[PrimKind],
+    point_was_welded: &[bool],
     max_points: usize,
 ) -> Result<(), IoError> {
     let mut topo = FaceTopology::Polys {
@@ -128,7 +137,7 @@ pub(crate) fn resolve_non_manifold_polygons(
         offsets,
         kinds,
     };
-    resolve_non_manifold_welds_impl(positions, &mut topo, 0, max_points, false)
+    resolve_non_manifold_welds_impl(positions, &mut topo, point_was_welded, 0, max_points, false)
 }
 
 struct AngleCluster {
@@ -216,9 +225,12 @@ fn pair_radial_half_edges(
 
     let mut ordered: Vec<(bool, u32)> = Vec::with_capacity(inc.len());
     for mut cluster in clusters {
-        cluster
-            .items
-            .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        // Order `fwd` ascending by face index and `rev` descending by face index so LIFO
+        // `stack.pop()` matches co-angled shells FIFO (`rev_box1 <-> fwd_box1`, `rev_box2 <-> fwd_box2`).
+        cluster.items.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| if a.1 { a.2.cmp(&b.2) } else { b.2.cmp(&a.2) })
+        });
         for (_, is_fwd, ti) in cluster.items {
             ordered.push((is_fwd, ti));
         }
@@ -266,13 +278,14 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
 fn resolve_non_manifold_welds_impl(
     positions: &mut Vec<Vec3>,
     topo: &mut FaceTopology<'_>,
+    point_was_welded: &[bool],
     reserved_markers: usize,
     max_points: usize,
     is_glb: bool,
 ) -> Result<(), IoError> {
     let pt_count = positions.len();
     let face_count = topo.face_count();
-    if face_count == 0 || pt_count == 0 {
+    if face_count == 0 || pt_count == 0 || !point_was_welded.iter().any(|&w| w) {
         return Ok(());
     }
 
@@ -386,28 +399,32 @@ fn resolve_non_manifold_welds_impl(
 
     // 3. Collect overflow-edge radial pairs when any edge has `> 2` incident faces.
     let mut overflow_pairs: Vec<(u32, u32, u32, u32)> = Vec::new();
-    let mut overflow_vert_pairs: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+    let mut overflow_vert_pairs: HashMap<u32, Vec<(u32, u32, u32)>> = HashMap::new();
     if has_non_manifold_edge && !overflow_edges.is_empty() {
         for (&(u, v), inc) in &overflow_edges {
             pair_radial_half_edges(positions, u, v, inc, &mut overflow_pairs);
         }
         for &(ta, tb, u, v) in &overflow_pairs {
-            overflow_vert_pairs.entry(u).or_default().push((ta, tb));
-            overflow_vert_pairs.entry(v).or_default().push((ta, tb));
+            overflow_vert_pairs.entry(u).or_default().push((ta, tb, v));
+            overflow_vert_pairs.entry(v).or_default().push((ta, tb, u));
         }
     }
 
-    // 4. Check & split multi-fan vertices.
-    //    Fast path: for vertices with no overflow edges, BFS across clean `edge_slots` using a
-    //    reused stack & visited slice; skip DSU entirely whenever `visited == corners.len()`.
+    // 4. Check & split multi-fan vertices (ONLY on vertices actually merged by spatial welding,
+    //    so genuine non-manifold errors in external `.obj`/`.glb` assets remain intact for `validate`!).
+    //    Also keep 2-face conflicting-winding edges (`count == 2 && f0 == f1`) linked rather than
+    //    ripping a single flipped face into a detached open triangle.
     let mut visited: Vec<bool> = Vec::new();
     let mut bfs_stack: Vec<usize> = Vec::new();
-    let mut local_map: HashMap<u32, usize> = HashMap::new();
+    let mut edge_corner_map: HashMap<(u32, u32), usize> = HashMap::new();
     let mut parent: Vec<usize> = Vec::new();
     let mut root_to_pt: HashMap<usize, u32> = HashMap::new();
     let mut pending_updates: Vec<(u32, u32, u32)> = Vec::new();
 
     for pt_idx in 0..pt_count {
+        if !point_was_welded.get(pt_idx).copied().unwrap_or(false) {
+            continue;
+        }
         let start = vert_offsets[pt_idx];
         let end = vert_offsets[pt_idx + 1];
         let corners = &vert_corners[start..end];
@@ -429,9 +446,13 @@ fn resolve_non_manifold_welds_impl(
 
             let use_map = deg > 16;
             if use_map {
-                local_map.clear();
-                for (i, &(fi, _)) in corners.iter().enumerate() {
-                    local_map.insert(fi, i);
+                edge_corner_map.clear();
+                for (i, &(fi, slot)) in corners.iter().enumerate() {
+                    let pts = topo.face_pts(fi as usize);
+                    let n = pts.len();
+                    let s = slot as usize;
+                    edge_corner_map.insert((fi, pts[(s + n - 1) % n]), i);
+                    edge_corner_map.insert((fi, pts[(s + 1) % n]), i);
                 }
             }
 
@@ -453,7 +474,6 @@ fn resolve_non_manifold_welds_impl(
                     };
                     if let Some(es) = edge_slots.get(&key)
                         && es.count == 2
-                        && es.f0 != es.f1
                         && es.t0 != es.t1
                     {
                         let other_fi = if es.t0 == fi {
@@ -464,9 +484,17 @@ fn resolve_non_manifold_welds_impl(
                             continue;
                         };
                         let other_ci = if use_map {
-                            local_map.get(&other_fi).copied()
+                            edge_corner_map.get(&(other_fi, nbr_pt)).copied()
                         } else {
-                            corners.iter().position(|&(cf, _)| cf == other_fi)
+                            corners.iter().position(|&(cf, c_slot)| {
+                                if cf != other_fi {
+                                    return false;
+                                }
+                                let cpts = topo.face_pts(cf as usize);
+                                let cn = cpts.len();
+                                let cs = c_slot as usize;
+                                cpts[(cs + cn - 1) % cn] == nbr_pt || cpts[(cs + 1) % cn] == nbr_pt
+                            })
                         };
                         if let Some(oci) = other_ci
                             && !visited[oci]
@@ -485,14 +513,19 @@ fn resolve_non_manifold_welds_impl(
         }
 
         // Slow path: vertex has `> 1` manifold fan (pinch vertex or kissing non-manifold edge).
-        local_map.clear();
+        // Key by `(face_idx, neighbor_pt)` so figure-8 OBJ n-gons hitting `pt_u32` twice never alias.
+        edge_corner_map.clear();
         parent.clear();
-        for (i, &(fi, _)) in corners.iter().enumerate() {
-            local_map.insert(fi, i);
+        for (i, &(fi, slot)) in corners.iter().enumerate() {
+            let pts = topo.face_pts(fi as usize);
+            let n = pts.len();
+            let s = slot as usize;
+            edge_corner_map.insert((fi, pts[(s + n - 1) % n]), i);
+            edge_corner_map.insert((fi, pts[(s + 1) % n]), i);
             parent.push(i);
         }
 
-        // Union across clean 2-face edges incident to `pt_u32`.
+        // Union across 2-face edges incident to `pt_u32`.
         for (i, &(fi, slot)) in corners.iter().enumerate() {
             let pts = topo.face_pts(fi as usize);
             let n = pts.len();
@@ -510,7 +543,6 @@ fn resolve_non_manifold_welds_impl(
                 };
                 if let Some(es) = edge_slots.get(&key)
                     && es.count == 2
-                    && es.f0 != es.f1
                     && es.t0 != es.t1
                 {
                     let other_fi = if es.t0 == fi {
@@ -520,7 +552,7 @@ fn resolve_non_manifold_welds_impl(
                     } else {
                         continue;
                     };
-                    if let Some(&other_i) = local_map.get(&other_fi) {
+                    if let Some(&other_i) = edge_corner_map.get(&(other_fi, nbr_pt)) {
                         let ra = dsu_find(&mut parent, i);
                         let rb = dsu_find(&mut parent, other_i);
                         if ra != rb {
@@ -533,8 +565,11 @@ fn resolve_non_manifold_welds_impl(
 
         // Union across radial-paired overflow edges incident to `pt_u32`.
         if let Some(extra) = overflow_vert_pairs.get(&pt_u32) {
-            for &(ta, tb) in extra {
-                if let (Some(&ia), Some(&ib)) = (local_map.get(&ta), local_map.get(&tb)) {
+            for &(ta, tb, edge_nbr) in extra {
+                if let (Some(&ia), Some(&ib)) = (
+                    edge_corner_map.get(&(ta, edge_nbr)),
+                    edge_corner_map.get(&(tb, edge_nbr)),
+                ) {
                     let ra = dsu_find(&mut parent, ia);
                     let rb = dsu_find(&mut parent, ib);
                     if ra != rb {
