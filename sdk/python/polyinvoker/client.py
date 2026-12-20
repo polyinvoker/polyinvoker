@@ -245,6 +245,9 @@ class PolyInvoker:
         params: Mapping[str, Any] | None = None,
         node: str | None = None,
         all_nodes: bool = False,
+        find_regression: bool = False,
+        watch_groups: Sequence[str] = (),
+        strict: bool = False,
         sample: int = 0,
         blind_clay: bool = False,
         auto_focus: str | Path | None = None,
@@ -271,10 +274,59 @@ class PolyInvoker:
             cmd.append(f"--node={node}")
         if all_nodes:
             cmd.append("--all-nodes")
+        if find_regression:
+            cmd.append("--find-regression")
+        for wg in watch_groups:
+            cmd.extend(["--watch-group", str(wg)])
+        if strict:
+            cmd.append("--strict")
         if sample > 0:
             cmd.extend(["--sample", str(sample)])
         if blind_clay:
             cmd.append("--blind-clay")
+        if auto_focus is not None:
+            cmd.extend(["--auto-focus", str(auto_focus)])
+        _append_inspection_flags(
+            cmd,
+            profile=profile,
+            level=level,
+            contact_tolerance=contact_tolerance,
+            ground_tolerance=ground_tolerance,
+            min_triangle_area=min_triangle_area,
+            detect_intersections=detect_intersections,
+        )
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
+
+    def diff(
+        self,
+        graph_or_path: Graph | str | Path,
+        before: NodeRef | str,
+        after: NodeRef | str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        auto_focus: str | Path | None = None,
+        profile: str | None = None,
+        level: str | None = None,
+        contact_tolerance: float | None = None,
+        ground_tolerance: float | None = None,
+        min_triangle_area: float | None = None,
+        detect_intersections: bool = False,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        before_name = before.name if isinstance(before, NodeRef) else str(before)
+        after_name = after.name if isinstance(after, NodeRef) else str(after)
+        cmd = ["diff", src_arg, "--before", before_name, "--after", after_name]
+        if params:
+            for k, v in params.items():
+                cmd.append(f"--param={k}={_format_param_value(v)}")
         if auto_focus is not None:
             cmd.extend(["--auto-focus", str(auto_focus)])
         _append_inspection_flags(
@@ -727,6 +779,48 @@ class McpClient:
             args["node"] = node.name if isinstance(node, NodeRef) else str(node)
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("inspect_node", args, raise_on_error=raise_on_error)
+
+    def compare_nodes(
+        self,
+        before: NodeRef | str,
+        after: NodeRef | str,
+        *,
+        graph_id: str = "default",
+        compact_report: bool = True,
+        raise_on_error: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "before": before.name if isinstance(before, NodeRef) else str(before),
+            "after": after.name if isinstance(after, NodeRef) else str(after),
+            "compact_report": compact_report,
+        }
+        args.update({k: v for k, v in kwargs.items() if v is not None})
+        return self.call_tool("compare_nodes", args, raise_on_error=raise_on_error)
+
+    def find_first_regression(
+        self,
+        node: NodeRef | str | None = None,
+        *,
+        graph_id: str = "default",
+        watch_groups: Sequence[str] | None = None,
+        strict: bool = False,
+        compact_report: bool = True,
+        raise_on_error: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "strict": strict,
+            "compact_report": compact_report,
+        }
+        if node is not None:
+            args["node"] = node.name if isinstance(node, NodeRef) else str(node)
+        if watch_groups is not None:
+            args["watch_groups"] = [str(g) for g in watch_groups]
+        args.update({k: v for k, v in kwargs.items() if v is not None})
+        return self.call_tool("find_first_regression", args, raise_on_error=raise_on_error)
 
     def validate_asset(
         self,

@@ -2,6 +2,7 @@
 
 pub mod assertions;
 pub mod blind_clay;
+pub mod diff;
 pub mod error;
 pub mod render;
 
@@ -15,8 +16,9 @@ use polyinvoker_geo::{Aabb, AttributeDomain, AttributeType, ContentHash, Geometr
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use crate::assertions::eval_single_assertion;
+pub use crate::assertions::{eval_single_assertion, eval_single_assertion_with_geo};
 pub use crate::blind_clay::normalize_for_double_blind_clay;
+pub use crate::diff::{GroupDiffEntry, NodeDiffReport, compare_geometries};
 pub use crate::error::InspectError;
 pub use crate::render::{
     RenderColorMode, RenderOptions, RenderViewPreset, render_quad_sheet_png,
@@ -371,6 +373,10 @@ pub struct AttributesReport {
     pub detail: BTreeMap<String, AttributeType>,
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Topological health summary reported by [`inspect_geometry`].
 ///
 /// `is_manifold` is `true` only for non-empty polygon surfaces (`polygon_count > 0`) without
@@ -392,6 +398,10 @@ pub struct TopologyHealth {
     pub intersecting_pairs: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intersections_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub waived_floating_components: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub waived_intersecting_pairs: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1166,6 +1176,209 @@ fn detect_component_intersections(
     (pairs, false)
 }
 
+/// Resolves a semantic boolean attribute (e.g. `@allow_float`, `@allow_intersect`) across
+/// `Primitive`, `Point`, or `Detail` domains into a per-primitive flag mask.
+fn resolve_prim_semantic_flag(geo: &Geometry, attr_name: &str) -> Option<Vec<bool>> {
+    let prim_count = geo.prim_count();
+    if prim_count == 0 {
+        return None;
+    }
+    if let Some(col) = geo.get_attrib(AttributeDomain::Primitive, attr_name) {
+        if let Some(bs) = col.as_bool() {
+            return Some(bs.to_vec());
+        }
+        if let Some(is) = col.as_i32() {
+            return Some(is.iter().map(|&v| v != 0).collect());
+        }
+        if let Some(fs) = col.as_f32() {
+            return Some(fs.iter().map(|&v| v > 0.5).collect());
+        }
+    }
+    if let Some(col) = geo.get_attrib(AttributeDomain::Point, attr_name) {
+        let pt_flags: Option<Vec<bool>> = if let Some(bs) = col.as_bool() {
+            Some(bs.to_vec())
+        } else if let Some(is) = col.as_i32() {
+            Some(is.iter().map(|&v| v != 0).collect())
+        } else {
+            col.as_f32().map(|fs| fs.iter().map(|&v| v > 0.5).collect())
+        };
+        if let Some(pf) = pt_flags {
+            let mut out = vec![false; prim_count];
+            for (p, slot) in out.iter_mut().enumerate() {
+                let pts = geo.topology.prim_points(p);
+                *slot = !pts.is_empty() && pts.iter().all(|&pt| pf[pt as usize]);
+            }
+            return Some(out);
+        }
+    }
+    if let Some(col) = geo.get_attrib(AttributeDomain::Detail, attr_name) {
+        let flag = col
+            .as_bool()
+            .and_then(|v| v.first().copied())
+            .or_else(|| col.as_i32().and_then(|v| v.first().map(|&x| x != 0)))
+            .or_else(|| col.as_f32().and_then(|v| v.first().map(|&x| x > 0.5)))
+            .unwrap_or(false);
+        if flag {
+            return Some(vec![true; prim_count]);
+        }
+    }
+    None
+}
+
+/// Computes exact minimum Euclidean surface/point distance between two named groups in `geo`.
+pub fn compute_group_distance(
+    geo: &Geometry,
+    group_a: &str,
+    group_b: &str,
+) -> Result<f32, InspectError> {
+    let build_group_comp = |gname: &str| -> Result<CompGeometry, InspectError> {
+        let grp = geo
+            .get_group(gname)
+            .ok_or_else(|| InspectError::UnknownMetric {
+                metric: format!("group '{gname}'"),
+                expr: format!("group_distance(\"{group_a}\", \"{group_b}\")"),
+            })?;
+        let positions = geo.positions();
+        let mut pt_map: HashMap<u32, u32> = HashMap::new();
+        let mut pts: Vec<Vec3> = Vec::new();
+        let mut tris: Vec<[u32; 3]> = Vec::new();
+        let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+        let mut prim_count = 0usize;
+
+        let mut get_local = |orig_pt: u32| -> u32 {
+            *pt_map.entry(orig_pt).or_insert_with(|| {
+                let id = pts.len() as u32;
+                pts.push(positions[orig_pt as usize]);
+                id
+            })
+        };
+
+        match grp.domain {
+            AttributeDomain::Primitive => {
+                for prim_idx in 0..geo.prim_count() {
+                    if !grp.contains(prim_idx) {
+                        continue;
+                    }
+                    let kind = geo.topology.prim_kind(prim_idx);
+                    if matches!(kind, PrimKind::Instance { .. }) {
+                        continue;
+                    }
+                    let ppts = geo.topology.prim_points(prim_idx);
+                    if ppts.is_empty() {
+                        continue;
+                    }
+                    prim_count += 1;
+                    let locals: Vec<u32> = ppts.iter().map(|&pt| get_local(pt)).collect();
+                    if kind == PrimKind::Polygon && locals.len() >= 3 {
+                        let l0 = locals[0];
+                        for k in 1..(locals.len() - 1) {
+                            let l1 = locals[k];
+                            let l2 = locals[k + 1];
+                            if l0 != l1 && l1 != l2 && l2 != l0 {
+                                tris.push([l0, l1, l2]);
+                            }
+                        }
+                        for i in 0..locals.len() {
+                            let u = locals[i];
+                            let v = locals[(i + 1) % locals.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    } else if matches!(kind, PrimKind::Polyline { .. }) && locals.len() >= 2 {
+                        for i in 0..(locals.len() - 1) {
+                            let u = locals[i];
+                            let v = locals[i + 1];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                let pt_mask = geo.resolve_point_mask(gname).unwrap_or_default();
+                for (pt_idx, &sel) in pt_mask.iter().enumerate() {
+                    if sel {
+                        let _ = get_local(pt_idx as u32);
+                    }
+                }
+                for prim_idx in 0..geo.prim_count() {
+                    if geo.topology.prim_kind(prim_idx) != PrimKind::Polygon {
+                        continue;
+                    }
+                    let ppts = geo.topology.prim_points(prim_idx);
+                    if ppts.len() >= 3 && ppts.iter().all(|&pt| pt_mask[pt as usize]) {
+                        prim_count += 1;
+                        let locals: Vec<u32> = ppts.iter().map(|&pt| get_local(pt)).collect();
+                        let l0 = locals[0];
+                        for k in 1..(locals.len() - 1) {
+                            let l1 = locals[k];
+                            let l2 = locals[k + 1];
+                            if l0 != l1 && l1 != l2 && l2 != l0 {
+                                tris.push([l0, l1, l2]);
+                            }
+                        }
+                        for i in 0..locals.len() {
+                            let u = locals[i];
+                            let v = locals[(i + 1) % locals.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if pts.is_empty() {
+            return Err(InspectError::AssertionSyntax {
+                expr: format!("group_distance(\"{group_a}\", \"{group_b}\")"),
+                reason: format!("group '{gname}' has no selected geometry"),
+            });
+        }
+
+        let aabb = Aabb::from_points(&pts).unwrap_or_else(|| Aabb::new(Vec3::ZERO, Vec3::ZERO));
+        let edges: Vec<(Vec3, Vec3)> = edge_set
+            .iter()
+            .map(|&(u, v)| (pts[u as usize], pts[v as usize]))
+            .collect();
+        let trimesh = if !tris.is_empty() {
+            let pverts: Vec<PVec> = pts.iter().map(|p| PVec::new(p.x, p.y, p.z)).collect();
+            TriMesh::new(pverts, tris).ok()
+        } else {
+            None
+        };
+        let kdtree = if trimesh.is_none() && pts.len() >= 32 {
+            Some(KdTree::build(pts.clone()))
+        } else {
+            None
+        };
+        Ok(CompGeometry {
+            points: pts,
+            prim_count,
+            aabb,
+            edges,
+            trimesh,
+            is_closed: false,
+            kdtree,
+        })
+    };
+
+    let ca = build_group_comp(group_a)?;
+    let cb = build_group_comp(group_b)?;
+    let dist = pairwise_component_distance(&ca, &cb, f32::INFINITY);
+    Ok(dist)
+}
+
+type FloatingAndIntersectionOutcome = (
+    Vec<FloatingComponentReport>,
+    Vec<IntersectingPairReport>,
+    bool,
+    usize,
+    usize,
+);
+
 fn detect_floating_and_intersections(
     geo: &Geometry,
     pt_comp_id: &[Option<usize>],
@@ -1173,17 +1386,18 @@ fn detect_floating_and_intersections(
     resolved: ResolvedInspectionOptions,
     run_floating: bool,
     run_intersections: bool,
-) -> (
-    Vec<FloatingComponentReport>,
-    Vec<IntersectingPairReport>,
-    bool,
-) {
+) -> FloatingAndIntersectionOutcome {
     if !(2..=2048).contains(&comp_count)
         || geo.has_nan_or_inf()
         || (!run_floating && !run_intersections)
     {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new(), false, 0, 0);
     }
+
+    let allow_float_mask = resolve_prim_semantic_flag(geo, "allow_float");
+    let allow_intersect_mask = resolve_prim_semantic_flag(geo, "allow_intersect");
+    let mut comp_allow_float = vec![true; comp_count];
+    let mut comp_allow_intersect = vec![true; comp_count];
 
     let positions = geo.positions();
     let mut comp_pts: Vec<Vec<Vec3>> = vec![Vec::new(); comp_count];
@@ -1212,6 +1426,18 @@ fn detect_floating_and_intersections(
             continue;
         };
         comp_prims[cid] += 1;
+        if !allow_float_mask
+            .as_ref()
+            .is_some_and(|m| m.get(prim_idx).copied().unwrap_or(false))
+        {
+            comp_allow_float[cid] = false;
+        }
+        if !allow_intersect_mask
+            .as_ref()
+            .is_some_and(|m| m.get(prim_idx).copied().unwrap_or(false))
+        {
+            comp_allow_intersect[cid] = false;
+        }
 
         if kind == PrimKind::Polygon && pts.len() >= 3 {
             let l0 = pt_local_idx[pts[0] as usize];
@@ -1301,13 +1527,35 @@ fn detect_floating_and_intersections(
         });
     }
 
-    let (intersecting_pairs, intersections_truncated) = if run_intersections {
+    for cid in 0..comp_count {
+        if comp_prims[cid] == 0 {
+            comp_allow_float[cid] = false;
+            comp_allow_intersect[cid] = false;
+        }
+    }
+
+    let (raw_intersecting_pairs, intersections_truncated) = if run_intersections {
         detect_component_intersections(&comps, resolved)
     } else {
         (Vec::new(), false)
     };
+    let mut waived_intersecting_pairs = 0usize;
+    let mut intersecting_pairs = Vec::with_capacity(raw_intersecting_pairs.len());
+    for pair in raw_intersecting_pairs {
+        if comp_allow_intersect[pair.component_a] || comp_allow_intersect[pair.component_b] {
+            waived_intersecting_pairs += 1;
+        } else {
+            intersecting_pairs.push(pair);
+        }
+    }
     if !run_floating {
-        return (Vec::new(), intersecting_pairs, intersections_truncated);
+        return (
+            Vec::new(),
+            intersecting_pairs,
+            intersections_truncated,
+            0,
+            waived_intersecting_pairs,
+        );
     }
 
     let contact_tol = resolved.contact_tolerance.max(0.0);
@@ -1337,7 +1585,13 @@ fn detect_floating_and_intersections(
         cluster_members.entry(root).or_default().push(i);
     }
     if cluster_members.len() <= 1 {
-        return (Vec::new(), intersecting_pairs, intersections_truncated);
+        return (
+            Vec::new(),
+            intersecting_pairs,
+            intersections_truncated,
+            0,
+            waived_intersecting_pairs,
+        );
     }
 
     let overall_min_y = comps
@@ -1374,11 +1628,18 @@ fn detect_floating_and_intersections(
                 (a_grounded, a_prims, a_pts).cmp(&(b_grounded, b_prims, b_pts))
             })
     else {
-        return (Vec::new(), intersecting_pairs, intersections_truncated);
+        return (
+            Vec::new(),
+            intersecting_pairs,
+            intersections_truncated,
+            0,
+            waived_intersecting_pairs,
+        );
     };
 
     let main_set = &cluster_members[&main_root];
     let mut floating = Vec::new();
+    let mut waived_floating_components = 0usize;
     for cid in 0..comp_count {
         let root = contact_dsu.find(cid);
         if root == main_root {
@@ -1387,6 +1648,10 @@ fn detect_floating_and_intersections(
         // Do not flag disconnected components/clusters seated flush on the Y=0 ground plane
         // (aligns with `micro_floating_gap` so ground-seated rubble chunks aren't marked floating).
         if is_cluster_grounded(root) {
+            continue;
+        }
+        if comp_allow_float[cid] {
+            waived_floating_components += 1;
             continue;
         }
         // Sort main_set candidates by AABB lower bound so exact BVH distance prunes distant parts
@@ -1420,7 +1685,13 @@ fn detect_floating_and_intersections(
         });
     }
 
-    (floating, intersecting_pairs, intersections_truncated)
+    (
+        floating,
+        intersecting_pairs,
+        intersections_truncated,
+        waived_floating_components,
+        waived_intersecting_pairs,
+    )
 }
 
 pub fn analyze_topology_health_with_details(
@@ -1656,19 +1927,24 @@ fn analyze_topology_health_resolved(
     });
 
     let run_floating = resolved.level != InspectionLevel::Fast;
-    let (floating_details, intersecting_pairs, intersections_truncated) =
-        if run_floating || resolved.detect_intersections {
-            detect_floating_and_intersections(
-                geo,
-                &pt_comp_id,
-                connected_components,
-                resolved,
-                run_floating,
-                resolved.detect_intersections,
-            )
-        } else {
-            (Vec::new(), Vec::new(), false)
-        };
+    let (
+        floating_details,
+        intersecting_pairs,
+        intersections_truncated,
+        waived_floating_components,
+        waived_intersecting_pairs,
+    ) = if run_floating || resolved.detect_intersections {
+        detect_floating_and_intersections(
+            geo,
+            &pt_comp_id,
+            connected_components,
+            resolved,
+            run_floating,
+            resolved.detect_intersections,
+        )
+    } else {
+        (Vec::new(), Vec::new(), false, 0, 0)
+    };
 
     let is_manifold = polygon_count > 0
         && !has_nan
@@ -1689,6 +1965,8 @@ fn analyze_topology_health_resolved(
         floating_components: floating_details.len(),
         intersecting_pairs: intersecting_pairs.len(),
         intersections_truncated,
+        waived_floating_components,
+        waived_intersecting_pairs,
     };
     (
         health,
@@ -3056,6 +3334,16 @@ pub fn evaluate_assertions_on_report(
     report: &mut GeoReport,
     assertions: &[String],
 ) -> Result<(), InspectError> {
+    evaluate_assertions_with_geo(report, None, assertions)
+}
+
+/// Evaluates declarative assertions against a [`GeoReport`] with optional live [`Geometry`]
+/// access for spatial contact/distance functions (`group_distance`, `group_contacts`).
+pub fn evaluate_assertions_with_geo(
+    report: &mut GeoReport,
+    geo: Option<&Geometry>,
+    assertions: &[String],
+) -> Result<(), InspectError> {
     if assertions.is_empty() {
         report.assertions_passed = true;
         report.assertion_results.clear();
@@ -3064,7 +3352,7 @@ pub fn evaluate_assertions_on_report(
     let mut all_passed = true;
     let mut results = Vec::with_capacity(assertions.len());
     for expr in assertions {
-        let (passed, detail) = eval_single_assertion(report, expr)?;
+        let (passed, detail) = eval_single_assertion_with_geo(report, geo, expr)?;
         if !passed {
             all_passed = false;
         }
@@ -3194,6 +3482,8 @@ pub fn inspect_geometry_with_options(
                 floating_components: 0,
                 intersecting_pairs: 0,
                 intersections_truncated: false,
+                waived_floating_components: 0,
+                waived_intersecting_pairs: 0,
             };
             (
                 health,
@@ -3310,7 +3600,7 @@ pub fn inspect_geometry_with_options(
         assertion_results: Vec::new(),
     };
 
-    evaluate_assertions_on_report(&mut report, assertions)?;
+    evaluate_assertions_with_geo(&mut report, Some(geo), assertions)?;
 
     Ok(report)
 }

@@ -261,6 +261,12 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
         "intersections_truncated" | "topology_health.intersections_truncated" => {
             Ok(Val::Bool(report.topology_health.intersections_truncated))
         }
+        "waived_floating_components" | "topology_health.waived_floating_components" => Ok(
+            Val::Num(report.topology_health.waived_floating_components as f64),
+        ),
+        "waived_intersecting_pairs" | "topology_health.waived_intersecting_pairs" => Ok(Val::Num(
+            report.topology_health.waived_intersecting_pairs as f64,
+        )),
         "degenerate_faces" | "topology_health.degenerate_faces" => {
             Ok(Val::Num(report.topology_health.degenerate_faces as f64))
         }
@@ -393,6 +399,7 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     report: &'a GeoReport,
+    geo: Option<&'a polyinvoker_geo::Geometry>,
     raw_expr: &'a str,
     observations: Vec<String>,
 }
@@ -658,6 +665,7 @@ impl<'a> Parser<'a> {
             let expected_arity = match name {
                 "abs" | "floor" | "ceil" | "round" | "sqrt" => Some((1usize, 1usize)),
                 "min" | "max" => Some((2usize, usize::MAX)),
+                "group_distance" | "group_contacts" | "contacts" => Some((2usize, 2usize)),
                 _ => None,
             };
             let Some((min_a, max_a)) = expected_arity else {
@@ -682,6 +690,34 @@ impl<'a> Parser<'a> {
             }
             if !eval_enabled || args.iter().any(|v| matches!(v, Val::Skip)) {
                 return Ok(Val::Skip);
+            }
+            if matches!(name, "group_distance" | "group_contacts" | "contacts") {
+                let (Val::Str(ga), Val::Str(gb)) = (&args[0], &args[1]) else {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(p.raw_expr),
+                        reason: format!("'{name}()' expects two string group names"),
+                    });
+                };
+                let Some(geo) = p.geo else {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(p.raw_expr),
+                        reason: format!(
+                            "'{name}()' requires live geometry context (not standalone report-only evaluation)"
+                        ),
+                    });
+                };
+                let dist = crate::compute_group_distance(geo, ga, gb)? as f64;
+                let rounded = (dist * 1_000_000.0).round() / 1_000_000.0;
+                p.observations
+                    .push(format!("group_distance(\"{ga}\",\"{gb}\")={rounded}"));
+                if name == "group_distance" {
+                    return Ok(Val::Num(dist));
+                }
+                let tol = p
+                    .report
+                    .inspection
+                    .map_or(0.01f64, |o| o.contact_tolerance as f64);
+                return Ok(Val::Bool(dist <= tol));
             }
             let nums: Vec<f64> = args
                 .iter()
@@ -760,6 +796,15 @@ pub fn eval_single_assertion(
     report: &GeoReport,
     expr: &str,
 ) -> Result<(bool, String), InspectError> {
+    eval_single_assertion_with_geo(report, None, expr)
+}
+
+/// Evaluates a single assertion expression against a [`GeoReport`] with optional live [`Geometry`].
+pub fn eval_single_assertion_with_geo(
+    report: &GeoReport,
+    geo: Option<&polyinvoker_geo::Geometry>,
+    expr: &str,
+) -> Result<(bool, String), InspectError> {
     let tokens = tokenize(expr)?;
     if tokens.is_empty() {
         return Err(InspectError::AssertionSyntax {
@@ -772,6 +817,7 @@ pub fn eval_single_assertion(
         pos: 0,
         depth: 0,
         report,
+        geo,
         raw_expr: expr,
         observations: Vec::new(),
     };

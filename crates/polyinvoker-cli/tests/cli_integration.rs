@@ -271,9 +271,11 @@ fn cli_mcp_server_persistent_session_patch_cache_focus_render_and_quantized_expo
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     assert!(tools.iter().any(|t| t["name"] == "list_operators"));
     assert!(tools.iter().any(|t| t["name"] == "validate_asset"));
+    assert!(tools.iter().any(|t| t["name"] == "compare_nodes"));
+    assert!(tools.iter().any(|t| t["name"] == "find_first_regression"));
     assert!(tools.iter().any(|t| t["name"] == "close_session"));
 
     // 2. eval_graph loads session 'ruin_session'

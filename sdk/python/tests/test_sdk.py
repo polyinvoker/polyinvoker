@@ -642,6 +642,49 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
 
                 mcp.close_session()
 
+    def test_v05_inspector_diff_and_regression_e2e(self) -> None:
+        g = Graph(inspection=Inspection(profile="standard", detect_intersections=True))
+        base = g.box([1.0, 0.2, 1.0], grounded=True, name="base")
+        tagged = base.group_by_expr(group_name="top_zone", domain="primitive", expr="@N.y > 0.9", name="tagged")
+        beveled = tagged.bevel(width=0.02, segments=1, name="beveled")
+        floater = g.box([0.2, 0.2, 0.2], center=[0.0, 1.2, 0.0], name="floater")
+        merged = beveled.merge(floater, source_attrib="source_id", name="bad_merge")
+        final = merged.move(0.05, 0.0, 0.0, name="final")
+        g.set_output(final)
+
+        diff_cli = self.polyi.diff(g, beveled, merged)
+        self.assertTrue(diff_cli["regressed"])
+        self.assertEqual(diff_cli["new_floating_components"], 1)
+        self.assertEqual(diff_cli.get("lost_groups", []), [])
+        self.assertIsNotNone(diff_cli.get("affected_region"))
+
+        reg_cli = self.polyi.inspect(g, find_regression=True, watch_groups=["top_zone"], strict=True)
+        self.assertTrue(reg_cli["regressed"])
+        self.assertEqual(reg_cli["first_regression_node"], "bad_merge")
+
+        with tempfile.TemporaryDirectory(prefix="polyi_diff_mcp_") as tmp:
+            with McpClient(root=tmp, binary=self.polyi.binary) as mcp:
+                mcp.eval_graph(g, graph_id="diff_sess", compact_report=True)
+                diff_mcp = mcp.compare_nodes(
+                    beveled,
+                    merged,
+                    graph_id="diff_sess",
+                    auto_focus_path="diff_focus.png",
+                    overwrite=True,
+                )
+                self.assertTrue(diff_mcp["diff"]["regressed"])
+                self.assertTrue((Path(tmp) / "diff_focus.png").is_file())
+
+                reg_mcp = mcp.find_first_regression(
+                    final,
+                    graph_id="diff_sess",
+                    watch_groups=["top_zone"],
+                    strict=True,
+                )
+                self.assertTrue(reg_mcp["regression"]["regressed"])
+                self.assertEqual(reg_mcp["regression"]["first_regression_node"], "bad_merge")
+                mcp.close_session(all_sessions=True)
+
 
 if __name__ == "__main__":
     unittest.main()

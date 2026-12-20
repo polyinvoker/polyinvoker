@@ -334,6 +334,18 @@ enum Commands {
         #[arg(long)]
         all_nodes: bool,
 
+        /// Walk ancestors in topological order and pinpoint the first node introducing a defect or dropping a watched group
+        #[arg(long)]
+        find_regression: bool,
+
+        /// Semantic group name(s) to monitor for loss when `--find-regression` is enabled (repeatable)
+        #[arg(long = "watch-group", value_name = "GROUP")]
+        watch_groups: Vec<String>,
+
+        /// Treat strict assembly warnings (floating components, intersecting pairs) as regressions under `--find-regression`
+        #[arg(long)]
+        strict: bool,
+
         /// Sample up to N rows from each attribute domain (Geometry Spreadsheet preview)
         #[arg(long, default_value_t = 0)]
         sample: usize,
@@ -343,6 +355,35 @@ enum Commands {
         blind_clay: bool,
 
         /// Render a zoomed-in diagnostic PNG around the highest-priority detected anomaly (floating gap or Z-fighting)
+        #[arg(long, value_name = "PNG_PATH")]
+        auto_focus: Option<PathBuf>,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+
+        #[command(flatten)]
+        inspection: InspectionArgs,
+    },
+
+    /// Compare two DAG nodes (`--before` -> `--after`) to report topology deltas, lost groups/attributes, and localized change bounds
+    Diff {
+        /// Path to Graph IR file (.toml/.json) or '-' to read Graph IR from stdin
+        graph: PathBuf,
+
+        /// Upstream / baseline node name
+        #[arg(long)]
+        before: String,
+
+        /// Downstream / target node name
+        #[arg(long)]
+        after: String,
+
+        /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
+        #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
+        params: Vec<String>,
+
+        /// Render a zoomed-in diagnostic PNG around the affected/regressed region on `after`
         #[arg(long, value_name = "PNG_PATH")]
         auto_focus: Option<PathBuf>,
 
@@ -1597,6 +1638,9 @@ fn run() -> Result<ExitCode> {
             params,
             node,
             all_nodes,
+            find_regression,
+            watch_groups,
+            strict,
             sample,
             blind_clay,
             auto_focus,
@@ -1656,7 +1700,44 @@ fn run() -> Result<ExitCode> {
                 let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
                 let engine = DagEngine::new();
 
-                if all_nodes {
+                if find_regression {
+                    let target_node = node
+                        .or_else(|| ir.output.as_ref().map(|o| o.target.clone()))
+                        .ok_or_else(|| {
+                            anyhow!("--find-regression requires --node or [output].target")
+                        })?;
+                    let (reg_report, reg_geo) = engine.find_first_regression(
+                        &ir,
+                        &target_node,
+                        &insp_opts,
+                        &watch_groups,
+                        strict,
+                    )?;
+                    if let Some(af_path) = &auto_focus
+                        && let Some(geo) = reg_geo.as_ref()
+                        && let Some(fb) = reg_report
+                            .diff
+                            .as_ref()
+                            .and_then(|d| d.suggested_focus_bounds)
+                    {
+                        let opts = RenderOptions {
+                            size: 768,
+                            color_mode: RenderColorMode::Clay,
+                            view_preset: RenderViewPreset::Diagnostic,
+                            outlines: true,
+                            show_grid: true,
+                            focus_bounds: Some(Aabb::new(
+                                Vec3::from_array(fb.min),
+                                Vec3::from_array(fb.max),
+                            )),
+                            focus_group: None,
+                        };
+                        render_quad_sheet_to_file(geo, af_path, &opts).with_context(|| {
+                            format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                        })?;
+                    }
+                    print_json(&reg_report, compact)?;
+                } else if all_nodes {
                     let eval_out = engine.eval_all_nodes_with_inspection(&ir, &insp_opts)?;
                     print_json(&eval_out.node_reports, compact)?;
                 } else {
@@ -1712,6 +1793,44 @@ fn run() -> Result<ExitCode> {
                     }
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Diff {
+            graph,
+            before,
+            after,
+            params,
+            auto_focus,
+            compact,
+            inspection,
+        } => {
+            let mut ir = load_graph_ir(&graph)?;
+            let overrides = parse_param_overrides(&params, &ir)?;
+            ir.set_params(&overrides)?;
+            let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
+            let engine = DagEngine::new();
+            let (diff, after_geo) = engine.compare_nodes(&ir, &before, &after, &insp_opts)?;
+            if let Some(af_path) = &auto_focus
+                && let Some(fb) = diff.suggested_focus_bounds
+            {
+                let opts = RenderOptions {
+                    size: 768,
+                    color_mode: RenderColorMode::Clay,
+                    view_preset: RenderViewPreset::Diagnostic,
+                    outlines: true,
+                    show_grid: true,
+                    focus_bounds: Some(Aabb::new(
+                        Vec3::from_array(fb.min),
+                        Vec3::from_array(fb.max),
+                    )),
+                    focus_group: None,
+                };
+                render_quad_sheet_to_file(&after_geo, af_path, &opts).with_context(|| {
+                    format!("failed to render --auto-focus PNG '{}'", af_path.display())
+                })?;
+            }
+            print_json(&diff, compact)?;
             Ok(ExitCode::SUCCESS)
         }
 

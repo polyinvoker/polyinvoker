@@ -1375,6 +1375,135 @@ impl McpServer {
                 })
             }
 
+            "compare_nodes" => {
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
+                let before = args
+                    .get("before")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("compare_nodes requires 'before' node name"))?;
+                let after = args
+                    .get("after")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("compare_nodes requires 'after' node name"))?;
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
+                let (diff, after_geo) =
+                    self.engine.compare_nodes(&ir, before, after, &insp_opts)?;
+                if is_new_source {
+                    self.store_session(graph_id.clone(), ir, true)?;
+                }
+                let mut auto_focus_rendered: Option<String> = None;
+                if let Some(af_path) = args.get("auto_focus_path").and_then(Value::as_str)
+                    && let Some(fb) = diff.suggested_focus_bounds
+                {
+                    let overwrite = args
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let safe_af = self.resolve_sandbox_write_path(af_path, &["png"], overwrite)?;
+                    let af_opts = RenderOptions {
+                        size: 768,
+                        color_mode: RenderColorMode::Clay,
+                        view_preset: RenderViewPreset::Diagnostic,
+                        outlines: true,
+                        show_grid: true,
+                        focus_bounds: Some(Aabb::new(
+                            Vec3::from_array(fb.min),
+                            Vec3::from_array(fb.max),
+                        )),
+                        focus_group: None,
+                    };
+                    render_quad_sheet_to_file(&after_geo, &safe_af, &af_opts)?;
+                    auto_focus_rendered = Some(safe_af.display().to_string());
+                }
+                let mut payload = json!({
+                    "graph_id": graph_id,
+                    "diff": diff
+                });
+                if let Some(af) = auto_focus_rendered {
+                    payload["auto_focus_path"] = json!(af);
+                }
+                ToolCallOutput::text_with_format(&payload, false, compact_report)
+            }
+
+            "find_first_regression" => {
+                let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
+                let target_node = args
+                    .get("node")
+                    .or_else(|| args.get("target"))
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .or_else(|| ir.output.as_ref().map(|o| o.target.clone()))
+                    .ok_or_else(|| {
+                        anyhow!("find_first_regression requires 'node'/'target' or [output].target")
+                    })?;
+                let watch_groups: Vec<String> = args
+                    .get("watch_groups")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
+                let (regression, reg_geo) = self.engine.find_first_regression(
+                    &ir,
+                    &target_node,
+                    &insp_opts,
+                    &watch_groups,
+                    strict,
+                )?;
+                if is_new_source {
+                    self.store_session(graph_id.clone(), ir, true)?;
+                }
+                let mut auto_focus_rendered: Option<String> = None;
+                if let Some(af_path) = args.get("auto_focus_path").and_then(Value::as_str)
+                    && let Some(geo) = reg_geo.as_ref()
+                    && let Some(fb) = regression
+                        .diff
+                        .as_ref()
+                        .and_then(|d| d.suggested_focus_bounds)
+                {
+                    let overwrite = args
+                        .get("overwrite")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let safe_af = self.resolve_sandbox_write_path(af_path, &["png"], overwrite)?;
+                    let af_opts = RenderOptions {
+                        size: 768,
+                        color_mode: RenderColorMode::Clay,
+                        view_preset: RenderViewPreset::Diagnostic,
+                        outlines: true,
+                        show_grid: true,
+                        focus_bounds: Some(Aabb::new(
+                            Vec3::from_array(fb.min),
+                            Vec3::from_array(fb.max),
+                        )),
+                        focus_group: None,
+                    };
+                    render_quad_sheet_to_file(geo, &safe_af, &af_opts)?;
+                    auto_focus_rendered = Some(safe_af.display().to_string());
+                }
+                let mut payload = json!({
+                    "graph_id": graph_id,
+                    "regression": regression
+                });
+                if let Some(af) = auto_focus_rendered {
+                    payload["auto_focus_path"] = json!(af);
+                }
+                ToolCallOutput::text_with_format(&payload, false, compact_report)
+            }
+
             "export_asset" => {
                 let (graph_id, ir, is_new_source) = self.load_graph_candidate(&args)?;
                 let output_path = args
@@ -1990,6 +2119,56 @@ fn tool_definitions() -> Vec<Value> {
                     "min_triangle_area": { "type": "number" },
                     "detect_intersections": { "type": "boolean" },
                     "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a close-up diagnostic view around the primary detected anomaly." },
+                    "overwrite": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "compare_nodes",
+            "description": "Compare two nodes (`before` -> `after`) in a session graph, reporting topology defect deltas, lost/added groups and attributes, and localized affected 3D bounds.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["before", "after"],
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "graph": { "type": ["string", "object"] },
+                    "path": { "type": "string" },
+                    "params": { "type": "object" },
+                    "before": { "type": "string", "description": "Upstream / baseline node name." },
+                    "after": { "type": "string", "description": "Downstream / target node name." },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean" },
+                    "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a close-up around the affected region." },
+                    "compact_report": { "type": "boolean", "default": false },
+                    "overwrite": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "find_first_regression",
+            "description": "Walk DAG ancestors of `node`/`target` in topological order and identify the earliest node that introduced a topological defect, strict assembly warning, or dropped a watched semantic group.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "graph": { "type": ["string", "object"] },
+                    "path": { "type": "string" },
+                    "params": { "type": "object" },
+                    "node": { "type": "string", "description": "Target node name (defaults to [output].target)." },
+                    "watch_groups": { "type": "array", "items": { "type": "string" }, "description": "Semantic group names whose loss should be flagged as a regression." },
+                    "strict": { "type": "boolean", "default": false, "description": "Also treat newly introduced floating components and intersecting pairs as regressions." },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean" },
+                    "auto_focus_path": { "type": "string" },
+                    "compact_report": { "type": "boolean", "default": false },
                     "overwrite": { "type": "boolean", "default": false }
                 }
             }

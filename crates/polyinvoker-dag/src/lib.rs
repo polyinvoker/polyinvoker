@@ -13,13 +13,35 @@ fn elapsed_ms_since(start: std::time::Instant) -> f64 {
 
 use polyinvoker_geo::{ContentHash, ContentHasher, Geometry};
 use polyinvoker_inspect::{
-    GeoReport, HotNodeReport, InspectionCacheKey, InspectionOptions,
-    effective_options_for_assertions, evaluate_assertions_on_report, inspect_geometry_with_options,
+    GeoReport, HotNodeReport, InspectionCacheKey, InspectionOptions, NodeDiffReport,
+    compare_geometries, effective_options_for_assertions, evaluate_assertions_with_geo,
+    inspect_geometry_with_options,
 };
 use polyinvoker_ops::{OperatorParams, execute_op};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 pub use crate::error::DagError;
 pub use crate::ir::{GraphIr, NodeDef, OutputSpec, SubgraphDef};
+
+/// Regression attribution report identifying the earliest DAG node that introduced a defect
+/// or dropped a watched semantic group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RegressionReport {
+    pub target: String,
+    pub regressed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_regression_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<NodeDiffReport>,
+    pub inspected_nodes: usize,
+}
 
 /// Outcome of evaluating a target node or entire [`GraphIr`].
 #[derive(Debug, Clone)]
@@ -291,7 +313,7 @@ impl DagEngine {
             base
         };
 
-        evaluate_assertions_on_report(&mut report, assertions).map_err(|source| {
+        evaluate_assertions_with_geo(&mut report, Some(geo), assertions).map_err(|source| {
             DagError::Inspect {
                 node: node_name.to_string(),
                 source,
@@ -779,6 +801,229 @@ impl DagEngine {
             cached_nodes: cached_set.into_iter().collect(),
             recomputed_nodes: recomputed_set.into_iter().collect(),
         })
+    }
+
+    /// Evaluates `before` and `after` nodes under `inspection` (reusing the warm DAG & report LRU caches)
+    /// and returns a structured [`NodeDiffReport`] alongside the `after` geometry for optional close-up rendering.
+    pub fn compare_nodes(
+        &self,
+        graph: &GraphIr,
+        before: &str,
+        after: &str,
+        inspection: &InspectionOptions,
+    ) -> Result<(NodeDiffReport, Arc<Geometry>), DagError> {
+        let b_out = self.eval_node_with_inspection(graph, before, &[], inspection)?;
+        let a_out = self.eval_node_with_inspection(graph, after, &[], inspection)?;
+        let diff = compare_geometries(
+            before,
+            &b_out.geometry,
+            &b_out.report,
+            after,
+            &a_out.geometry,
+            &a_out.report,
+        );
+        Ok((diff, a_out.geometry))
+    }
+
+    /// Walks ancestors of `target` in topological order (leveraging the `GeoReport` LRU cache) and
+    /// pinpoints the earliest node that introduced a topological defect, strict assembly warning,
+    /// or dropped a watched semantic group compared to its direct upstream inputs.
+    pub fn find_first_regression(
+        &self,
+        graph: &GraphIr,
+        target: &str,
+        inspection: &InspectionOptions,
+        watch_groups: &[String],
+        strict: bool,
+    ) -> Result<(RegressionReport, Option<Arc<Geometry>>), DagError> {
+        inspection.validate().map_err(|source| DagError::Inspect {
+            node: target.to_string(),
+            source,
+        })?;
+        let expanded = graph.expand_subgraphs()?;
+        let g = expanded.as_ref();
+        let ancestors = g.ancestor_topological_order(target)?;
+
+        let mut evaluated_geos: HashMap<String, Arc<Geometry>> =
+            HashMap::with_capacity(ancestors.len());
+        let mut reports: HashMap<String, GeoReport> = HashMap::with_capacity(ancestors.len());
+
+        let has_defect = |rep: &GeoReport| -> Vec<String> {
+            let h = rep.topology_health;
+            let mut r = Vec::new();
+            if h.has_nan {
+                r.push("has_nan".to_string());
+            }
+            if h.degenerate_faces > 0 {
+                r.push(format!("degenerate_faces={}", h.degenerate_faces));
+            }
+            if h.non_manifold_edges > 0 {
+                r.push(format!("non_manifold_edges={}", h.non_manifold_edges));
+            }
+            if h.non_manifold_vertices > 0 {
+                r.push(format!("non_manifold_vertices={}", h.non_manifold_vertices));
+            }
+            if strict {
+                if h.floating_components > 0 {
+                    r.push(format!("floating_components={}", h.floating_components));
+                }
+                if h.intersecting_pairs > 0 {
+                    r.push(format!("intersecting_pairs={}", h.intersecting_pairs));
+                }
+            }
+            r
+        };
+
+        for (idx, node_name) in ancestors.iter().enumerate() {
+            let out = self.eval_node_with_inspection(g, node_name, &[], inspection)?;
+            let def = &g.nodes[node_name];
+            let cur_defects = has_defect(&out.report);
+
+            let mut new_reasons: Vec<String> = Vec::new();
+            if !cur_defects.is_empty() {
+                // Report if this node introduces a defect count exceeding the sum of its direct inputs
+                // (or on a root generator with no inputs).
+                let bh_deg: usize = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .map(|r| r.topology_health.degenerate_faces)
+                    .sum();
+                let bh_nme: usize = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .map(|r| r.topology_health.non_manifold_edges)
+                    .sum();
+                let bh_nmv: usize = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .map(|r| r.topology_health.non_manifold_vertices)
+                    .sum();
+                let bh_flt: usize = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .map(|r| r.topology_health.floating_components)
+                    .sum();
+                let bh_int: usize = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .map(|r| r.topology_health.intersecting_pairs)
+                    .sum();
+                let bh_nan = def
+                    .inputs
+                    .iter()
+                    .filter_map(|p| reports.get(p))
+                    .any(|r| r.topology_health.has_nan);
+
+                let ah = out.report.topology_health;
+                if ah.has_nan && !bh_nan {
+                    new_reasons.push("introduced NaN/Inf coordinates".to_string());
+                }
+                if ah.degenerate_faces > bh_deg {
+                    new_reasons.push(format!(
+                        "introduced {} degenerate face(s) (total {})",
+                        ah.degenerate_faces - bh_deg,
+                        ah.degenerate_faces
+                    ));
+                }
+                if ah.non_manifold_edges > bh_nme {
+                    new_reasons.push(format!(
+                        "introduced {} non-manifold edge(s) (total {})",
+                        ah.non_manifold_edges - bh_nme,
+                        ah.non_manifold_edges
+                    ));
+                }
+                if ah.non_manifold_vertices > bh_nmv {
+                    new_reasons.push(format!(
+                        "introduced {} non-manifold vertex/vertices (total {})",
+                        ah.non_manifold_vertices - bh_nmv,
+                        ah.non_manifold_vertices
+                    ));
+                }
+                if strict && ah.floating_components > bh_flt {
+                    new_reasons.push(format!(
+                        "introduced {} floating component(s) (total {})",
+                        ah.floating_components - bh_flt,
+                        ah.floating_components
+                    ));
+                }
+                if strict && ah.intersecting_pairs > bh_int {
+                    new_reasons.push(format!(
+                        "introduced {} intersecting pair(s) (total {})",
+                        ah.intersecting_pairs - bh_int,
+                        ah.intersecting_pairs
+                    ));
+                }
+            }
+
+            // Check watched groups lost compared to any direct upstream input
+            for wg in watch_groups {
+                let had_in_parent = def.inputs.iter().any(|p| {
+                    reports
+                        .get(p)
+                        .and_then(|r| r.groups.get(wg))
+                        .is_some_and(|gs| gs.selected_count > 0)
+                });
+                let has_now = out
+                    .report
+                    .groups
+                    .get(wg)
+                    .is_some_and(|gs| gs.selected_count > 0);
+                if had_in_parent && !has_now {
+                    new_reasons.push(format!("lost watched group '{wg}'"));
+                }
+            }
+
+            if !new_reasons.is_empty() {
+                let upstream_name = def.inputs.first().cloned();
+                let diff = upstream_name.as_ref().and_then(|up| {
+                    let ug = evaluated_geos.get(up)?;
+                    let ur = reports.get(up)?;
+                    Some(compare_geometries(
+                        up,
+                        ug,
+                        ur,
+                        node_name,
+                        &out.geometry,
+                        &out.report,
+                    ))
+                });
+                return Ok((
+                    RegressionReport {
+                        target: target.to_string(),
+                        regressed: true,
+                        first_regression_node: Some(node_name.clone()),
+                        upstream_node: upstream_name,
+                        op: Some(def.params.op_name().to_string()),
+                        reasons: new_reasons,
+                        diff,
+                        inspected_nodes: idx + 1,
+                    },
+                    Some(out.geometry),
+                ));
+            }
+
+            evaluated_geos.insert(node_name.clone(), out.geometry);
+            reports.insert(node_name.clone(), out.report);
+        }
+
+        Ok((
+            RegressionReport {
+                target: target.to_string(),
+                regressed: false,
+                first_regression_node: None,
+                upstream_node: None,
+                op: None,
+                reasons: Vec::new(),
+                diff: None,
+                inspected_nodes: ancestors.len(),
+            },
+            None,
+        ))
     }
 }
 
