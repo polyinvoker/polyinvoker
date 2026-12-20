@@ -618,3 +618,71 @@ fn serve_builtin_demos_evaluate_and_accept_live_param_overrides() {
         srv.stop();
     }
 }
+
+#[test]
+fn serve_exposes_hda_meta_param_specs_and_applies_presets() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("polyinvoker_serve_hda_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let kit_path = tmp_dir.join("hda_box.toml");
+    fs::write(
+        &kit_path,
+        r#"
+[meta]
+name = "Studio Box Kit"
+version = "0.5.0"
+
+[params.width]
+default = 1.0
+min = 0.5
+max = 2.5
+step = 0.25
+description = "Box width"
+
+[presets.wide]
+width = 2.25
+
+[nodes.b]
+op = "box"
+size = ["$width", 0.5, 0.5]
+
+[output]
+target = "b"
+"#,
+    )
+    .unwrap();
+
+    let mut srv = RunningPreviewServer::start(ServeOptions {
+        input: kit_path.clone(),
+        demo: None,
+        node: None,
+        params: vec![],
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        renderer: PreviewRenderer::Offline,
+        open: false,
+        root: Some(tmp_dir.clone()),
+    })
+    .unwrap();
+
+    let (st, state_bytes) = http_request(srv.port, "GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert_eq!(state_json["meta"]["name"], "Studio Box Kit");
+    assert_eq!(state_json["param_specs"]["width"]["min"], 0.5);
+    assert_eq!(state_json["param_specs"]["width"]["max"], 2.5);
+    assert_eq!(state_json["presets"]["wide"]["width"], 2.25);
+
+    let (st_eval, eval_bytes) =
+        http_request(srv.port, "POST", "/api/eval", Some(br#"{"preset":"wide"}"#));
+    assert_eq!(st_eval, 200);
+    let eval_json: Value = serde_json::from_slice(&eval_bytes).unwrap();
+    assert_eq!(eval_json["ok"], true);
+    assert_eq!(eval_json["params"]["width"], 2.25);
+    assert!((eval_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

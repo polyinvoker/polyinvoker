@@ -839,7 +839,37 @@ fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) 
     best
 }
 
+/// Exact Van Oosterom–Strackee generalized winding number for a closed orientable triangle mesh.
+/// Returns ~`±1.0` for points strictly inside and ~`0.0` for points strictly outside, immune to
+/// ray-edge double-hits and grazing corner singularities.
+fn closed_trimesh_winding_number(tm: &TriMesh, point: Vec3) -> f64 {
+    let p = glam::DVec3::new(point.x as f64, point.y as f64, point.z as f64);
+    let verts = tm.vertices();
+    let mut omega = 0.0f64;
+    for tri in tm.indices() {
+        let va = verts[tri[0] as usize];
+        let vb = verts[tri[1] as usize];
+        let vc = verts[tri[2] as usize];
+        let a = glam::DVec3::new(va.x as f64, va.y as f64, va.z as f64) - p;
+        let b = glam::DVec3::new(vb.x as f64, vb.y as f64, vb.z as f64) - p;
+        let c = glam::DVec3::new(vc.x as f64, vc.y as f64, vc.z as f64) - p;
+        let la = a.length();
+        let lb = b.length();
+        let lc = c.length();
+        if la <= 1e-12 || lb <= 1e-12 || lc <= 1e-12 {
+            continue;
+        }
+        let num = a.dot(b.cross(c));
+        let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
+        omega += 2.0 * num.atan2(den);
+    }
+    omega / (4.0 * std::f64::consts::PI)
+}
+
 fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool {
+    if tm.indices().len() <= 256 {
+        return closed_trimesh_winding_number(tm, point).abs() > 0.5;
+    }
     let dirs = [
         Vec3::new(0.577_350_26, 0.618_034, 0.533_522_25).normalize(),
         Vec3::new(-0.412_391_2, 0.781_234_5, 0.468_629_1).normalize(),
@@ -881,7 +911,13 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
             }
         }
     }
-    valid_votes > 0 && inside_votes * 2 > valid_votes
+    if valid_votes > 0 && inside_votes * 2 > valid_votes {
+        // Confirm rare positive ray-parity hits via exact generalized winding number to eliminate
+        // false positives from shared-edge double-hits on tilted triangulated surfaces.
+        closed_trimesh_winding_number(tm, point).abs() > 0.5
+    } else {
+        false
+    }
 }
 
 fn clip_segment_to_aabb(p0: Vec3, p1: Vec3, aabb: &Aabb) -> Option<(f32, f32)> {
@@ -927,8 +963,9 @@ fn aabb_contains(outer: &Aabb, inner: &Aabb, eps: f32) -> bool {
 
 fn detect_component_intersections(
     comps: &[CompGeometry],
+    comp_allow_intersect: &[bool],
     resolved: ResolvedInspectionOptions,
-) -> (Vec<IntersectingPairReport>, bool) {
+) -> (Vec<IntersectingPairReport>, bool, usize) {
     const MAX_INTERSECTING_PAIRS: usize = 64;
     const MAX_HITS_PER_EDGE: usize = 16;
     let ov_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
@@ -937,6 +974,7 @@ fn detect_component_intersections(
     let probe_cap = (resolved.contact_tolerance * 0.2).clamp(1e-5, 2e-4);
 
     let mut pairs = Vec::new();
+    let mut waived_count = 0usize;
     let n = comps.len();
     for i in 0..n {
         let Some(tm_i) = &comps[i].trimesh else {
@@ -1153,8 +1191,12 @@ fn detect_component_intersections(
             }
 
             if hit_count > 0 && hit_min.is_finite() && hit_max.is_finite() {
+                if comp_allow_intersect[i] || comp_allow_intersect[j] {
+                    waived_count += 1;
+                    continue;
+                }
                 if pairs.len() >= MAX_INTERSECTING_PAIRS {
-                    return (pairs, true);
+                    return (pairs, true, waived_count);
                 }
                 let ib = BoundsReport {
                     min: hit_min.to_array(),
@@ -1173,7 +1215,7 @@ fn detect_component_intersections(
             }
         }
     }
-    (pairs, false)
+    (pairs, false, waived_count)
 }
 
 /// Resolves a semantic boolean attribute (e.g. `@allow_float`, `@allow_intersect`) across
@@ -1534,20 +1576,12 @@ fn detect_floating_and_intersections(
         }
     }
 
-    let (raw_intersecting_pairs, intersections_truncated) = if run_intersections {
-        detect_component_intersections(&comps, resolved)
-    } else {
-        (Vec::new(), false)
-    };
-    let mut waived_intersecting_pairs = 0usize;
-    let mut intersecting_pairs = Vec::with_capacity(raw_intersecting_pairs.len());
-    for pair in raw_intersecting_pairs {
-        if comp_allow_intersect[pair.component_a] || comp_allow_intersect[pair.component_b] {
-            waived_intersecting_pairs += 1;
+    let (intersecting_pairs, intersections_truncated, waived_intersecting_pairs) =
+        if run_intersections {
+            detect_component_intersections(&comps, &comp_allow_intersect, resolved)
         } else {
-            intersecting_pairs.push(pair);
-        }
-    }
+            (Vec::new(), false, 0)
+        };
     if !run_floating {
         return (
             Vec::new(),
@@ -2681,6 +2715,7 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
         let pt0 = geo.topology.vertex_to_point[v0] as usize;
         let p0 = positions[pt0];
         let u0 = uv_of(v0);
+        let mut poly_signed_area = 0.0f64;
         for k in 1..(range.len() - 1) {
             let v1 = range.start + k;
             let v2 = range.start + k + 1;
@@ -2698,9 +2733,7 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
             let signed_area = 0.5
                 * (((u1.x - u0.x) as f64) * ((u2.y - u0.y) as f64)
                     - ((u1.y - u0.y) as f64) * ((u2.x - u0.x) as f64));
-            if signed_area < -1e-10 {
-                flipped_faces += 1;
-            }
+            poly_signed_area += signed_area;
 
             let uv_area = signed_area.abs();
             if uv_area > 1e-12 {
@@ -2721,6 +2754,9 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
                     td_m2 += delta * delta2;
                 }
             }
+        }
+        if poly_signed_area < -1e-10 {
+            flipped_faces += range.len() - 2;
         }
     }
 

@@ -575,6 +575,9 @@ impl ServeState {
             SourceKind::BuiltinDemo => "builtin_demo",
             SourceKind::StaticGlb { .. } => "static_glb",
         };
+        let meta = self.template_ir.as_ref().and_then(|ir| ir.meta.as_ref());
+        let param_specs = self.template_ir.as_ref().map(|ir| &ir.param_specs);
+        let presets = self.template_ir.as_ref().map(|ir| &ir.presets);
         json!({
             "revision": self.revision,
             "title": self.title,
@@ -582,7 +585,10 @@ impl ServeState {
             "default_renderer": self.default_renderer.as_str(),
             "target": self.active_target,
             "available_nodes": self.available_nodes,
+            "meta": meta,
             "default_params": self.default_params,
+            "param_specs": param_specs,
+            "presets": presets,
             "params": self.active_params,
             "report": self.current_report,
             "glb_bytes": self.current_glb_bytes.len(),
@@ -595,6 +601,8 @@ impl ServeState {
 struct EvalRequest {
     #[serde(default)]
     params: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    preset: Option<String>,
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
@@ -854,11 +862,22 @@ fn apply_eval_request_lockfree(
         )
     };
 
-    let mut next_params = if req.reset_params {
+    let mut next_params = if req.reset_params || req.preset.is_some() {
         default_params
     } else {
         active_params
     };
+    if let Some(ref preset_name) = req.preset {
+        let preset_vals = ir.presets.get(preset_name).ok_or_else(|| {
+            anyhow!(
+                "unknown preset '{preset_name}' (available: {:?})",
+                ir.presets.keys().collect::<Vec<_>>()
+            )
+        })?;
+        for (k, v) in preset_vals {
+            next_params.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(patch) = req.params {
         for (k, v) in patch {
             next_params.insert(k, v);

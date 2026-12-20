@@ -7,13 +7,70 @@
 #   polyi eval examples/kits/stylized_boulder.toml --out out/rock.glb --render out/rock.png
 #   polyi eval examples/kits/stylized_boulder.toml -p seed=77 -p radius=1.2 -p moss=0.0 --out out/bare_rock.glb
 
-[params]
-seed = 101
-radius = 0.9
-squash = 0.72
-lumpiness = 0.16
-facet_depth = 0.80
-moss = 0.65
+[meta]
+name = "Faceted Stylized Boulder"
+version = "0.5.0"
+description = "Noise-displaced icosphere chiselled by five seed-dependent cleavage planes, grounded flush at Y=0, with strata, curvature, and moss shading."
+tags = ["environment", "rock", "boulder", "organic"]
+author = "PolyInvoker"
+
+[params.seed]
+default = 101
+min = 1
+max = 999
+step = 1
+description = "Deterministic cleavage plane and strata noise seed"
+
+[params.radius]
+default = 0.9
+min = 0.4
+max = 2.5
+step = 0.1
+description = "Nominal boulder radius (m)"
+
+[params.squash]
+default = 0.72
+min = 0.45
+max = 1.25
+step = 0.05
+description = "Vertical height-to-radius aspect ratio"
+
+[params.lumpiness]
+default = 0.16
+min = 0.04
+max = 0.24
+step = 0.02
+description = "Surface FBM/Worley displacement amplitude"
+
+[params.facet_depth]
+default = 0.80
+min = 0.60
+max = 0.95
+step = 0.05
+description = "Cleavage plane cut depth factor"
+
+[params.moss]
+default = 0.65
+min = 0.0
+max = 1.0
+step = 0.05
+description = "Top-facing moss coverage blend (0 = bare rock)"
+
+[presets.bare_monolith]
+seed = 77
+radius = 1.4
+squash = 1.15
+lumpiness = 0.12
+facet_depth = 0.75
+moss = 0.0
+
+[presets.mossy_cobble]
+seed = 204
+radius = 0.55
+squash = 0.55
+lumpiness = 0.14
+facet_depth = 0.85
+moss = 0.95
 
 [nodes.blob]
 op = "sphere"

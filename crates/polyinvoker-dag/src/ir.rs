@@ -21,6 +21,134 @@ pub struct NodeDef {
     pub params: OperatorParams,
 }
 
+/// Optional declarative metadata block (`[meta]`) for reusable kits / HDA generators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+/// Optional rich parameter specification declared via `[params.<name>]` tables in Graph IR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamSpec {
+    pub default: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl ParamSpec {
+    pub fn validate_spec(&self, key: &str) -> Result<(), DagError> {
+        if let Some(lo) = self.min
+            && !lo.is_finite()
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}].min must be finite"
+            )));
+        }
+        if let Some(hi) = self.max
+            && !hi.is_finite()
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}].max must be finite"
+            )));
+        }
+        if let (Some(lo), Some(hi)) = (self.min, self.max)
+            && lo > hi
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}] min ({lo}) must be <= max ({hi})"
+            )));
+        }
+        if let Some(st) = self.step
+            && (!st.is_finite() || st <= 0.0)
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}].step must be finite and > 0"
+            )));
+        }
+        self.validate_value(key, &self.default)
+    }
+
+    pub fn validate_value(&self, key: &str, val: &Value) -> Result<(), DagError> {
+        if let Some(num) = val.as_f64() {
+            if let Some(lo) = self.min
+                && num < lo - 1e-9
+            {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {num} is below declared min ({lo})"
+                )));
+            }
+            if let Some(hi) = self.max
+                && num > hi + 1e-9
+            {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {num} exceeds declared max ({hi})"
+                )));
+            }
+        } else if self.min.is_some() || self.max.is_some() {
+            return Err(DagError::Param(format!(
+                "parameter '{key}' expects a numeric value because min/max bounds are declared, got {val}"
+            )));
+        }
+        if !self.choices.is_empty() {
+            let matched = self.choices.iter().any(|c| {
+                c == val
+                    || match (c.as_f64(), val.as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+                        _ => false,
+                    }
+            });
+            if !matched {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {val} is not in declared choices {:?}",
+                    self.choices
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+type SplitParams = (BTreeMap<String, Value>, BTreeMap<String, ParamSpec>);
+
+fn split_rich_params(raw_params: BTreeMap<String, Value>) -> Result<SplitParams, DagError> {
+    let mut flat = BTreeMap::new();
+    let mut specs = BTreeMap::new();
+    for (k, v) in raw_params {
+        if let Some(obj) = v.as_object()
+            && obj.contains_key("default")
+        {
+            let spec: ParamSpec = serde_json::from_value(v).map_err(|e| {
+                DagError::Param(format!("failed to parse [params.{k}] specification: {e}"))
+            })?;
+            spec.validate_spec(&k)?;
+            flat.insert(k.clone(), spec.default.clone());
+            specs.insert(k, spec);
+        } else {
+            flat.insert(k, v);
+        }
+    }
+    Ok((flat, specs))
+}
+
 /// Target node, verification assertions, and optional glTF root `node.extras` for graph evaluation.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,12 +169,18 @@ pub struct OutputSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubgraphDef {
+    /// Optional metadata block when a standalone kit file is imported as an external subgraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<GraphMeta>,
     /// Optional explicit input port names (defaults to `["in"]` when 1 input is supplied, plus positional `$0..$N`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_ports: Option<Vec<String>>,
-    /// Declared parameter table with default values.
+    /// Declared parameter table with default values (supports plain values or `{ default, min, max, step, choices, description }`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// Optional named parameter presets (preserved when loading a standalone kit as a subgraph).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, Value>>,
     /// Nested inline subgraphs usable within this module.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subgraphs: BTreeMap<String, SubgraphDef>,
@@ -87,10 +221,19 @@ impl SubgraphDef {
 /// Flat SSA-style declarative Graph IR serializable to/from TOML and JSON.
 #[derive(Debug, Clone, JsonSchema)]
 pub struct GraphIr {
+    /// Optional declarative kit metadata (`[meta]`: name, version, description, tags, author).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<GraphMeta>,
     /// Optional top-level parameters with default values. Referenced inside `[nodes.*]` and `[output]`
     /// as `"$name"` (typed replacement) or `"${name}"` (string/expression interpolation).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// Rich parameter specifications (`min`, `max`, `step`, `choices`, `description`) parsed from `[params.<name>]` tables.
+    #[serde(skip)]
+    pub param_specs: BTreeMap<String, ParamSpec>,
+    /// Named parameter presets (`[presets.<name>]`) for one-click studio switching and `polyi kit verify`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subgraphs: BTreeMap<String, SubgraphDef>,
     pub nodes: BTreeMap<String, NodeDef>,
@@ -122,10 +265,43 @@ enum OutputSerRef<'a> {
     Concrete(&'a OutputSpec),
 }
 
+struct OrderedParams(Vec<(String, Value)>);
+
+impl OrderedParams {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for OrderedParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            if !v.is_object() {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        for (k, v) in &self.0 {
+            if v.is_object() {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 struct GraphIrSer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<&'a GraphMeta>,
+    #[serde(skip_serializing_if = "OrderedParams::is_empty")]
+    params: OrderedParams,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    params: &'a BTreeMap<String, Value>,
+    presets: &'a BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     subgraphs: &'a BTreeMap<String, SubgraphDef>,
     nodes: NodesSerRef<'a>,
@@ -149,8 +325,22 @@ impl Serialize for GraphIr {
             (None, Some(out)) => Some(OutputSerRef::Concrete(out)),
             (None, None) => None,
         };
+        let mut ser_params = Vec::with_capacity(self.params.len());
+        for (k, v) in &self.params {
+            if let Some(spec) = self.param_specs.get(k) {
+                let mut updated = spec.clone();
+                updated.default = v.clone();
+                if let Ok(sv) = serde_json::to_value(updated) {
+                    ser_params.push((k.clone(), sv));
+                    continue;
+                }
+            }
+            ser_params.push((k.clone(), v.clone()));
+        }
         GraphIrSer {
-            params: &self.params,
+            meta: self.meta.as_ref(),
+            params: OrderedParams(ser_params),
+            presets: &self.presets,
             subgraphs: &self.subgraphs,
             nodes,
             output,
@@ -162,7 +352,10 @@ impl Serialize for GraphIr {
 
 impl PartialEq for GraphIr {
     fn eq(&self, other: &Self) -> bool {
-        self.params == other.params
+        self.meta == other.meta
+            && self.params == other.params
+            && self.param_specs == other.param_specs
+            && self.presets == other.presets
             && self.subgraphs == other.subgraphs
             && self.nodes == other.nodes
             && self.output == other.output
@@ -176,7 +369,11 @@ impl PartialEq for GraphIr {
 #[serde(deny_unknown_fields)]
 struct GraphIrWire {
     #[serde(default)]
+    meta: Option<GraphMeta>,
+    #[serde(default)]
     params: BTreeMap<String, Value>,
+    #[serde(default)]
+    presets: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default)]
     subgraphs: BTreeMap<String, SubgraphDef>,
     nodes: BTreeMap<String, Value>,
@@ -378,13 +575,32 @@ impl GraphIr {
         for (sg_name, sg_def) in &wire.subgraphs {
             sg_def.validate_inspection(sg_name)?;
         }
-        let has_templates = !wire.params.is_empty()
+        let (flat_params, param_specs) = split_rich_params(wire.params)?;
+        // Validate every declared preset's keys & bounds upfront!
+        let declared_keys: Vec<&str> = flat_params.keys().map(String::as_str).collect();
+        for (preset_name, preset_vals) in &wire.presets {
+            for (pk, pv) in preset_vals {
+                if !flat_params.contains_key(pk) {
+                    return Err(DagError::Param(format!(
+                        "preset '{preset_name}' references unknown {}",
+                        format_missing_key("parameter", pk, &declared_keys)
+                    )));
+                }
+                if let Some(spec) = param_specs.get(pk) {
+                    spec.validate_value(pk, pv)?;
+                }
+            }
+        }
+        let has_templates = !flat_params.is_empty()
             || wire.nodes.values().any(value_uses_param_syntax)
             || wire.output.as_ref().is_some_and(value_uses_param_syntax);
         let (nodes, output) =
-            resolve_nodes_and_output_with_params(&wire.nodes, wire.output.as_ref(), &wire.params)?;
+            resolve_nodes_and_output_with_params(&wire.nodes, wire.output.as_ref(), &flat_params)?;
         Ok(Self {
-            params: wire.params,
+            meta: wire.meta,
+            params: flat_params,
+            param_specs,
+            presets: wire.presets,
             subgraphs: wire.subgraphs,
             nodes,
             output,
@@ -451,18 +667,31 @@ impl GraphIr {
     }
 
     /// Mutates declared top-level `[params]` in place and re-resolves concrete node definitions.
+    /// Validates overrides against any declared `[params.<name>]` `min`/`max`/`choices` constraints.
     pub fn set_params(&mut self, overrides: &BTreeMap<String, Value>) -> Result<(), DagError> {
+        self.set_params_with_bounds(overrides, true)
+    }
+
+    /// Mutates declared top-level `[params]` in place, optionally bypassing `min`/`max`/`choices` checks.
+    pub fn set_params_with_bounds(
+        &mut self,
+        overrides: &BTreeMap<String, Value>,
+        enforce_bounds: bool,
+    ) -> Result<(), DagError> {
         if overrides.is_empty() {
             return Ok(());
         }
         let declared: Vec<&str> = self.params.keys().map(String::as_str).collect();
-        for k in overrides.keys() {
+        for (k, v) in overrides {
             if !self.params.contains_key(k) {
                 return Err(DagError::Param(format_missing_key(
                     "declared top-level [params] key",
                     k,
                     &declared,
                 )));
+            }
+            if enforce_bounds && let Some(spec) = self.param_specs.get(k) {
+                spec.validate_value(k, v)?;
             }
         }
         for (k, v) in overrides {
@@ -481,6 +710,19 @@ impl GraphIr {
             }
         }
         Ok(())
+    }
+
+    /// Applies a named `[presets.<name>]` override set onto this graph.
+    pub fn apply_preset(&mut self, preset_name: &str) -> Result<(), DagError> {
+        let Some(preset) = self.presets.get(preset_name).cloned() else {
+            let available: Vec<&str> = self.presets.keys().map(String::as_str).collect();
+            return Err(DagError::Param(format_missing_key(
+                "preset",
+                preset_name,
+                &available,
+            )));
+        };
+        self.set_params(&preset)
     }
 
     /// Inserts or replaces a node in both concrete `nodes` and the underlying parameterized template (if active).
@@ -662,7 +904,10 @@ impl GraphIr {
         }
 
         Ok(Cow::Owned(GraphIr {
+            meta: self.meta.clone(),
             params: self.params.clone(),
+            param_specs: self.param_specs.clone(),
+            presets: self.presets.clone(),
             subgraphs: self.subgraphs.clone(),
             nodes: expanded_nodes,
             output: self.output.clone(),
@@ -733,7 +978,10 @@ impl GraphIr {
         )?;
 
         Ok(GraphIr {
+            meta: None,
             params: BTreeMap::new(),
+            param_specs: BTreeMap::new(),
+            presets: BTreeMap::new(),
             subgraphs: self.subgraphs.clone(),
             nodes: expanded_nodes,
             output: Some(OutputSpec {
@@ -1161,8 +1409,9 @@ fn expand_node_into(
         }
     }
 
-    // Merge declared default params with caller's overrides (strictly rejecting undeclared arg names!)
-    let mut effective_params = sub_def.params.clone();
+    // Merge declared default params (flattening rich `{ default, min, max, ... }` specs if present)
+    // with caller's overrides (strictly rejecting undeclared arg names!)
+    let (mut effective_params, sub_specs) = split_rich_params(sub_def.params.clone())?;
     for (arg_k, arg_v) in &call.args {
         if !effective_params.contains_key(arg_k) {
             let valid: Vec<&str> = effective_params.keys().map(String::as_str).collect();
@@ -1172,6 +1421,9 @@ fn expand_node_into(
                     "unknown argument '{arg_k}' passed to subgraph '{sub_id}' (declared params: {valid:?})"
                 ),
             });
+        }
+        if let Some(spec) = sub_specs.get(arg_k) {
+            spec.validate_value(arg_k, arg_v)?;
         }
         effective_params.insert(arg_k.clone(), arg_v.clone());
     }

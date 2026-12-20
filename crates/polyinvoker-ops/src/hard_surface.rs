@@ -1162,9 +1162,6 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
     let existing_vtx_uv = input
         .get_attrib(AttributeDomain::Vertex, "uv")
         .and_then(AttributeColumn::as_vec2);
-    let existing_vtx_n = input
-        .get_attrib(AttributeDomain::Vertex, "N")
-        .and_then(AttributeColumn::as_vec3);
     let offset = Vec2::from_array(params.offset);
 
     // Compute selected-geometry AABB center & axial height bounds for cylindrical / spherical projection.
@@ -1295,13 +1292,15 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
             continue;
         }
 
-        // Compute geometric face normal consistently so Box faces never cross seams within one polygon
+        // Compute geometric face normal consistently (translated relative to vertex 0 to avoid
+        // floating-point cancellation on small triangles far from the origin).
         let pts = input.topology.prim_points(prim_idx);
+        let p_ref = positions[pts[0] as usize];
         let mut fn_v = Vec3::ZERO;
-        for i in 0..pts.len() {
-            let p0 = positions[pts[i] as usize];
-            let p1 = positions[pts[(i + 1) % pts.len()] as usize];
-            fn_v += p0.cross(p1);
+        for i in 1..(pts.len() - 1) {
+            let e1 = positions[pts[i] as usize] - p_ref;
+            let e2 = positions[pts[i + 1] as usize] - p_ref;
+            fn_v += e1.cross(e2);
         }
         fn_v = fn_v.normalize_or_zero();
         if fn_v == Vec3::ZERO {
@@ -1311,6 +1310,13 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
         let ax = fn_v.x.abs();
         let ay = fn_v.y.abs();
         let az = fn_v.z.abs();
+        let sx = fn_v.x.signum();
+        let sy = fn_v.y.signum();
+        let sz = fn_v.z.signum();
+        let tri_wx = ax.powi(4);
+        let tri_wy = ay.powi(4);
+        let tri_wz = az.powi(4);
+        let tri_wsum = (tri_wx + tri_wy + tri_wz).max(1e-6);
 
         for v in range {
             let p = positions[input.topology.vertex_to_point[v] as usize];
@@ -1318,23 +1324,18 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
                 UvProjectMode::Planar => Vec2::new(p.dot(planar_u), p.dot(planar_v)),
                 UvProjectMode::Box => {
                     if ax >= ay && ax >= az {
-                        Vec2::new(p.z * fn_v.x.signum(), p.y)
+                        Vec2::new(-p.z * sx, p.y)
                     } else if ay >= ax && ay >= az {
-                        Vec2::new(p.x, p.z * fn_v.y.signum())
+                        Vec2::new(p.x, -p.z * sy)
                     } else {
-                        Vec2::new(p.x * fn_v.z.signum(), p.y)
+                        Vec2::new(p.x * sz, p.y)
                     }
                 }
                 UvProjectMode::Triplanar => {
-                    let vn = existing_vtx_n.map_or(fn_v, |ns| ns[v]).normalize_or(fn_v);
-                    let wx = vn.x.abs().powi(4);
-                    let wy = vn.y.abs().powi(4);
-                    let wz = vn.z.abs().powi(4);
-                    let wsum = (wx + wy + wz).max(1e-6);
-                    let ux = Vec2::new(p.z * vn.x.signum(), p.y);
-                    let uy = Vec2::new(p.x, p.z * vn.y.signum());
-                    let uz = Vec2::new(p.x * vn.z.signum(), p.y);
-                    (ux * wx + uy * wy + uz * wz) / wsum
+                    let ux = Vec2::new(-p.z * sx, p.y);
+                    let uy = Vec2::new(p.x, -p.z * sy);
+                    let uz = Vec2::new(p.x * sz, p.y);
+                    (ux * tri_wx + uy * tri_wy + uz * tri_wz) / tri_wsum
                 }
                 UvProjectMode::Cylindrical | UvProjectMode::Spherical => unreachable!(),
             };

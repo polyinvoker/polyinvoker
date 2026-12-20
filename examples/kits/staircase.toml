@@ -6,17 +6,99 @@
 #   polyi eval examples/kits/staircase.toml --out out/staircase.glb --render out/staircase.png
 #   polyi eval examples/kits/staircase.toml -p steps=14 -p total_rise=3.0 -p total_run=4.2 -p width=1.2 --out out/tall_stairs.glb
 
-[params]
-steps = 10
-width = 1.40
-total_rise = 2.40
-total_run = 3.20
-tread_thickness = 0.065
-tread_overhang = 0.035
-stringer_depth = 0.34
-stringer_thickness = 0.055
-railing_height = 0.92
-seed = 7
+[meta]
+name = "Open-Riser Timber Staircase"
+version = "0.5.0"
+description = "Parametric architectural staircase with beveled oak treads, clipped blackened-steel stringers, and dual balustrade handrails."
+tags = ["architecture", "stairs", "timber", "steel"]
+author = "PolyInvoker"
+
+[params.steps]
+default = 10
+min = 6
+max = 18
+step = 1
+description = "Number of staircase treads"
+
+[params.width]
+default = 1.40
+min = 0.85
+max = 2.40
+step = 0.05
+description = "Clear tread width between stringers (m)"
+
+[params.total_rise]
+default = 2.40
+min = 1.50
+max = 3.80
+step = 0.10
+description = "Total vertical floor-to-floor rise (m)"
+
+[params.total_run]
+default = 3.20
+min = 2.20
+max = 5.00
+step = 0.10
+description = "Total horizontal flight run (m)"
+
+[params.tread_thickness]
+default = 0.065
+min = 0.040
+max = 0.095
+step = 0.005
+description = "Individual oak tread slab thickness (m)"
+
+[params.tread_overhang]
+default = 0.035
+min = 0.015
+max = 0.060
+step = 0.005
+description = "Front nosing overhang per tread (m)"
+
+[params.stringer_depth]
+default = 0.34
+min = 0.24
+max = 0.48
+step = 0.02
+description = "Structural steel stringer beam depth (m)"
+
+[params.stringer_thickness]
+default = 0.055
+min = 0.035
+max = 0.090
+step = 0.005
+description = "Steel stringer plate thickness (m)"
+
+[params.railing_height]
+default = 0.92
+min = 0.80
+max = 1.15
+step = 0.05
+description = "Balustrade handrail height above stringer line (m)"
+
+[params.seed]
+default = 7
+min = 1
+max = 999
+step = 1
+description = "Deterministic oak wood-grain variation seed"
+
+[presets.compact_loft]
+steps = 8
+width = 1.00
+total_rise = 2.10
+total_run = 2.40
+railing_height = 0.90
+seed = 11
+
+[presets.grand_lobby]
+steps = 14
+width = 2.10
+total_rise = 3.20
+total_run = 4.40
+tread_thickness = 0.075
+stringer_depth = 0.40
+seed = 23
 
 # ------------------------------------------------------------------------------
 # 1. Oak treads (one beveled board, arrayed up the flight)
@@ -115,6 +197,13 @@ inputs = ["posts_one_side"]
 count = 2
 total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
 
+[nodes.posts_waived]
+op = "attrib_create"
+inputs = ["posts"]
+domain = "primitive"
+name = "allow_intersect"
+value = 1
+
 [nodes.rail_path]
 op = "curve"
 mode = "polyline"
@@ -138,7 +227,7 @@ total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
 
 [nodes.steel_parts]
 op = "merge"
-inputs = ["stringers", "posts", "rails"]
+inputs = ["stringers", "posts_waived", "rails"]
 
 [nodes.steel_tint]
 op = "attrib_expr"

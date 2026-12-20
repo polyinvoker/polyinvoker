@@ -1,0 +1,491 @@
+# Geometry-Driven Flagship Kit: Faceted Sci-Fi Hull Auto-Outfitter
+#
+# Demonstrates the full PolyInvoker v0.5.0 Geometry-Driven Modeling pipeline:
+#   1. Builds a tapered faceted sci-fi equipment hull (4 / 6 / 8 sides) with sloped roof cap;
+#   2. Automatically segments planar faces & computes OBB spans via `segment_regions(mode="planar")`;
+#   3. Selects qualified tilted hull faces purely from geometric attributes (`@region_area`, `@N`, `@region_u_len`, `@region_v_len`);
+#   4. Runs `for_each(piece_attrib="region_id", align_to_local_frame=true)` across every qualified facet,
+#      extracting each facet's exact trapezoidal boundary via `extract_curves(mode="boundary")` and
+#      generating a bespoke inset industrial louver vent panel (bezel + ribs + louvers + bolts)
+#      seated flush on the hull surface with zero floating parts, zero penetrations, and zero overhang.
+#
+#   polyi kit info examples/kits/hull_panel_outfitter.toml
+#   polyi kit verify examples/kits/hull_panel_outfitter.toml --extremes --strict --detect-intersections
+#   polyi eval examples/kits/hull_panel_outfitter.toml --preset octagonal_pod --render out/hull.png
+
+[meta]
+name = "Faceted Hull Auto-Outfitter"
+version = "0.5.0"
+description = "Geometry-driven sci-fi hull outfitter that segments arbitrary planar facets, extracts exact face boundaries, and mounts adaptive louver vent panels flush on every qualified tilted face via for_each."
+tags = ["sci-fi", "industrial", "geometry_driven", "for_each", "hda"]
+author = "PolyInvoker"
+
+[params.hull_sides]
+default = 6
+choices = [4, 6, 8]
+description = "Number of primary hull armor facets around the perimeter"
+
+[params.hull_radius]
+default = 0.95
+min = 0.72
+max = 1.45
+step = 0.05
+description = "Base hull circumradius at ground level (m)"
+
+[params.hull_height]
+default = 0.82
+min = 0.56
+max = 1.25
+step = 0.04
+description = "Primary sloped bulkhead height (m)"
+
+[params.top_taper]
+default = 0.76
+min = 0.62
+max = 0.94
+step = 0.04
+description = "Top-to-base taper ratio controlling armor facet tilt angle"
+
+[params.edge_margin]
+default = 0.055
+min = 0.035
+max = 0.090
+step = 0.005
+description = "Armor margin inset from each facet perimeter to the vent bezel (m)"
+
+[params.frame_width]
+default = 0.034
+min = 0.026
+max = 0.048
+step = 0.004
+description = "Mounted vent bezel border width (m)"
+
+[params.frame_depth]
+default = 0.026
+min = 0.018
+max = 0.042
+step = 0.002
+description = "Mounted vent bezel outward thickness along face normal (m)"
+
+[params.louver_pitch]
+default = 0.046
+min = 0.034
+max = 0.068
+step = 0.004
+description = "Center-to-center louver slat pitch on each mounted panel (m)"
+
+[params.bolt_pitch]
+default = 0.14
+min = 0.10
+max = 0.22
+step = 0.02
+description = "Perimeter bolt spacing around each mounted bezel (m)"
+
+[presets.hex_turret]
+hull_sides = 6
+hull_radius = 1.05
+hull_height = 0.85
+top_taper = 0.72
+edge_margin = 0.055
+louver_pitch = 0.044
+
+[presets.octagonal_pod]
+hull_sides = 8
+hull_radius = 1.25
+hull_height = 0.96
+top_taper = 0.80
+edge_margin = 0.050
+louver_pitch = 0.048
+
+[presets.box_generator]
+hull_sides = 4
+hull_radius = 0.88
+hull_height = 0.74
+top_taper = 0.88
+edge_margin = 0.060
+louver_pitch = 0.046
+
+[inspection]
+profile = "mechanical"
+detect_intersections = true
+
+# ==============================================================================
+# Per-Facet Subgraph invoked by `for_each(align_to_local_frame = true)`
+# Input `$piece`: single planar hull face aligned to Y = 0, outward normal = +Y.
+# Auto-injected params: `piece_u_len`, `piece_v_len` (exact OBB extents in meters).
+# ==============================================================================
+[subgraphs.region_vent_panel]
+input_ports = ["piece"]
+
+[subgraphs.region_vent_panel.params]
+piece_u_len = 0.80
+piece_v_len = 0.70
+edge_margin = 0.055
+frame_width = 0.034
+frame_depth = 0.026
+louver_pitch = 0.046
+louver_thick = 0.013
+rib_width = 0.013
+rib_spacing = 0.26
+bolt_pitch = 0.14
+bolt_radius = 0.006
+bevel_width = 0.0035
+
+[subgraphs.region_vent_panel.nodes.face_boundary]
+op = "extract_curves"
+inputs = ["$piece"]
+mode = "boundary"
+
+[subgraphs.region_vent_panel.nodes.outer_contour]
+op = "offset_curve"
+inputs = ["face_boundary"]
+mode = "offset"
+distance = "$eval(-edge_margin)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.inner_aperture]
+op = "offset_curve"
+inputs = ["outer_contour"]
+mode = "offset"
+distance = "$eval(-frame_width)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.bezel_raw]
+op = "extrude"
+inputs = ["outer_contour", "inner_aperture"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$frame_depth"
+
+[subgraphs.region_vent_panel.nodes.bezel_caps_grp]
+op = "group_by_expr"
+inputs = ["bezel_raw"]
+domain = "primitive"
+group_name = "bezel_caps"
+expr = "abs(@N.y) > 0.5"
+
+[subgraphs.region_vent_panel.nodes.bezel_beveled]
+op = "bevel"
+inputs = ["bezel_caps_grp"]
+group = "bezel_caps"
+width = "$bevel_width"
+segments = 1
+angle_threshold_deg = 35.0
+
+[subgraphs.region_vent_panel.nodes.bezel_grp]
+op = "group_by_expr"
+inputs = ["bezel_beveled"]
+domain = "primitive"
+group_name = "vent_bezel"
+expr = "1"
+
+[subgraphs.region_vent_panel.nodes.bezel_mat]
+op = "tag"
+inputs = ["bezel_grp"]
+domain = "primitive"
+name = "material"
+value = "bezel_steel"
+
+[subgraphs.region_vent_panel.nodes.bezel_cd]
+op = "attrib_expr"
+inputs = ["bezel_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.14, 0.16, 0.19, 1.0);"
+
+# Stiffening ribs clipped cleanly to inner_aperture
+[subgraphs.region_vent_panel.nodes.rib_proto]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  ["$eval(-rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval(-piece_v_len * 0.65 - 0.3)"],
+  ["$eval( rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval(-piece_v_len * 0.65 - 0.3)"],
+  ["$eval( rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval( piece_v_len * 0.65 + 0.3)"],
+  ["$eval(-rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval( piece_v_len * 0.65 + 0.3)"],
+]
+
+[subgraphs.region_vent_panel.nodes.rib_strips]
+op = "array"
+inputs = ["rib_proto"]
+count = "$eval(min(13, int(floor(max(1.0, piece_u_len / rib_spacing) * 0.5)) * 2 + 1))"
+translate = ["$rib_spacing", 0.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.ribs_2d]
+op = "offset_curve"
+inputs = ["rib_strips", "inner_aperture"]
+mode = "intersect"
+distance = -0.00008
+plane_normal = [0.0, 1.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.ribs_ext]
+op = "extrude"
+inputs = ["ribs_2d"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$eval(max(0.002, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.42))"
+
+[subgraphs.region_vent_panel.nodes.ribs_placed]
+op = "transform"
+inputs = ["ribs_ext"]
+translate = [0.0, "$eval(bevel_width + 0.001)", 0.0]
+
+[subgraphs.region_vent_panel.nodes.ribs_grp]
+op = "group_by_expr"
+inputs = ["ribs_placed"]
+domain = "primitive"
+group_name = "vent_ribs"
+expr = "1"
+
+[subgraphs.region_vent_panel.nodes.ribs_mat]
+op = "tag"
+inputs = ["ribs_grp"]
+domain = "primitive"
+name = "material"
+value = "dark_chassis"
+
+[subgraphs.region_vent_panel.nodes.ribs_cd]
+op = "attrib_expr"
+inputs = ["ribs_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.05, 0.06, 0.07, 1.0);"
+
+# Louver slats clipped cleanly to inner_aperture
+[subgraphs.region_vent_panel.nodes.louver_proto]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  ["$eval(-piece_u_len * 0.65 - 0.3)", 0.0, "$eval(-louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
+  ["$eval( piece_u_len * 0.65 + 0.3)", 0.0, "$eval(-louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
+  ["$eval( piece_u_len * 0.65 + 0.3)", 0.0, "$eval( louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
+  ["$eval(-piece_u_len * 0.65 - 0.3)", 0.0, "$eval( louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
+]
+
+[subgraphs.region_vent_panel.nodes.louver_strips]
+op = "array"
+inputs = ["louver_proto"]
+count = "$eval(min(45, int(floor(max(1.0, piece_v_len / louver_pitch) * 0.55)) * 2 + 1))"
+translate = [0.0, 0.0, "$louver_pitch"]
+
+[subgraphs.region_vent_panel.nodes.louvers_2d]
+op = "offset_curve"
+inputs = ["louver_strips", "inner_aperture"]
+mode = "intersect"
+distance = -0.00008
+plane_normal = [0.0, 1.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.louvers_ext]
+op = "extrude"
+inputs = ["louvers_2d"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$eval(max(0.0025, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.58))"
+
+[subgraphs.region_vent_panel.nodes.louvers_placed]
+op = "transform"
+inputs = ["louvers_ext"]
+translate = [0.0, "$eval(bevel_width + 0.00108 + max(0.002, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.42))", 0.0]
+
+[subgraphs.region_vent_panel.nodes.louvers_grp]
+op = "group_by_expr"
+inputs = ["louvers_placed"]
+domain = "primitive"
+group_name = "vent_louvers"
+expr = "1"
+
+[subgraphs.region_vent_panel.nodes.louvers_mat]
+op = "tag"
+inputs = ["louvers_grp"]
+domain = "primitive"
+name = "material"
+value = "anodized_louver"
+
+[subgraphs.region_vent_panel.nodes.louvers_cd]
+op = "attrib_expr"
+inputs = ["louvers_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.38, 0.42, 0.46, 1.0);"
+
+# Perimeter mounting bolts seated flush on top of the bezel
+[subgraphs.region_vent_panel.nodes.bolt_loop]
+op = "offset_curve"
+inputs = ["outer_contour"]
+mode = "offset"
+distance = "$eval(-frame_width * 0.5)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[subgraphs.region_vent_panel.nodes.bolt_pts]
+op = "resample"
+inputs = ["bolt_loop"]
+segment_length = "$bolt_pitch"
+
+[subgraphs.region_vent_panel.nodes.bolt_pts_top]
+op = "transform"
+inputs = ["bolt_pts"]
+translate = [0.0, "$eval(frame_depth + 0.00008)", 0.0]
+
+[subgraphs.region_vent_panel.nodes.bolt_frames]
+op = "orient_frame"
+inputs = ["bolt_pts_top"]
+up_axis = [0.0, 1.0, 0.0]
+use_parallel_transport = false
+
+[subgraphs.region_vent_panel.nodes.bolt_proto]
+op = "cylinder"
+radius = "$bolt_radius"
+height = 0.006
+segments = 6
+center = [0.0, 0.003, 0.0]
+
+[subgraphs.region_vent_panel.nodes.bolts_placed]
+op = "copy_to_points"
+inputs = ["bolt_proto", "bolt_frames"]
+align_to_normal = true
+
+[subgraphs.region_vent_panel.nodes.bolts_grp]
+op = "group_by_expr"
+inputs = ["bolts_placed"]
+domain = "primitive"
+group_name = "vent_bolts"
+expr = "1"
+
+[subgraphs.region_vent_panel.nodes.bolts_mat]
+op = "tag"
+inputs = ["bolts_grp"]
+domain = "primitive"
+name = "material"
+value = "stainless_bolt"
+
+[subgraphs.region_vent_panel.nodes.bolts_cd]
+op = "attrib_expr"
+inputs = ["bolts_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.68, 0.72, 0.76, 1.0);"
+
+[subgraphs.region_vent_panel.nodes.panel_out]
+op = "merge"
+inputs = ["bezel_cd", "ribs_cd", "louvers_cd", "bolts_cd"]
+source_attrib = "vent_part"
+
+[subgraphs.region_vent_panel.output]
+target = "panel_out"
+
+# ==============================================================================
+# 1. Host Sci-Fi Faceted Hull (tapered frustum + beveled top cap + armor tint)
+# ==============================================================================
+[nodes.hull_cyl]
+op = "cylinder"
+radius = "$hull_radius"
+height = "$hull_height"
+segments = "$hull_sides"
+center = [0.0, "$eval(hull_height * 0.5)", 0.0]
+
+[nodes.hull_tapered]
+op = "attrib_expr"
+inputs = ["hull_cyl"]
+domain = "point"
+expr = "t = clamp(@P.y / ${hull_height}, 0.0, 1.0); s = mix(1.0, ${top_taper}, t); @P = vec3(@P.x * s, @P.y, @P.z * s);"
+
+[nodes.hull_normals]
+op = "normals"
+inputs = ["hull_tapered"]
+mode = "flat"
+
+[nodes.hull_cap_grp]
+op = "group_by_expr"
+inputs = ["hull_normals"]
+domain = "primitive"
+group_name = "hull_top"
+expr = "@N.y > 0.9"
+
+[nodes.hull_crowned]
+op = "extrude"
+inputs = ["hull_cap_grp"]
+group = "hull_top"
+steps = [[0.10, 0.08], [0.06, 0.03]]
+
+[nodes.hull_body_grp]
+op = "group_by_expr"
+inputs = ["hull_crowned"]
+domain = "primitive"
+group_name = "hull_body"
+expr = "1"
+
+[nodes.hull_mat]
+op = "tag"
+inputs = ["hull_body_grp"]
+domain = "primitive"
+name = "material"
+value = "hull_armor"
+
+[nodes.hull_cd]
+op = "attrib_expr"
+inputs = ["hull_mat"]
+domain = "point"
+expr = "shade = 0.85 + 0.15 * clamp(@P.y / ${hull_height}, 0.0, 1.0); @Cd = vec4(0.24 * shade, 0.28 * shade, 0.30 * shade, 1.0);"
+
+# ==============================================================================
+# 2. Geometry-Driven Surface Segmentation & Automatic Per-Facet Outfitting
+# ==============================================================================
+[nodes.hull_regions]
+op = "segment_regions"
+inputs = ["hull_cd"]
+mode = "planar"
+angle_threshold_deg = 12.0
+min_area = 0.08
+
+[nodes.usable_facets]
+op = "group_by_expr"
+inputs = ["hull_regions"]
+domain = "primitive"
+group_name = "usable_panels"
+expr = "@N.y > -0.2 && @N.y < 0.72 && @region_area >= 0.16 && @region_u_len >= 0.35 && @region_v_len >= 0.35"
+
+[nodes.mounted_vents]
+op = "for_each"
+inputs = ["usable_facets"]
+piece_attrib = "region_id"
+group = "usable_panels"
+align_to_local_frame = true
+subgraph = "region_vent_panel"
+[nodes.mounted_vents.args]
+edge_margin = "$edge_margin"
+frame_width = "$frame_width"
+frame_depth = "$frame_depth"
+louver_pitch = "$louver_pitch"
+bolt_pitch = "$bolt_pitch"
+
+# ==============================================================================
+# 3. Assemble Host Hull + Auto-Mounted Facet Vents & Box UV Project
+# ==============================================================================
+[nodes.assembled]
+op = "merge"
+inputs = ["hull_cd", "mounted_vents"]
+source_attrib = "assembly_part"
+
+[nodes.textured]
+op = "uv_project"
+inputs = ["assembled"]
+mode = "box"
+scale = 1.0
+
+[output]
+target = "textured"
+assertions = [
+  "bbox.min.y >= -0.001",
+  "has_nan == false",
+  "is_manifold == true",
+  "is_watertight == true",
+  "degenerate_faces == 0",
+  "floating_components == 0",
+  "intersecting_pairs == 0",
+  "group_contacts(\"vent_bezel\", \"hull_body\") == true",
+  "group_contacts(\"vent_louvers\", \"vent_bezel\") == true",
+  "group_contacts(\"vent_bolts\", \"vent_bezel\") == true",
+]

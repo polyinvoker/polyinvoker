@@ -685,6 +685,48 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 self.assertEqual(reg_mcp["regression"]["first_regression_node"], "bad_merge")
                 mcp.close_session(all_sessions=True)
 
+    def test_v05_hda_kit_info_and_verify_e2e(self) -> None:
+        kit_toml = """
+[meta]
+name = "SDK Test Kit"
+version = "0.5.0"
+
+[params.w]
+default = 1.0
+min = 0.5
+max = 2.0
+step = 0.25
+description = "Width"
+
+[presets.narrow]
+w = 0.5
+
+[nodes.b]
+op = "box"
+size = ["$w", 0.5, 0.5]
+center = [0.0, 0.25, 0.0]
+
+[output]
+target = "b"
+assertions = ["is_manifold == true", "is_watertight == true"]
+"""
+        with tempfile.TemporaryDirectory(prefix="polyi_kit_sdk_") as tmp:
+            kit_path = Path(tmp) / "test_kit.toml"
+            kit_path.write_text(kit_toml, encoding="utf-8")
+
+            info = self.polyi.kit_info(kit_path)
+            self.assertEqual(info["meta"]["name"], "SDK Test Kit")
+            self.assertEqual(info["params"]["w"]["min"], 0.5)
+
+            ver = self.polyi.kit_verify(kit_path, extremes=True, random=2, strict=True, detect_intersections=True)
+            self.assertTrue(ver["passed"])
+            self.assertEqual(ver["total_cases"], 6)
+
+            with McpClient(root=tmp, binary=self.polyi.binary) as mcp:
+                mver = mcp.verify_kit(path="test_kit.toml", extremes=True, strict=True, detect_intersections=True)
+                self.assertTrue(mver["passed"])
+                self.assertEqual(mver["total_cases"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

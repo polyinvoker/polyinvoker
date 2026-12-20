@@ -4,14 +4,76 @@
 # Override opening width/height cleanly from CLI or MCP:
 #   polyi eval examples/kits/stone_archway.toml -p opening_width=2.2 -p opening_height=2.4 --out out/wide_arch.glb
 
-[params]
-wall_width = 3.4
-wall_height = 3.6
-wall_thickness = 0.7
-opening_width = 1.6
-opening_height = 1.7
-bevel_width = 0.02
-material = "sandstone"
+[meta]
+name = "Stone Archway"
+version = "0.5.0"
+description = "Parametric masonry wall portal with boolean semi-circular arch cutout, chamfered stone edges, weathering vertex tint, and box UVs."
+tags = ["architecture", "masonry", "archway", "stone"]
+author = "PolyInvoker"
+
+[params.wall_width]
+default = 3.4
+min = 2.6
+max = 6.0
+step = 0.2
+description = "Total wall span along X (m)"
+
+[params.wall_height]
+default = 3.6
+min = 2.9
+max = 5.5
+step = 0.1
+description = "Total wall height along Y (m)"
+
+[params.wall_thickness]
+default = 0.7
+min = 0.35
+max = 1.4
+step = 0.05
+description = "Wall depth along Z (m)"
+
+[params.opening_width]
+default = 1.6
+min = 1.0
+max = 2.2
+step = 0.1
+description = "Clear arch passage width (m)"
+
+[params.opening_height]
+default = 1.7
+min = 1.2
+max = 2.1
+step = 0.1
+description = "Springing height of the arch semicircle (m)"
+
+[params.bevel_width]
+default = 0.02
+min = 0.005
+max = 0.045
+step = 0.005
+description = "Stone edge chamfer width (m)"
+
+[params.material]
+default = "sandstone"
+choices = ["sandstone", "limestone", "basalt", "granite", "marble"]
+description = "Assigned masonry material tag"
+
+[presets.narrow_cloister]
+wall_width = 2.8
+wall_height = 3.4
+wall_thickness = 0.55
+opening_width = 1.1
+opening_height = 1.8
+material = "limestone"
+
+[presets.grand_gate]
+wall_width = 5.0
+wall_height = 4.6
+wall_thickness = 1.1
+opening_width = 2.2
+opening_height = 2.1
+bevel_width = 0.03
+material = "basalt"
 
 # Unit wall block scaled cleanly to arbitrary dimensions
 [nodes.unit_wall]

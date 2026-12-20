@@ -1,3 +1,4 @@
+pub mod kit_cmd;
 pub mod mcp;
 pub mod pack_cmd;
 pub mod serve;
@@ -203,9 +204,17 @@ enum Commands {
         /// Path to Graph IR file (.toml or .json), or '-' to read from stdin
         graph: PathBuf,
 
+        /// Apply a named `[presets.<name>]` parameter preset before `--param` overrides
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+
         /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+
+        /// Bypass declared `[params.<name>]` min/max/choices bounds checks for `-p` overrides
+        #[arg(long)]
+        allow_out_of_range: bool,
 
         /// Override target node name from '[output].target'
         #[arg(short, long)]
@@ -280,9 +289,17 @@ enum Commands {
         #[arg(short, long = "out")]
         output: PathBuf,
 
+        /// Apply a named `[presets.<name>]` parameter preset before `--param` overrides
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+
         /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+
+        /// Bypass declared `[params.<name>]` min/max/choices bounds checks for `-p` overrides
+        #[arg(long)]
+        allow_out_of_range: bool,
 
         /// Override target node name from '[output].target'
         #[arg(short, long)]
@@ -322,9 +339,17 @@ enum Commands {
         /// Path to Graph IR file (.toml/.json), mesh file (.glb/.gltf/.obj), or '-' to read Graph IR from stdin
         graph: PathBuf,
 
+        /// Apply a named `[presets.<name>]` parameter preset before `--param` overrides
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+
         /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+
+        /// Bypass declared `[params.<name>]` min/max/choices bounds checks for `-p` overrides
+        #[arg(long)]
+        allow_out_of_range: bool,
 
         /// Specific node to inspect (defaults to '[output].target')
         #[arg(short, long)]
@@ -379,9 +404,17 @@ enum Commands {
         #[arg(long)]
         after: String,
 
+        /// Apply a named `[presets.<name>]` parameter preset before `--param` overrides
+        #[arg(long, value_name = "PRESET")]
+        preset: Option<String>,
+
         /// Override top-level `[params]` entries (repeatable: `-p width=2.4 -p steps=12`)
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+
+        /// Bypass declared `[params.<name>]` min/max/choices bounds checks for `-p` overrides
+        #[arg(long)]
+        allow_out_of_range: bool,
 
         /// Render a zoomed-in diagnostic PNG around the affected/regressed region on `after`
         #[arg(long, value_name = "PNG_PATH")]
@@ -501,6 +534,12 @@ enum Commands {
         allow_failed_assertions: bool,
     },
 
+    /// Inspect or exhaustively verify a declarative HDA kit (.toml/.json with `[meta]`, `[params.*]`, `[presets.*]`)
+    Kit {
+        #[command(subcommand)]
+        command: KitCommands,
+    },
+
     /// Start a local interactive 3D web preview server (.toml/.json parameterized studio, .glb/.gltf viewer, or built-in --demo)
     Serve {
         /// Path to Graph IR (.toml/.json), binary .glb/.gltf file, or '-' for stdin (omit when using --demo)
@@ -543,6 +582,66 @@ enum Commands {
         /// Restrict Graph IR subgraph/import_glb reads to this workspace directory
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KitFormatArg {
+    Json,
+    Markdown,
+}
+
+#[derive(Debug, Subcommand)]
+enum KitCommands {
+    /// Print structured JSON metadata, parameter specifications, presets, assertions, and subgraphs for a kit
+    Info {
+        /// Path to kit Graph IR file (.toml or .json), or '-' to read from stdin
+        graph: PathBuf,
+
+        /// Emit compact single-line JSON output
+        #[arg(long)]
+        compact: bool,
+    },
+
+    /// Verify default, all `[presets.*]`, optional parameter extremes (`--extremes`), and random samples (`--random N`)
+    Verify {
+        /// Path to kit Graph IR file (.toml or .json), or '-' to read from stdin
+        graph: PathBuf,
+
+        /// Sweep one-at-a-time declared `min`, `max`, and every `choices` value for all bounded parameters
+        #[arg(long)]
+        extremes: bool,
+
+        /// Additionally evaluate N deterministic random parameter samples within declared bounds/choices (max 1024)
+        #[arg(long, default_value_t = 0)]
+        random: usize,
+
+        /// Deterministic PRNG seed used with `--random`
+        #[arg(long, default_value_t = 1337)]
+        seed: u64,
+
+        /// Treat warnings (floating components, intersections, open boundaries, Z-fighting) as failures (exit code 2)
+        #[arg(long)]
+        strict: bool,
+
+        /// Allow out-of-range overrides when evaluating presets/cases
+        #[arg(long)]
+        allow_out_of_range: bool,
+
+        /// Override target node name from '[output].target'
+        #[arg(short, long)]
+        node: Option<String>,
+
+        /// Output format (`json` or `markdown`)
+        #[arg(long, value_enum, default_value_t = KitFormatArg::Json)]
+        format: KitFormatArg,
+
+        /// Emit compact single-line JSON output (when `--format json`)
+        #[arg(long)]
+        compact: bool,
+
+        #[command(flatten)]
+        inspection: InspectionArgs,
     },
 }
 
@@ -1450,7 +1549,9 @@ fn run() -> Result<ExitCode> {
     match cli.command {
         Commands::Eval {
             graph,
+            preset,
             params,
+            allow_out_of_range,
             node,
             assertions,
             outputs,
@@ -1469,8 +1570,11 @@ fn run() -> Result<ExitCode> {
             inspection,
         } => {
             let mut ir = load_graph_ir(&graph)?;
+            if let Some(preset_name) = &preset {
+                ir.apply_preset(preset_name)?;
+            }
             let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params(&overrides)?;
+            ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
             let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
             let engine = DagEngine::new();
 
@@ -1573,7 +1677,9 @@ fn run() -> Result<ExitCode> {
         Commands::Render {
             graph,
             output,
+            preset,
             params,
+            allow_out_of_range,
             node,
             color_mode,
             views,
@@ -1588,8 +1694,11 @@ fn run() -> Result<ExitCode> {
                     .with_context(|| format!("failed to import mesh '{}'", graph.display()))?
             } else {
                 let mut ir = load_graph_ir(&graph)?;
+                if let Some(preset_name) = &preset {
+                    ir.apply_preset(preset_name)?;
+                }
                 let overrides = parse_param_overrides(&params, &ir)?;
-                ir.set_params(&overrides)?;
+                ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
                 let engine = DagEngine::new();
                 let no_inspect = InspectionOptions {
                     level: InspectionLevel::None,
@@ -1635,7 +1744,9 @@ fn run() -> Result<ExitCode> {
 
         Commands::Inspect {
             graph,
+            preset,
             params,
+            allow_out_of_range,
             node,
             all_nodes,
             find_regression,
@@ -1695,8 +1806,11 @@ fn run() -> Result<ExitCode> {
                 }
             } else {
                 let mut ir = load_graph_ir(&graph)?;
+                if let Some(preset_name) = &preset {
+                    ir.apply_preset(preset_name)?;
+                }
                 let overrides = parse_param_overrides(&params, &ir)?;
-                ir.set_params(&overrides)?;
+                ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
                 let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
                 let engine = DagEngine::new();
 
@@ -1800,14 +1914,19 @@ fn run() -> Result<ExitCode> {
             graph,
             before,
             after,
+            preset,
             params,
+            allow_out_of_range,
             auto_focus,
             compact,
             inspection,
         } => {
             let mut ir = load_graph_ir(&graph)?;
+            if let Some(preset_name) = &preset {
+                ir.apply_preset(preset_name)?;
+            }
             let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params(&overrides)?;
+            ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
             let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
             let engine = DagEngine::new();
             let (diff, after_geo) = engine.compare_nodes(&ir, &before, &after, &insp_opts)?;
@@ -2094,6 +2213,55 @@ fn run() -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Kit { command } => match command {
+            KitCommands::Info { graph, compact } => {
+                let ir = load_graph_ir(&graph)?;
+                let source = graph.display().to_string();
+                let info = kit_cmd::build_kit_info(&ir, &source);
+                print_json(&info, compact)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            KitCommands::Verify {
+                graph,
+                extremes,
+                random,
+                seed,
+                strict,
+                allow_out_of_range,
+                node,
+                format,
+                compact,
+                inspection,
+            } => {
+                let ir = load_graph_ir(&graph)?;
+                let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
+                let engine = DagEngine::new();
+                let source = graph.display().to_string();
+                let report = kit_cmd::verify_kit_with_engine(
+                    &engine,
+                    &ir,
+                    &source,
+                    &kit_cmd::KitVerifyOptions {
+                        extremes,
+                        random,
+                        seed,
+                        strict,
+                        allow_out_of_range,
+                        node,
+                        inspection: insp_opts,
+                    },
+                )?;
+                match format {
+                    KitFormatArg::Json => print_json(&report, compact)?,
+                    KitFormatArg::Markdown => print!("{}", report.to_markdown()),
+                }
+                if !report.passed {
+                    return Ok(ExitCode::from(2));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+        },
 
         Commands::Serve {
             input,

@@ -342,6 +342,74 @@ class PolyInvoker:
             cmd.append("--compact")
         return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
 
+    def kit_info(
+        self,
+        graph_or_path: Graph | str | Path,
+        *,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect metadata, rich `[params.*]` bounds/choices, `[presets.*]`, and subgraphs of a declarative kit."""
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        cmd = ["kit", "info", src_arg]
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
+
+    def kit_verify(
+        self,
+        graph_or_path: Graph | str | Path,
+        *,
+        extremes: bool = False,
+        random: int = 0,
+        seed: int = 1337,
+        strict: bool = False,
+        allow_out_of_range: bool = False,
+        node: str | None = None,
+        profile: str | None = None,
+        level: str | None = None,
+        contact_tolerance: float | None = None,
+        ground_tolerance: float | None = None,
+        min_triangle_area: float | None = None,
+        detect_intersections: bool = False,
+        compact: bool = True,
+        raise_on_failure: bool = False,
+    ) -> dict[str, Any]:
+        """Verify default, all presets, optional min/max/choice extremes, and random samples of a kit."""
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        cmd = ["kit", "verify", src_arg]
+        if extremes:
+            cmd.append("--extremes")
+        if random > 0:
+            cmd.extend(["--random", str(random), "--seed", str(seed)])
+        if strict:
+            cmd.append("--strict")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
+        if node is not None:
+            cmd.append(f"--node={node}")
+        _append_inspection_flags(
+            cmd,
+            profile=profile,
+            level=level,
+            contact_tolerance=contact_tolerance,
+            ground_tolerance=ground_tolerance,
+            min_triangle_area=min_triangle_area,
+            detect_intersections=detect_intersections,
+        )
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text, allow_exit_2=not raise_on_failure)  # type: ignore[return-value]
+
     def validate(
         self,
         graph_or_path: Graph | str | Path | Sequence[str | Path],
@@ -853,6 +921,45 @@ class McpClient:
             args["path"] = str(path)
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("validate_asset", args, raise_on_error=raise_on_error)
+
+    def verify_kit(
+        self,
+        *,
+        graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
+        extremes: bool = False,
+        random: int = 0,
+        seed: int = 1337,
+        strict: bool = False,
+        compact_report: bool = True,
+        raise_on_error: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run `verify_kit` over a kit path, inline graph, or active session on the warm MCP DAG cache."""
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "extremes": extremes,
+            "random": random,
+            "seed": seed,
+            "strict": strict,
+            "compact_report": compact_report,
+        }
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dict(graph)
+            elif isinstance(graph, str):
+                args["graph"] = graph
+            else:
+                raise TypeError(
+                    f"Unsupported `graph` type {type(graph).__name__}; expected Graph, Subgraph, Mapping, or str"
+                )
+        if path is not None:
+            args["path"] = str(path)
+        args.update({k: v for k, v in kwargs.items() if v is not None})
+        return self.call_tool("verify_kit", args, raise_on_error=raise_on_error)
 
     def verify_sweeps(
         self,

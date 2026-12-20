@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::error::DagError;
-pub use crate::ir::{GraphIr, NodeDef, OutputSpec, SubgraphDef};
+pub use crate::ir::{GraphIr, GraphMeta, NodeDef, OutputSpec, ParamSpec, SubgraphDef};
 
 /// Regression attribution report identifying the earliest DAG node that introduced a defect
 /// or dropped a watched semantic group.

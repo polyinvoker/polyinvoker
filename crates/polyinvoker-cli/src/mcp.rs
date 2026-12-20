@@ -1721,6 +1721,47 @@ impl McpServer {
                 ToolCallOutput::text_with_format(&payload, failed, compact_report)
             }
 
+            "verify_kit" => {
+                let (graph_id, ir, _is_new_source) = self.load_graph_candidate(&args)?;
+                let extremes = args
+                    .get("extremes")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let random = args.get("random").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(1337);
+                let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+                let allow_out_of_range = args
+                    .get("allow_out_of_range")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let compact_report = args
+                    .get("compact_report")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let node = args.get("node").and_then(Value::as_str).map(String::from);
+                let insp_opts = parse_inspection_options(&args, ir.inspection.as_ref())?;
+                let source_label = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&graph_id);
+                let report = crate::kit_cmd::verify_kit_with_engine(
+                    &self.engine,
+                    &ir,
+                    source_label,
+                    &crate::kit_cmd::KitVerifyOptions {
+                        extremes,
+                        random,
+                        seed,
+                        strict,
+                        allow_out_of_range,
+                        node,
+                        inspection: insp_opts,
+                    },
+                )?;
+                let payload = serde_json::to_value(&report)?;
+                ToolCallOutput::text_with_format(&payload, !report.passed, compact_report)
+            }
+
             "close_session" => {
                 let clear_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
                 let closed = if clear_all {
@@ -2194,6 +2235,31 @@ fn tool_definitions() -> Vec<Value> {
                     "auto_focus_path": { "type": "string", "description": "Optional PNG path inside --root to auto-render a zoomed-in diagnostic sheet of the worst anomaly." },
                     "compact_report": { "type": "boolean", "default": false },
                     "overwrite": { "type": "boolean", "default": false }
+                }
+            }
+        }),
+        json!({
+            "name": "verify_kit",
+            "description": "Exhaustively verify a declarative HDA kit (.toml/.json with [meta], [params.*], [presets.*]) across default, all presets, optional one-at-a-time min/max/choices extremes, and deterministic random samples, pinning the first regressed node on any failure.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "graph_id": { "type": "string", "default": "default" },
+                    "graph": { "type": ["string", "object"], "description": "Inline TOML or JSON kit GraphIr source." },
+                    "path": { "type": "string", "description": "Path inside --root to a .toml/.json kit file." },
+                    "node": { "type": "string" },
+                    "extremes": { "type": "boolean", "default": false, "description": "Sweep declared min/max and all choices for bounded parameters." },
+                    "random": { "type": "integer", "default": 0, "description": "Evaluate N deterministic random samples within declared bounds/choices (max 1024)." },
+                    "seed": { "type": "integer", "default": 1337, "description": "Deterministic PRNG seed for random samples." },
+                    "strict": { "type": "boolean", "default": false, "description": "Treat warnings (floating components, intersections, open boundaries) as failures." },
+                    "allow_out_of_range": { "type": "boolean", "default": false },
+                    "inspection_profile": { "type": "string", "enum": ["standard", "auto", "architectural", "mechanical", "miniature"] },
+                    "inspection_level": { "type": "string", "enum": ["none", "fast", "standard", "full"] },
+                    "contact_tolerance": { "type": "number" },
+                    "ground_tolerance": { "type": "number" },
+                    "min_triangle_area": { "type": "number" },
+                    "detect_intersections": { "type": "boolean" },
+                    "compact_report": { "type": "boolean", "default": false }
                 }
             }
         }),
