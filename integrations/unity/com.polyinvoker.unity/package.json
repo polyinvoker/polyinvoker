@@ -1,6 +1,6 @@
 {
   "name": "com.polyinvoker.unity",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "displayName": "PolyInvoker for Unity",
   "description": "URP vertex-color & alpha-cutout foliage shader, automatic UCX_ convex MeshCollider setup, and in-editor PolyInvoker CLI compilation for Unity + glTFast.",
   "unity": "2022.3",
