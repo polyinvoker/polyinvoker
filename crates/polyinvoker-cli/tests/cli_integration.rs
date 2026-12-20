@@ -1949,7 +1949,11 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
         .unwrap();
     assert_eq!(bad_af.status.code(), Some(1));
 
-    // 4. Markdown cell escaping prevents backtick breakout and pipe splitting in `--summary-md`.
+    // 4. Markdown cell escaping prevents backtick breakout (all OS) and pipe splitting (Unix;
+    //    `|` is an illegal NTFS filename character on Windows, where pipe escaping is unit-tested).
+    #[cfg(windows)]
+    let tricky_name = "a`[evil](evil.example)`_b.glb";
+    #[cfg(not(windows))]
     let tricky_name = "a`[evil](evil.example)`|b.glb";
     let tricky_path = tmp_dir.join(tricky_name);
     fs::copy(&micro_glb, &tricky_path).unwrap();
@@ -1968,8 +1972,13 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
     assert!(tricky_out.status.success());
     let safe_md_text = fs::read_to_string(&safe_md).unwrap();
     assert!(
-        safe_md_text.contains("``") && safe_md_text.contains("&#124;"),
-        "expected fenced backticks and escaped pipe in summary markdown:\n{safe_md_text}"
+        safe_md_text.contains("``"),
+        "expected fenced backticks in summary markdown:\n{safe_md_text}"
+    );
+    #[cfg(not(windows))]
+    assert!(
+        safe_md_text.contains("&#124;"),
+        "expected escaped pipe in summary markdown:\n{safe_md_text}"
     );
 
     // `--glob "*.glb"` matches only the clean GLB and exits 0!

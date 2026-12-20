@@ -2184,4 +2184,18 @@ mod cli_tests {
             _ => panic!("expected Render"),
         }
     }
+
+    #[test]
+    fn markdown_cell_escaping_handles_pipes_and_backticks_cross_platform() {
+        let span = md_code_span_cell("a`[evil](evil.example)`|b.glb");
+        assert!(span.starts_with("``") && span.ends_with("``"));
+        assert!(span.contains("&#124;"));
+        assert!(!span.contains('|'));
+
+        let cell = md_escape_prose_cell("err | `code` <tag> [x]\nline2");
+        assert!(cell.contains("\\|"));
+        assert!(cell.contains("\\`code\\`"));
+        assert!(cell.contains("&lt;tag&gt;"));
+        assert!(!cell.contains('\n'));
+    }
 }
