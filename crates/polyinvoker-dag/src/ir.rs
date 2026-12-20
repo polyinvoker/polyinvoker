@@ -629,10 +629,12 @@ impl GraphIr {
     /// enabling granular per-inner-node content-addressed caching across incremental parameter tweaks.
     pub fn expand_subgraphs(&self) -> Result<Cow<'_, GraphIr>, DagError> {
         let needs_import_resolve = (self.base_dir.is_some() || self.sandbox_root.is_some())
-            && self
-                .nodes
-                .values()
-                .any(|n| matches!(n.params, OperatorParams::ImportGlb(_)));
+            && self.nodes.values().any(|n| {
+                matches!(
+                    n.params,
+                    OperatorParams::ImportGlb(_) | OperatorParams::ImportObj(_)
+                )
+            });
         if !self.has_subgraph_calls() && !needs_import_resolve {
             return Ok(Cow::Borrowed(self));
         }
@@ -973,6 +975,21 @@ fn expand_node_into(
                 && Path::new(&glb.path).is_relative()
             {
                 glb.path = dir.join(&glb.path).to_string_lossy().into_owned();
+            }
+        } else if let OperatorParams::ImportObj(ref mut obj) = resolved_def.params {
+            if sandbox_root.is_some() {
+                let safe_path = resolve_existing_file_with_sandbox(
+                    &obj.path,
+                    base_dir,
+                    sandbox_root,
+                    output_name,
+                    &["obj"],
+                )?;
+                obj.path = safe_path.to_string_lossy().into_owned();
+            } else if let Some(dir) = base_dir
+                && Path::new(&obj.path).is_relative()
+            {
+                obj.path = dir.join(&obj.path).to_string_lossy().into_owned();
             }
         }
         if out_nodes.contains_key(output_name) {

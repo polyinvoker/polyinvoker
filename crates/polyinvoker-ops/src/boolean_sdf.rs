@@ -528,21 +528,73 @@ fn manifold_to_geometry_with_provenance(
         out_geo.insert_attrib(AttributeDomain::Primitive, attr_name, col)?;
     }
 
+    // Propagate upstream Detail attributes (first-wins across source_geos, matching `merge`).
+    for g in source_geos {
+        for (name, col) in &g.detail_attribs {
+            out_geo
+                .detail_attribs
+                .entry(name.clone())
+                .or_insert_with(|| col.clone());
+        }
+    }
+
+    // Propagate upstream Primitive & Detail groups across CSG topology via exact `tri_provenance`.
+    let mut group_domains: BTreeMap<String, AttributeDomain> = BTreeMap::new();
+    for g in source_geos {
+        for (gname, grp) in &g.groups {
+            if gname == cut_group_name || keep_group_name == Some(gname.as_str()) {
+                continue;
+            }
+            group_domains.entry(gname.clone()).or_insert(grp.domain);
+        }
+    }
+    for (gname, domain) in &group_domains {
+        match domain {
+            AttributeDomain::Primitive => {
+                let mut mask = vec![false; out_tris.len()];
+                for (t_idx, &(inp_idx, src_prim)) in tri_provenance.iter().enumerate() {
+                    if let Some(src_geo) = source_geos.get(inp_idx)
+                        && let Some(src_grp) = src_geo.groups.get(gname)
+                        && src_grp.domain == AttributeDomain::Primitive
+                        && src_grp.contains(src_prim)
+                    {
+                        mask[t_idx] = true;
+                    }
+                }
+                out_geo.insert_group(gname.clone(), AttributeDomain::Primitive, mask)?;
+            }
+            AttributeDomain::Detail => {
+                let any_sel = source_geos.iter().any(|g| {
+                    g.groups
+                        .get(gname)
+                        .is_some_and(|grp| grp.domain == AttributeDomain::Detail && grp.contains(0))
+                });
+                out_geo.insert_group(gname.clone(), AttributeDomain::Detail, vec![any_sel])?;
+            }
+            AttributeDomain::Point | AttributeDomain::Vertex => {}
+        }
+    }
+
     out_geo.insert_group(cut_group_name, AttributeDomain::Primitive, is_cut_mask)?;
     if let Some(keep_name) = keep_group_name {
         out_geo.insert_group(keep_name, AttributeDomain::Primitive, is_keep_mask)?;
     }
 
-    // Reconstruct union of all Point domain attributes (e.g. @Cd, @ao, @wear) across source geometries
-    // via per-triangle provenance barycentric interpolation + deterministic wave BFS across cut caps.
-    let transferred_point_attribs = transfer_point_attribs_by_provenance(
-        out_geo.positions(),
-        &out_tris,
-        &tri_provenance,
-        source_geos,
-    );
+    // Reconstruct union of all Point domain attributes (e.g. @Cd, @ao, @wear) and Point groups
+    // across source geometries via per-triangle provenance barycentric interpolation + wave BFS.
+    let (transferred_point_attribs, transferred_point_groups) =
+        transfer_point_attribs_and_groups_by_provenance(
+            out_geo.positions(),
+            &out_tris,
+            &tri_provenance,
+            source_geos,
+            &group_domains,
+        );
     for (attr_name, col) in transferred_point_attribs {
         out_geo.insert_attrib(AttributeDomain::Point, attr_name, col)?;
+    }
+    for (gname, mask) in transferred_point_groups {
+        out_geo.insert_group(gname, AttributeDomain::Point, mask)?;
     }
 
     // Weld any sub-epsilon rounding duplicates produced when Manifold exports f64 -> f32 MeshGL
@@ -1229,12 +1281,15 @@ fn propagate_wave_bfs<T, F>(
     }
 }
 
-fn transfer_point_attribs_by_provenance(
+type TransferredPointData = (Vec<(String, AttributeColumn)>, Vec<(String, Vec<bool>)>);
+
+fn transfer_point_attribs_and_groups_by_provenance(
     out_positions: &[Vec3],
     out_tris: &[[u32; 3]],
     tri_provenance: &[(usize, usize)],
     source_geos: &[&Geometry],
-) -> Vec<(String, AttributeColumn)> {
+    group_domains: &BTreeMap<String, AttributeDomain>,
+) -> TransferredPointData {
     let mut point_schema: BTreeMap<String, AttributeType> = BTreeMap::new();
     for g in source_geos {
         for (k, col) in &g.point_attribs {
@@ -1252,8 +1307,17 @@ fn transfer_point_attribs_by_provenance(
                 .or_insert(dt);
         }
     }
-    if point_schema.is_empty() || out_positions.is_empty() {
-        return Vec::new();
+    let point_group_names: Vec<String> = group_domains
+        .iter()
+        .filter(|&(_, dom)| *dom == AttributeDomain::Point)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if (point_schema.is_empty() && point_group_names.is_empty()) || out_positions.is_empty() {
+        let empty_groups = point_group_names
+            .into_iter()
+            .map(|n| (n, vec![false; out_positions.len()]))
+            .collect();
+        return (Vec::new(), empty_groups);
     }
 
     let num_vert = out_positions.len();
@@ -1593,7 +1657,52 @@ fn transfer_point_attribs_by_provenance(
         out_cols.push((attr_name, col));
     }
 
-    out_cols
+    let mut out_groups: Vec<(String, Vec<bool>)> = Vec::with_capacity(point_group_names.len());
+    for gname in point_group_names {
+        let mut mask = vec![false; num_vert];
+        for (v, slot) in mask.iter_mut().enumerate() {
+            let mut best: Option<VertBaryHit> = None;
+            let mut consider = |h: VertBaryHit| {
+                let Some(grp) = source_geos[h.inp_idx].groups.get(&gname) else {
+                    return;
+                };
+                if grp.domain != AttributeDomain::Point {
+                    return;
+                }
+                match best {
+                    None => best = Some(h),
+                    Some(prev) => {
+                        let diff = h.dist_sq - prev.dist_sq;
+                        if diff < -1e-8 || (diff.abs() <= 1e-8 && h.inp_idx < prev.inp_idx) {
+                            best = Some(h);
+                        }
+                    }
+                }
+            };
+            if let Some(h) = primary_hit[v] {
+                consider(h);
+            }
+            if let Some(extras) = extra_hits.get(&v) {
+                for &h in extras {
+                    consider(h);
+                }
+            }
+            if let Some(h) = best
+                && let Some(grp) = source_geos[h.inp_idx].groups.get(&gname)
+            {
+                let mut sel_w = 0.0f32;
+                for c in 0..3 {
+                    if grp.contains(h.pts[c]) {
+                        sel_w += h.weights[c];
+                    }
+                }
+                *slot = sel_w >= 0.5 || grp.contains(dominant_corner(h.pts, h.weights));
+            }
+        }
+        out_groups.push((gname, mask));
+    }
+
+    (out_cols, out_groups)
 }
 
 // ============================================================================

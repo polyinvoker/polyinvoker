@@ -54,8 +54,9 @@ pub use crate::expr::{
     AttribExprParams, GroupByExprParams, eval_attrib_expr, eval_group_by_expr, eval_param_expr,
 };
 pub use crate::generators::{
-    BoxParams, CylinderParams, GridOrientation, GridParams, ImportGlbParams, SphereKind,
-    SphereParams, eval_box, eval_cylinder, eval_grid, eval_import_glb, eval_sphere,
+    BoxParams, CylinderParams, GridOrientation, GridParams, ImportGlbParams, ImportObjParams,
+    SphereKind, SphereParams, eval_box, eval_cylinder, eval_grid, eval_import_glb, eval_import_obj,
+    eval_sphere,
 };
 pub use crate::hard_surface::{
     BevelParams, ConvexDecompositionParams, UvProjectMode, UvProjectParams, eval_bevel,
@@ -68,7 +69,7 @@ pub use crate::modeling::{
     BlastParams, DuplicateParams, FuseParams, GroupByBoundsParams, GroupCombineMode,
     GroupCombineParams, MergeParams, TransformAlign, TransformParams, TriangulateParams,
     eval_blast, eval_duplicate, eval_fuse, eval_group_by_bounds, eval_group_combine, eval_merge,
-    eval_transform, eval_triangulate,
+    eval_merge_with_params, eval_transform, eval_triangulate,
 };
 pub use crate::noise_measure::{
     AttribNoiseParams, FloatOrVec3, MeasureParams, NoiseType, eval_attrib_noise, eval_measure,
@@ -114,6 +115,8 @@ pub enum OperatorParams {
     Cylinder(CylinderParams),
     /// Load a `.glb` asset with Meshopt/quantization decoding and node filtering.
     ImportGlb(ImportGlbParams),
+    /// Load a Wavefront `.obj` mesh or control curve asset with optional vertex welding.
+    ImportObj(ImportObjParams),
     /// Translate, rotate, scale, or pivot-transform whole geometry or a target group.
     Transform(TransformParams),
     /// Combine two or more geometries into a single attribute-consistent mesh.
@@ -249,6 +252,7 @@ impl OperatorParams {
             Self::Sphere(_) => "sphere",
             Self::Cylinder(_) => "cylinder",
             Self::ImportGlb(_) => "import_glb",
+            Self::ImportObj(_) => "import_obj",
             Self::Transform(_) => "transform",
             Self::Merge(_) => "merge",
             Self::GroupByBounds(_) => "group_by_bounds",
@@ -345,11 +349,15 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             require_zero("import_glb")?;
             eval_import_glb(p)
         }
+        OperatorParams::ImportObj(p) => {
+            require_zero("import_obj")?;
+            eval_import_obj(p)
+        }
         OperatorParams::Transform(p) => {
             let input = require_one("transform")?;
             eval_transform(input, p)
         }
-        OperatorParams::Merge(_) => eval_merge(inputs),
+        OperatorParams::Merge(p) => eval_merge_with_params(inputs, p),
         OperatorParams::GroupByBounds(p) => {
             let input = require_one("group_by_bounds")?;
             eval_group_by_bounds(input, p)

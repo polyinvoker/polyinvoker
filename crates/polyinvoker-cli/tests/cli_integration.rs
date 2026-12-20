@@ -978,7 +978,10 @@ fn cli_kits_param_overrides_progressive_mcp_discovery_and_polyi_alias() {
     assert_eq!(cat_resp["result"]["isError"], false);
     let cat_payload: serde_json::Value =
         serde_json::from_str(cat_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(cat_payload["count"], 48);
+    assert_eq!(
+        cat_payload["count"],
+        polyinvoker_ops::operator_catalog().len()
+    );
 
     let op_resp = rpc_call(
         &mut stdin,

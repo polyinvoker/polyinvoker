@@ -22,13 +22,14 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `sphere` | — | 法线朝外的二十面体细分球或经纬球（UV sphere） | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
 | `cylinder` | `tube` | 垂直圆柱体或平截头体/圆锥 | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
 | `import_glb` | — | 纯 Rust `.glb` / `.gltf` 导入器，支持解码 `EXT_meshopt_compression` 与 `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
+| `import_obj` | — | 纯 Rust Wavefront `.obj` 网格与控制曲线导入器，支持可选顶点焊接 | `path`, `weld_distance`, `auto_weld` |
 
 ## 建模、选择与阵列（Modeling, Selection & Arrays）
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
 | `transform` | — | 写时复制（CoW）TRS 变换、自动对齐（`ground`/`center`/`center_xz`/`ground_center`）与法线变换（支持点分组掩码 `group` 与 `@orient`） | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group`, `align` |
-| `merge` | — | 合并多路输入，使用语义默认值补齐缺失属性列并合并实例化原型 | *（无）* |
+| `merge` | — | 合并多路输入，使用语义默认值补齐缺失属性列、合并实例化原型，并可选按 `source_attrib` 写入来源槽位编号 | `source_attrib` |
 | `duplicate` | `array` | 线性阵列、**按总长自适应填充**（`total_translate`）、**环形阵列**（`radial_total_deg`）或螺旋阵列，写入 `@copynum` 与 `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
 | `triangulate` | — | 对任意 n-gon 多边形执行扇形三角化，同时完整保留所有属性与分组 | *（无）* |
 | `fuse` | — | 基于空间哈希的顶点焊接与退化面清理 | `distance` |
@@ -78,7 +79,7 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | 流形二面角斜切、内凹古典线脚（`profile < 0.25`）、超椭圆硬棱圆角及共面内凹装甲分缝（`groove_depth > 0`、`only_group_border`、`only_material_seams`），输出 `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | 流形二面角斜切、内凹古典线脚（`profile < 0.25`）、超椭圆硬棱圆角及共面内凹装甲分缝（`groove_depth > 0`、`only_group_border`、`only_material_seams`），传播上游分组/点属性并输出 `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap`, `inherit_groups_on_bevel` |
 | `thicken` | `solidify`, `shell` | 将开放多边形曲面加厚为带斜接角等厚补偿（`even_thickness`）的水密双侧流形薄壳，输出 `shell_outer`、`shell_inner`、`shell_rim` 分组 | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | 生成无缝连续的 `box`、`triplanar`、`planar`、`cylindrical` 或 `spherical` 顶点 `@uv` | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | 纯 Rust 无重叠 `[0,1]` UV 分岛展平（`smart_project` / `conformal` 钳制余切松弛）与 MaxRects 图集排布，支持贴图烘焙（`@uv`）与光照贴图（`target_attrib="uv2"` → `TEXCOORD_1`），输出面元 `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |

@@ -22,13 +22,14 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `sphere` | — | Outward icosphere or UV sphere | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
 | `cylinder` | `tube` | Vertical cylinder or tapered frustum/cone | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
 | `import_glb` | — | Pure-Rust `.glb` / `.gltf` importer decoding `EXT_meshopt_compression` & `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
+| `import_obj` | — | Pure-Rust Wavefront `.obj` mesh & control-curve importer with optional vertex welding | `path`, `weld_distance`, `auto_weld` |
 
 ## Modeling, Selection & Arrays
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | `transform` | — | CoW TRS, auto-alignment (`ground`, `center`, `center_xz`, `ground_center`), & normal transform (supports `group` point mask & `@orient`) | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group`, `align` |
-| `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults & unioning prototypes | *(none)* |
+| `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults, unioning prototypes, and optionally stamping 0-based input slot indices (`source_attrib`) | `source_attrib` |
 | `duplicate` | `array` | Linear, **fitted** (`total_translate`), **radial** (`radial_total_deg`), or spiral array writing `@copynum` & `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
 | `triangulate` | — | Fan-triangulates n-gon polygons while preserving all attributes & groups | *(none)* |
 | `fuse` | — | Spatial hash vertex welding & collapsed-face cleanup | `distance` |
@@ -78,7 +79,7 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | Manifold dihedral edge chamfer, cove molding (`profile < 0.25`), superellipse fillet, or recessed coplanar panel groove (`groove_depth > 0`, `only_group_border`, `only_material_seams`) outputting `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | Manifold dihedral edge chamfer, cove molding (`profile < 0.25`), superellipse fillet, or recessed coplanar panel groove (`groove_depth > 0`, `only_group_border`, `only_material_seams`) propagating upstream groups/point attribs & outputting `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap`, `inherit_groups_on_bevel` |
 | `thicken` | `solidify`, `shell` | Extrudes open polygon sheets into watertight 2-manifold shells with miter-compensated `even_thickness` and `shell_outer`/`shell_inner`/`shell_rim` groups | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | Seamless continuous `box`, `triplanar`, `planar`, `cylindrical`, or `spherical` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | Pure-Rust non-overlapping `[0,1]` UV chart unwrapping (`smart_project` / `conformal` clamped-cotangent relaxation) & MaxRects atlas packing for texture baking (`@uv`) or lightmaps (`target_attrib="uv2"` → `TEXCOORD_1`), writing Primitive `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |

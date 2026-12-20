@@ -231,8 +231,8 @@ class NodeRef:
     ) -> "NodeRef":
         return self._owner.node(op, self, *extra_inputs, name=name, attr_name=attr_name, **params)
 
-    def merge(self, *others: Any, name: str | None = None) -> "NodeRef":
-        return self._owner.merge(self, *others, name=name)
+    def merge(self, *others: Any, source_attrib: str | None = None, name: str | None = None) -> "NodeRef":
+        return self._owner.merge(self, *others, source_attrib=source_attrib, name=name)
 
     # Shorthands
     def move(self, x: Any = 0.0, y: Any = 0.0, z: Any = 0.0, *, name: str | None = None, group: str | None = None) -> "NodeRef":
@@ -990,6 +990,9 @@ class _GraphBuilder:
     def import_glb(self, path: str | Path, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("import_glb", name=name, path=str(path), **params)
 
+    def import_obj(self, path: str | Path, *, name: str | None = None, **params: Any) -> NodeRef:
+        return self.node("import_obj", name=name, path=str(path), **params)
+
     # -----------------------------------------------------------------------
     # Modeling
     # -----------------------------------------------------------------------
@@ -1020,14 +1023,14 @@ class _GraphBuilder:
             group=group,
         )
 
-    def merge(self, *inputs: Any, name: str | None = None) -> NodeRef:
+    def merge(self, *inputs: Any, source_attrib: str | None = None, name: str | None = None) -> NodeRef:
         flat = _flatten_inputs(inputs)
         if not flat:
             raise ValueError("merge requires at least 1 input node")
-        if len(flat) == 1 and isinstance(flat[0], NodeRef) and name is None:
+        if len(flat) == 1 and isinstance(flat[0], NodeRef) and name is None and source_attrib is None:
             self._resolve_input(flat[0])
             return flat[0]
-        return self.node("merge", flat, name=name)
+        return self.node("merge", flat, name=name, source_attrib=source_attrib)
 
     def duplicate(self, inp: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("duplicate", inp, name=name, **params)

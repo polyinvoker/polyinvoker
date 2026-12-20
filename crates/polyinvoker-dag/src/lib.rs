@@ -851,8 +851,14 @@ fn hash_operator_params(hasher: &mut ContentHasher, params: &OperatorParams) {
     hasher.update(&(param_bytes.len() as u64).to_le_bytes());
     hasher.update(&param_bytes);
     #[cfg(not(target_arch = "wasm32"))]
-    if let OperatorParams::ImportGlb(glb) = params {
-        hash_external_asset_stamp(hasher, std::path::Path::new(&glb.path));
+    match params {
+        OperatorParams::ImportGlb(glb) => {
+            hash_external_asset_stamp(hasher, std::path::Path::new(&glb.path));
+        }
+        OperatorParams::ImportObj(obj) => {
+            hash_external_asset_stamp(hasher, std::path::Path::new(&obj.path));
+        }
+        _ => {}
     }
 }
 

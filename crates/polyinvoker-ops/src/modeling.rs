@@ -450,14 +450,43 @@ pub fn eval_transform(input: &Geometry, params: &TransformParams) -> Result<Geom
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct MergeParams {}
+pub struct MergeParams {
+    /// Optional `I32` attribute name stamped onto both `Primitive` and `Point` domains recording the 0-based input slot index of each merged part (e.g. `"source_id"`).
+    #[serde(default)]
+    pub source_attrib: Option<String>,
+}
 
 pub fn eval_merge(inputs: &[&Geometry]) -> Result<Geometry, OpError> {
+    eval_merge_with_params(inputs, &MergeParams::default())
+}
+
+pub fn eval_merge_with_params(
+    inputs: &[&Geometry],
+    params: &MergeParams,
+) -> Result<Geometry, OpError> {
+    let source_attr = params
+        .source_attrib
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if inputs.is_empty() {
         return Ok(Geometry::new());
     }
     if inputs.len() == 1 {
-        return Ok(inputs[0].clone());
+        let mut out = inputs[0].clone();
+        if let Some(attr_name) = source_attr {
+            out.insert_attrib(
+                AttributeDomain::Primitive,
+                attr_name.to_string(),
+                AttributeColumn::from_i32(vec![0i32; out.prim_count()]),
+            )?;
+            out.insert_attrib(
+                AttributeDomain::Point,
+                attr_name.to_string(),
+                AttributeColumn::from_i32(vec![0i32; out.point_count()]),
+            )?;
+        }
+        return Ok(out);
     }
 
     let total_points: usize = inputs
@@ -539,6 +568,26 @@ pub fn eval_merge(inputs: &[&Geometry]) -> Result<Geometry, OpError> {
             "P".to_string(),
             AttributeColumn::from_vec3(vec![Vec3::ZERO; total_points]),
         );
+    }
+
+    if let Some(attr_name) = source_attr {
+        let mut prim_ids = Vec::with_capacity(total_prims);
+        let mut pt_ids = Vec::with_capacity(total_points);
+        for (idx, g) in inputs.iter().enumerate() {
+            let id = idx as i32;
+            prim_ids.resize(prim_ids.len() + g.prim_count(), id);
+            pt_ids.resize(pt_ids.len() + g.point_count(), id);
+        }
+        out.insert_attrib(
+            AttributeDomain::Primitive,
+            attr_name.to_string(),
+            AttributeColumn::from_i32(prim_ids),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Point,
+            attr_name.to_string(),
+            AttributeColumn::from_i32(pt_ids),
+        )?;
     }
 
     out.validate()?;

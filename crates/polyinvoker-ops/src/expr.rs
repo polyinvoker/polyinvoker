@@ -799,17 +799,20 @@ impl<'a> AstParser<'a> {
     }
 }
 
-/// Precomputed domain view so `@P` and `@N` work seamlessly across `Point`, `Vertex`, and `Primitive` domains.
+/// Precomputed domain view so `@P`, `@N`, `@rel_P`, `@bbox_*`, `in_group()`, and `detail()`
+/// work seamlessly across `Point`, `Vertex`, `Primitive`, and `Detail` domains.
 struct EvalContext<'a> {
     geo: &'a Geometry,
     domain: AttributeDomain,
     fallback_normals: Vec<Vec3>,
     prim_centroids: Option<Vec<Vec3>>,
+    bounds: Option<(Vec3, Vec3, Vec3, Vec3)>, // (min, max, size, center)
+    group_masks: HashMap<String, Vec<bool>>,
 }
 
 impl<'a> EvalContext<'a> {
     fn new(geo: &'a Geometry, domain: AttributeDomain) -> Self {
-        Self::new_filtered(geo, domain, true, true)
+        Self::new_filtered(geo, domain, true, true, true, &[])
     }
 
     fn new_filtered(
@@ -817,6 +820,8 @@ impl<'a> EvalContext<'a> {
         domain: AttributeDomain,
         needs_n: bool,
         needs_p: bool,
+        needs_bbox: bool,
+        needed_groups: &[String],
     ) -> Self {
         let fallback_normals = if !needs_n {
             Vec::new()
@@ -891,12 +896,74 @@ impl<'a> EvalContext<'a> {
             None
         };
 
+        let bounds = if needs_bbox {
+            let (bmin, bmax) = geo.compute_bounds().map_or((Vec3::ZERO, Vec3::ZERO), |b| {
+                (Vec3::from_array(b.min), Vec3::from_array(b.max))
+            });
+            let size = bmax - bmin;
+            let center = (bmin + bmax) * 0.5;
+            Some((bmin, bmax, size, center))
+        } else {
+            None
+        };
+
+        let mut group_masks = HashMap::with_capacity(needed_groups.len());
+        for gname in needed_groups {
+            if let Some(m) = resolve_group_mask_opt(geo, domain, gname) {
+                group_masks.insert(gname.clone(), m);
+            }
+        }
+
         Self {
             geo,
             domain,
             fallback_normals,
             prim_centroids,
+            bounds,
+            group_masks,
         }
+    }
+
+    #[inline]
+    fn compute_rel_p(p: Vec3, bmin: Vec3, size: Vec3) -> Vec3 {
+        let rx = if size.x.abs() > 1e-12 {
+            (p.x - bmin.x) / size.x
+        } else {
+            0.5
+        };
+        let ry = if size.y.abs() > 1e-12 {
+            (p.y - bmin.y) / size.y
+        } else {
+            0.5
+        };
+        let rz = if size.z.abs() > 1e-12 {
+            (p.z - bmin.z) / size.z
+        } else {
+            0.5
+        };
+        Vec3::new(rx, ry, rz)
+    }
+
+    fn is_in_group(&self, name: &str, elem_idx: usize) -> bool {
+        if let Some(m) = self.group_masks.get(name) {
+            return m.get(elem_idx).copied().unwrap_or(false);
+        }
+        let Some(grp) = self.geo.get_group(name) else {
+            return false;
+        };
+        if grp.domain == self.domain {
+            return grp.contains(elem_idx);
+        }
+        resolve_group_mask_opt(self.geo, self.domain, name)
+            .and_then(|m| m.get(elem_idx).copied())
+            .unwrap_or(false)
+    }
+
+    fn read_detail(&self, name: &str, default_val: Option<&Val>) -> Val {
+        if let Some(col) = self.geo.get_attrib(AttributeDomain::Detail, name) {
+            return Self::read_column_elem(col, 0);
+        }
+        default_val.cloned().unwrap_or(Val::F1(0.0))
     }
 
     fn read_column_elem(col: &AttributeColumn, idx: usize) -> Val {
@@ -937,6 +1004,25 @@ impl<'a> EvalContext<'a> {
             "numpt" => return Val::F1(self.geo.point_count() as f32),
             "numvtx" => return Val::F1(self.geo.vertex_count() as f32),
             "numprim" => return Val::F1(self.geo.prim_count() as f32),
+            "bbox_min" => return Val::F3(self.bounds.map_or(Vec3::ZERO, |b| b.0)),
+            "bbox_max" => return Val::F3(self.bounds.map_or(Vec3::ZERO, |b| b.1)),
+            "bbox_size" => return Val::F3(self.bounds.map_or(Vec3::ZERO, |b| b.2)),
+            "bbox_center" => return Val::F3(self.bounds.map_or(Vec3::ZERO, |b| b.3)),
+            "rel_P" => {
+                let p = match self.domain {
+                    AttributeDomain::Point => self.geo.positions()[elem_idx],
+                    AttributeDomain::Vertex => {
+                        let pt = self.geo.topology.vertex_to_point[elem_idx] as usize;
+                        self.geo.positions()[pt]
+                    }
+                    AttributeDomain::Primitive => self.prim_centroids.as_ref().unwrap()[elem_idx],
+                    AttributeDomain::Detail => self.bounds.map_or(Vec3::ZERO, |b| b.3),
+                };
+                let (bmin, _, size, _) =
+                    self.bounds
+                        .unwrap_or((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO));
+                return Val::F3(Self::compute_rel_p(p, bmin, size));
+            }
             _ => {}
         }
 
@@ -1163,6 +1249,8 @@ enum BuiltinFn {
     Rotate,
     Radians,
     Degrees,
+    InGroup,
+    Detail,
     Unknown(String),
 }
 
@@ -1209,6 +1297,8 @@ impl BuiltinFn {
             "rotate" => Self::Rotate,
             "radians" => Self::Radians,
             "degrees" => Self::Degrees,
+            "in_group" | "ingroup" => Self::InGroup,
+            "detail" => Self::Detail,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -1255,13 +1345,59 @@ impl BuiltinFn {
             Self::Rotate => "rotate",
             Self::Radians => "radians",
             Self::Degrees => "degrees",
+            Self::InGroup => "in_group",
+            Self::Detail => "detail",
             Self::Unknown(s) => s.as_str(),
         }
     }
 }
 
-fn eval_call(name: &str, args: Vec<Val>) -> Result<Val, OpError> {
-    eval_builtin_call(&BuiltinFn::from_name(name), &args)
+fn eval_call_with_ctx(
+    func: &BuiltinFn,
+    args: &[Val],
+    ctx: Option<(&EvalContext<'_>, usize)>,
+) -> Result<Val, OpError> {
+    match func {
+        BuiltinFn::InGroup => {
+            if args.len() != 1 {
+                return Err(OpError::Expr(format!(
+                    "function 'in_group' expects 1 arg(s), got {}",
+                    args.len()
+                )));
+            }
+            let Val::Str(gname) = &args[0] else {
+                return Err(OpError::Expr(
+                    "in_group(group_name) requires a string group name".to_string(),
+                ));
+            };
+            let Some((c, elem_idx)) = ctx else {
+                return Ok(Val::F1(0.0));
+            };
+            Ok(Val::F1(if c.is_in_group(gname, elem_idx) {
+                1.0
+            } else {
+                0.0
+            }))
+        }
+        BuiltinFn::Detail => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(OpError::Expr(format!(
+                    "function 'detail' expects 1 or 2 arg(s), got {}",
+                    args.len()
+                )));
+            }
+            let Val::Str(aname) = &args[0] else {
+                return Err(OpError::Expr(
+                    "detail(attr_name[, default]) requires a string attribute name".to_string(),
+                ));
+            };
+            let Some((c, _)) = ctx else {
+                return Ok(args.get(1).cloned().unwrap_or(Val::F1(0.0)));
+            };
+            Ok(c.read_detail(aname, args.get(1)))
+        }
+        _ => eval_builtin_call(func, args),
+    }
 }
 
 fn eval_builtin_call(func: &BuiltinFn, args: &[Val]) -> Result<Val, OpError> {
@@ -1674,6 +1810,10 @@ fn eval_builtin_call(func: &BuiltinFn, args: &[Val]) -> Result<Val, OpError> {
             req(1)?;
             map_unary_float(args[0].clone(), f32::to_degrees)
         }
+        BuiltinFn::InGroup | BuiltinFn::Detail => Err(OpError::Expr(format!(
+            "function '{}' requires geometry context",
+            func.name()
+        ))),
         BuiltinFn::Unknown(name) => Err(OpError::Expr(format!("unknown function '{name}'"))),
     }
 }
@@ -1752,7 +1892,7 @@ fn eval_expr(
             for a in args {
                 vals.push(eval_expr(a, ctx, elem_idx, locals, staged)?);
             }
-            eval_call(name, vals)
+            eval_call_with_ctx(&BuiltinFn::from_name(name), &vals, Some((ctx, elem_idx)))
         }
     }
 }
@@ -1924,23 +2064,16 @@ fn vals_to_column(
     }
 }
 
-fn build_mask(
+fn resolve_group_mask_opt(
     geo: &Geometry,
     domain: AttributeDomain,
-    group: Option<&str>,
-) -> Result<Option<Vec<bool>>, OpError> {
-    let Some(gname) = group else {
-        return Ok(None);
-    };
-    let grp = geo
-        .get_group(gname)
-        .ok_or_else(|| OpError::group_not_found(geo, gname))?;
+    gname: &str,
+) -> Option<Vec<bool>> {
+    let grp = geo.get_group(gname)?;
     if grp.domain == domain {
-        return Ok(Some(grp.mask.as_ref().clone()));
+        return Some(grp.mask.as_ref().clone());
     }
-    let pt_mask = geo
-        .resolve_point_mask(gname)
-        .ok_or_else(|| OpError::group_not_found(geo, gname))?;
+    let pt_mask = geo.resolve_point_mask(gname)?;
     let mask = match domain {
         AttributeDomain::Point => pt_mask,
         AttributeDomain::Vertex => geo
@@ -1957,6 +2090,19 @@ fn build_mask(
             .collect(),
         AttributeDomain::Detail => vec![pt_mask.iter().any(|&b| b)],
     };
+    Some(mask)
+}
+
+fn build_mask(
+    geo: &Geometry,
+    domain: AttributeDomain,
+    group: Option<&str>,
+) -> Result<Option<Vec<bool>>, OpError> {
+    let Some(gname) = group else {
+        return Ok(None);
+    };
+    let mask = resolve_group_mask_opt(geo, domain, gname)
+        .ok_or_else(|| OpError::group_not_found(geo, gname))?;
     Ok(Some(mask))
 }
 
@@ -1972,6 +2118,8 @@ enum BoundAttrSource<'a> {
     DirectCol(&'a AttributeColumn),
     VertexPointCol(&'a [u32], &'a AttributeColumn),
     FallbackVec3(&'a [Vec3], Vec3),
+    RelPosSlice(&'a [Vec3], Vec3, Vec3),
+    RelPosVertex(&'a [u32], &'a [Vec3], Vec3, Vec3),
     Const(Val),
 }
 
@@ -1991,6 +2139,30 @@ impl<'a> BoundAttrSource<'a> {
             "numpt" => return Self::Const(Val::F1(geo.point_count() as f32)),
             "numvtx" => return Self::Const(Val::F1(geo.vertex_count() as f32)),
             "numprim" => return Self::Const(Val::F1(geo.prim_count() as f32)),
+            "bbox_min" => return Self::Const(Val::F3(ctx.bounds.map_or(Vec3::ZERO, |b| b.0))),
+            "bbox_max" => return Self::Const(Val::F3(ctx.bounds.map_or(Vec3::ZERO, |b| b.1))),
+            "bbox_size" => return Self::Const(Val::F3(ctx.bounds.map_or(Vec3::ZERO, |b| b.2))),
+            "bbox_center" => return Self::Const(Val::F3(ctx.bounds.map_or(Vec3::ZERO, |b| b.3))),
+            "rel_P" => {
+                let (bmin, _, size, center) =
+                    ctx.bounds
+                        .unwrap_or((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO));
+                return match ctx.domain {
+                    AttributeDomain::Point => Self::RelPosSlice(geo.positions(), bmin, size),
+                    AttributeDomain::Vertex => Self::RelPosVertex(
+                        &geo.topology.vertex_to_point,
+                        geo.positions(),
+                        bmin,
+                        size,
+                    ),
+                    AttributeDomain::Primitive => {
+                        Self::RelPosSlice(ctx.prim_centroids.as_deref().unwrap_or(&[]), bmin, size)
+                    }
+                    AttributeDomain::Detail => {
+                        Self::Const(Val::F3(EvalContext::compute_rel_p(center, bmin, size)))
+                    }
+                };
+            }
             _ => {}
         }
 
@@ -2055,6 +2227,14 @@ impl<'a> BoundAttrSource<'a> {
             Self::FallbackVec3(slice, fallback) => {
                 Val::F3(slice.get(elem_idx).copied().unwrap_or(*fallback))
             }
+            Self::RelPosSlice(slice, bmin, size) => {
+                let p = slice.get(elem_idx).copied().unwrap_or(*bmin);
+                Val::F3(EvalContext::compute_rel_p(p, *bmin, *size))
+            }
+            Self::RelPosVertex(v2p, pos, bmin, size) => {
+                let p = pos[v2p[elem_idx] as usize];
+                Val::F3(EvalContext::compute_rel_p(p, *bmin, *size))
+            }
             Self::Const(v) => v.clone(),
         }
     }
@@ -2100,6 +2280,8 @@ struct CompiledProgram {
     target_attr_slot: Option<usize>,
     needs_n: bool,
     needs_p: bool,
+    needs_bbox: bool,
+    needed_groups: Vec<String>,
 }
 
 impl CompiledProgram {
@@ -2109,6 +2291,8 @@ impl CompiledProgram {
         let mut attr_names: Vec<String> = Vec::new();
         let mut needs_n = false;
         let mut needs_p = false;
+        let mut needs_bbox = false;
+        let mut needed_groups: Vec<String> = Vec::new();
 
         let mut intern_local = |name: &str| -> usize {
             if let Some(&id) = local_map.get(name) {
@@ -2121,10 +2305,17 @@ impl CompiledProgram {
         };
 
         let mut intern_attr = |name: &str| -> usize {
-            if name == "N" {
-                needs_n = true;
-            } else if name == "P" {
-                needs_p = true;
+            match name {
+                "N" => needs_n = true,
+                "P" => needs_p = true,
+                "rel_P" => {
+                    needs_p = true;
+                    needs_bbox = true;
+                }
+                "bbox_min" | "bbox_max" | "bbox_size" | "bbox_center" => {
+                    needs_bbox = true;
+                }
+                _ => {}
             }
             if let Some(&id) = attr_map.get(name) {
                 id
@@ -2140,6 +2331,7 @@ impl CompiledProgram {
             e: &Expr,
             intern_local: &mut impl FnMut(&str) -> usize,
             intern_attr: &mut impl FnMut(&str) -> usize,
+            needed_groups: &mut Vec<String>,
         ) -> CExpr {
             match e {
                 Expr::Num(n) => CExpr::Num(*n),
@@ -2147,31 +2339,51 @@ impl CompiledProgram {
                 Expr::Attr(name) => CExpr::Attr(intern_attr(name)),
                 Expr::Local(name) => CExpr::Local(intern_local(name), name.clone()),
                 Expr::Component(inner, idx) => CExpr::Component(
-                    Box::new(compile_expr(inner, intern_local, intern_attr)),
+                    Box::new(compile_expr(
+                        inner,
+                        intern_local,
+                        intern_attr,
+                        needed_groups,
+                    )),
                     *idx,
                 ),
-                Expr::Neg(inner) => {
-                    CExpr::Neg(Box::new(compile_expr(inner, intern_local, intern_attr)))
-                }
-                Expr::Not(inner) => {
-                    CExpr::Not(Box::new(compile_expr(inner, intern_local, intern_attr)))
-                }
+                Expr::Neg(inner) => CExpr::Neg(Box::new(compile_expr(
+                    inner,
+                    intern_local,
+                    intern_attr,
+                    needed_groups,
+                ))),
+                Expr::Not(inner) => CExpr::Not(Box::new(compile_expr(
+                    inner,
+                    intern_local,
+                    intern_attr,
+                    needed_groups,
+                ))),
                 Expr::Bin(op, a, b) => CExpr::Bin(
                     *op,
-                    Box::new(compile_expr(a, intern_local, intern_attr)),
-                    Box::new(compile_expr(b, intern_local, intern_attr)),
+                    Box::new(compile_expr(a, intern_local, intern_attr, needed_groups)),
+                    Box::new(compile_expr(b, intern_local, intern_attr, needed_groups)),
                 ),
                 Expr::Ternary(c, t, f) => CExpr::Ternary(
-                    Box::new(compile_expr(c, intern_local, intern_attr)),
-                    Box::new(compile_expr(t, intern_local, intern_attr)),
-                    Box::new(compile_expr(f, intern_local, intern_attr)),
+                    Box::new(compile_expr(c, intern_local, intern_attr, needed_groups)),
+                    Box::new(compile_expr(t, intern_local, intern_attr, needed_groups)),
+                    Box::new(compile_expr(f, intern_local, intern_attr, needed_groups)),
                 ),
-                Expr::Call(name, args) => CExpr::Call(
-                    BuiltinFn::from_name(name),
-                    args.iter()
-                        .map(|a| compile_expr(a, intern_local, intern_attr))
-                        .collect(),
-                ),
+                Expr::Call(name, args) => {
+                    let func = BuiltinFn::from_name(name);
+                    if matches!(func, BuiltinFn::InGroup)
+                        && let Some(Expr::Str(gname)) = args.first()
+                        && !needed_groups.iter().any(|g| g == gname)
+                    {
+                        needed_groups.push(gname.clone());
+                    }
+                    CExpr::Call(
+                        func,
+                        args.iter()
+                            .map(|a| compile_expr(a, intern_local, intern_attr, needed_groups))
+                            .collect(),
+                    )
+                }
             }
         }
 
@@ -2179,7 +2391,12 @@ impl CompiledProgram {
         for s in stmts {
             let cs = match s {
                 Stmt::Let { var, expr } => {
-                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let ce = compile_expr(
+                        expr,
+                        &mut intern_local,
+                        &mut intern_attr,
+                        &mut needed_groups,
+                    );
                     let slot = intern_local(var);
                     CStmt::Let { slot, expr: ce }
                 }
@@ -2189,7 +2406,12 @@ impl CompiledProgram {
                     op,
                     expr,
                 } => {
-                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let ce = compile_expr(
+                        expr,
+                        &mut intern_local,
+                        &mut intern_attr,
+                        &mut needed_groups,
+                    );
                     let slot = intern_local(var);
                     CStmt::AssignLocal {
                         slot,
@@ -2204,7 +2426,12 @@ impl CompiledProgram {
                     op,
                     expr,
                 } => {
-                    let ce = compile_expr(expr, &mut intern_local, &mut intern_attr);
+                    let ce = compile_expr(
+                        expr,
+                        &mut intern_local,
+                        &mut intern_attr,
+                        &mut needed_groups,
+                    );
                     let slot = intern_attr(attr);
                     CStmt::AssignAttr {
                         slot,
@@ -2213,9 +2440,12 @@ impl CompiledProgram {
                         expr: ce,
                     }
                 }
-                Stmt::Value(expr) => {
-                    CStmt::Value(compile_expr(expr, &mut intern_local, &mut intern_attr))
-                }
+                Stmt::Value(expr) => CStmt::Value(compile_expr(
+                    expr,
+                    &mut intern_local,
+                    &mut intern_attr,
+                    &mut needed_groups,
+                )),
             };
             cstmts.push(cs);
         }
@@ -2229,12 +2459,15 @@ impl CompiledProgram {
             target_attr_slot,
             needs_n,
             needs_p,
+            needs_bbox,
+            needed_groups,
         }
     }
 }
 
 fn eval_cexpr(
     expr: &CExpr,
+    ctx: &EvalContext<'_>,
     bound_attrs: &[BoundAttrSource<'_>],
     elem_idx: usize,
     locals: &[Option<Val>],
@@ -2256,59 +2489,59 @@ fn eval_cexpr(
             ))
         }),
         CExpr::Component(inner, idx) => {
-            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            let v = eval_cexpr(inner, ctx, bound_attrs, elem_idx, locals, staged)?;
             Ok(Val::F1(v.component(*idx)?))
         }
         CExpr::Neg(inner) => {
-            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            let v = eval_cexpr(inner, ctx, bound_attrs, elem_idx, locals, staged)?;
             map_unary_float(v, |x| -x)
         }
         CExpr::Not(inner) => {
-            let v = eval_cexpr(inner, bound_attrs, elem_idx, locals, staged)?;
+            let v = eval_cexpr(inner, ctx, bound_attrs, elem_idx, locals, staged)?;
             Ok(Val::F1(if v.as_bool() { 0.0 } else { 1.0 }))
         }
         CExpr::Bin(BinOp::And, a, b) => {
-            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+            let va = eval_cexpr(a, ctx, bound_attrs, elem_idx, locals, staged)?;
             if !va.as_bool() {
                 return Ok(Val::F1(0.0));
             }
-            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            let vb = eval_cexpr(b, ctx, bound_attrs, elem_idx, locals, staged)?;
             Ok(Val::F1(if vb.as_bool() { 1.0 } else { 0.0 }))
         }
         CExpr::Bin(BinOp::Or, a, b) => {
-            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+            let va = eval_cexpr(a, ctx, bound_attrs, elem_idx, locals, staged)?;
             if va.as_bool() {
                 return Ok(Val::F1(1.0));
             }
-            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            let vb = eval_cexpr(b, ctx, bound_attrs, elem_idx, locals, staged)?;
             Ok(Val::F1(if vb.as_bool() { 1.0 } else { 0.0 }))
         }
         CExpr::Bin(op, a, b) => {
-            let va = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
-            let vb = eval_cexpr(b, bound_attrs, elem_idx, locals, staged)?;
+            let va = eval_cexpr(a, ctx, bound_attrs, elem_idx, locals, staged)?;
+            let vb = eval_cexpr(b, ctx, bound_attrs, elem_idx, locals, staged)?;
             apply_bin(*op, va, vb)
         }
         CExpr::Ternary(c, t, f) => {
-            let vc = eval_cexpr(c, bound_attrs, elem_idx, locals, staged)?;
+            let vc = eval_cexpr(c, ctx, bound_attrs, elem_idx, locals, staged)?;
             if vc.as_bool() {
-                eval_cexpr(t, bound_attrs, elem_idx, locals, staged)
+                eval_cexpr(t, ctx, bound_attrs, elem_idx, locals, staged)
             } else {
-                eval_cexpr(f, bound_attrs, elem_idx, locals, staged)
+                eval_cexpr(f, ctx, bound_attrs, elem_idx, locals, staged)
             }
         }
         CExpr::Call(func, args) => {
             if args.len() <= 4 {
                 let mut stack_args = [Val::F1(0.0), Val::F1(0.0), Val::F1(0.0), Val::F1(0.0)];
                 for (i, a) in args.iter().enumerate() {
-                    stack_args[i] = eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?;
+                    stack_args[i] = eval_cexpr(a, ctx, bound_attrs, elem_idx, locals, staged)?;
                 }
-                eval_builtin_call(func, &stack_args[..args.len()])
+                eval_call_with_ctx(func, &stack_args[..args.len()], Some((ctx, elem_idx)))
             } else {
                 let mut heap_args = Vec::with_capacity(args.len());
                 for a in args {
-                    heap_args.push(eval_cexpr(a, bound_attrs, elem_idx, locals, staged)?);
+                    heap_args.push(eval_cexpr(a, ctx, bound_attrs, elem_idx, locals, staged)?);
                 }
-                eval_builtin_call(func, &heap_args)
+                eval_call_with_ctx(func, &heap_args, Some((ctx, elem_idx)))
             }
         }
     }
@@ -2350,7 +2583,14 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
 
     let prog = CompiledProgram::compile(&stmts, params.name.as_deref());
     let len = input.domain_len(params.domain);
-    let ctx = EvalContext::new_filtered(input, params.domain, prog.needs_n, prog.needs_p);
+    let ctx = EvalContext::new_filtered(
+        input,
+        params.domain,
+        prog.needs_n,
+        prog.needs_p,
+        prog.needs_bbox,
+        &prog.needed_groups,
+    );
     let bound_attrs: Vec<BoundAttrSource<'_>> = prog
         .attr_names
         .iter()
@@ -2380,7 +2620,7 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
             for stmt in &prog.stmts {
                 match stmt {
                     CStmt::Let { slot, expr } => {
-                        let v = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        let v = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                         locals[*slot] = Some(v);
                     }
                     CStmt::AssignLocal {
@@ -2389,7 +2629,7 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
                         op,
                         expr,
                     } => {
-                        let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        let rhs = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                         let cur = locals[*slot].clone().unwrap_or(Val::F1(0.0));
                         let updated = apply_assign(cur, *comp, *op, rhs)?;
                         locals[*slot] = Some(updated);
@@ -2400,7 +2640,7 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
                         op,
                         expr,
                     } => {
-                        let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                        let rhs = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                         let cur = if let Some(v) = &staged[*slot] {
                             v.clone()
                         } else {
@@ -2413,7 +2653,8 @@ pub fn eval_attrib_expr(input: &Geometry, params: &AttribExprParams) -> Result<G
                         staged[*slot] = Some(updated);
                     }
                     CStmt::Value(expr) => {
-                        last_val = Some(eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?);
+                        last_val =
+                            Some(eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?);
                     }
                 }
             }
@@ -2545,7 +2786,14 @@ pub fn eval_group_by_expr(
     let stmts = parser.parse_program()?;
     let prog = CompiledProgram::compile(&stmts, None);
     let len = input.domain_len(params.domain);
-    let ctx = EvalContext::new_filtered(input, params.domain, prog.needs_n, prog.needs_p);
+    let ctx = EvalContext::new_filtered(
+        input,
+        params.domain,
+        prog.needs_n,
+        prog.needs_p,
+        prog.needs_bbox,
+        &prog.needed_groups,
+    );
     let bound_attrs: Vec<BoundAttrSource<'_>> = prog
         .attr_names
         .iter()
@@ -2561,7 +2809,7 @@ pub fn eval_group_by_expr(
         for stmt in &prog.stmts {
             match stmt {
                 CStmt::Let { slot, expr } => {
-                    let v = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                    let v = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                     locals[*slot] = Some(v);
                 }
                 CStmt::AssignLocal {
@@ -2570,13 +2818,13 @@ pub fn eval_group_by_expr(
                     op,
                     expr,
                 } => {
-                    let rhs = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                    let rhs = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                     let cur = locals[*slot].clone().unwrap_or(Val::F1(0.0));
                     let updated = apply_assign(cur, *comp, *op, rhs)?;
                     locals[*slot] = Some(updated);
                 }
                 CStmt::Value(expr) => {
-                    last = eval_cexpr(expr, &bound_attrs, idx, &locals, &staged)?;
+                    last = eval_cexpr(expr, &ctx, &bound_attrs, idx, &locals, &staged)?;
                 }
                 CStmt::AssignAttr { .. } => {
                     return Err(OpError::InvalidParam {

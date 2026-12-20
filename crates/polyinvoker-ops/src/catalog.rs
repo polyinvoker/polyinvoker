@@ -62,6 +62,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "Import a binary `.glb` mesh (supports Meshopt & quantization) with optional node prefix filters.",
             { "op": "import_glb", "path": "examples/assets/facade_meshopt_fixture.glb" }
         ),
+        entry!(
+            "import_obj", [], "primitives", "0", [],
+            "Import a Wavefront `.obj` mesh or polyline control geometry with optional vertex welding.",
+            { "op": "import_obj", "path": "part.obj", "auto_weld": true }
+        ),
         // ---- modeling ----
         entry!(
             "transform", [], "modeling", "1", ["geometry"],
@@ -70,8 +75,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "merge", [], "modeling", "1+", ["geo_0", "geo_1", "..."],
-            "Combine two or more geometries into a single mesh while unifying attributes and groups.",
-            { "op": "merge" }
+            "Combine two or more geometries into a single mesh while unifying attributes and groups (optional `source_attrib` stamps 0-based input slot index).",
+            { "op": "merge", "source_attrib": "source_id" }
         ),
         entry!(
             "duplicate", ["array"], "modeling", "1", ["geometry"],
