@@ -66,13 +66,18 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `revolve` | `lathe` | 将 2D/3D 轮廓曲线绕轴回转生成水密圆柱、花瓶、穹顶或空心器皿（`thickness > 0`）；非完整 `angle_deg` 扫角方向为从 `+X` 绕 `+Y` 向 `-Z` 旋转 | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
 | `loft` | `skin`, `bridge` | 异构多截面放样蒙皮（支持不同顶点数如方转八角转圆自动弧长对齐防拧转）或开放面环/选区水密桥接，输出 `loft_skin` 与 `loft_caps` | `interpolation`, `subdivisions`, `profile_samples`, `closed`, `caps`, `align_profiles`, `bridge_group`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | 网格表面 Dijkstra 测地线最短路径，支持 `prerefine_max_edge` 粗网格预细分与跨缝桥接 | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
+| `extract_curves` | `boundary_curves`, `feature_edges` | 从网格提取有序折线轮廓（开放边界、分组边界、材质接缝、区域边界、锐角折痕或平面剖切等高线） | `mode`, `group`, `attrib`, `angle_threshold_deg`, `plane_origin`, `plane_normal`, `min_length`, `simplify_collinear_deg` |
+| `orient_frame` | `polyframe`, `local_frame` | 计算稳定正交局部标架（`@tangent`、`@N`、`@bitangent`、`@orient`）及曲线直段/拐角分析（`@turn_angle`、`@run_id`、`@run_length`、`curve_straight`、`curve_corners`） | `up_axis`, `use_parallel_transport`, `straight_angle_tol_deg`, `group` |
+| `offset_curve` | `inset_curve`, `poly_offset_2d` | 基于纯 Rust Clipper2 对共面闭合曲线执行向内/向外等距偏置或 2D 平面布尔裁剪（`union`、`difference`、`intersect`） | `distance`, `mode`, `join_type`, `miter_limit`, `arc_segments`, `simplify_epsilon`, `plane_normal`, `allow_empty`, `keep_original` |
 
 ## 空间分布与实例化（Spatial Placement & Instancing）
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
 | `scatter` | — | 分层三角形采样 + 蓝噪声松弛分布，内置偏航/倾斜/缩放随机抖动 | `count`, `density`, `density_attrib`, `seed`, `group`, `relax_iterations`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range` |
-| `ray_project` | — | 基于 BVH 射线投射将点吸附到目标几何表面 | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset` |
+| `ray_project` | — | 基于 BVH 射线投射将点吸附或探测到目标几何表面，支持 `hit_group`、`dist_attrib` 与属性迁移 | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset`, `align_normal`, `snap_position`, `hit_group`, `dist_attrib`, `transfer_attribs`, `group` |
+| `surface_sample` | `attrib_transfer`, `closest_point` | 双输入 BVH 最近点表面查询，写出 `@closest_P`、`@closest_N`、`@closest_dist`、`@closest_prim` 并迁移目标任意属性与分组 | `domain`, `group`, `target_group`, `max_distance`, `snap_position`, `offset`, `align_normal`, `write_closest_pos`, `write_closest_normal`, `write_closest_dist`, `write_closest_prim`, `hit_group`, `transfer_attribs`, `transfer_groups` |
+| `segment_regions` | `connectivity`, `planar_regions` | 将网格按连通壳体（`@part_id`）或共面平面区域分割并拟合 2D OBB 标架（`@region_id`、`@region_area`、`@region_size`、`@region_orient`，可选 `emit_centers`） | `mode`, `angle_threshold_deg`, `max_plane_deviation_deg`, `respect_material_seams`, `group`, `min_area`, `attrib_name`, `emit_centers` |
 | `copy_to_points` | `instance_on_points`, `scatter_copy` | 单原型或多原型实例化（支持 `pack_instances` 与合并模式），支持 `@orient`/`@N`/`@pscale`/`@scale`、`scale_attrib`、`color_attrib`（`_COLOR_0` 染色）与 `@variant` | `align_to_normal`, `pack_instances`, `group`, `variant_attrib`, `seed`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range`, `scale_attrib`, `color_attrib` |
 
 ## 硬表面、布尔运算与物理碰撞体（Hard-Surface, Booleans & Physics Colliders）

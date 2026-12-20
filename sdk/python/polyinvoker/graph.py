@@ -406,11 +406,26 @@ class NodeRef:
     def shortest_path(self, *, name: str | None = None, **params: Any) -> "NodeRef":
         return self._owner.shortest_path(self, name=name, **params)
 
+    def extract_curves(self, *, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.extract_curves(self, name=name, **params)
+
+    def orient_frame(self, *, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.orient_frame(self, name=name, **params)
+
+    def offset_curve(self, clip_curve: Any = None, *, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.offset_curve(self, clip_curve, name=name, **params)
+
     def scatter(self, *, name: str | None = None, **params: Any) -> "NodeRef":
         return self._owner.scatter(self, name=name, **params)
 
     def ray_project(self, target_surface: Any, *, name: str | None = None, **params: Any) -> "NodeRef":
         return self._owner.ray_project(self, target_surface, name=name, **params)
+
+    def surface_sample(self, target_surface: Any, *, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.surface_sample(self, target_surface, name=name, **params)
+
+    def segment_regions(self, *, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.segment_regions(self, name=name, **params)
 
     def copy_to_points(
         self,
@@ -1258,11 +1273,34 @@ class _GraphBuilder:
     def shortest_path(self, surface_mesh: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("shortest_path", surface_mesh, name=name, **params)
 
+    def extract_curves(self, surface_mesh: Any, *, name: str | None = None, **params: Any) -> NodeRef:
+        return self.node("extract_curves", surface_mesh, name=name, **params)
+
+    def orient_frame(self, inp: Any, *, name: str | None = None, **params: Any) -> NodeRef:
+        return self.node("orient_frame", inp, name=name, **params)
+
+    def offset_curve(
+        self,
+        curves: Any,
+        clip_curve: Any = None,
+        *,
+        name: str | None = None,
+        **params: Any,
+    ) -> NodeRef:
+        ins = [curves, clip_curve] if clip_curve is not None else [curves]
+        return self.node("offset_curve", ins, name=name, **params)
+
     def scatter(self, surface_mesh: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("scatter", surface_mesh, name=name, **params)
 
     def ray_project(self, source_points: Any, target_surface: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("ray_project", source_points, target_surface, name=name, **params)
+
+    def surface_sample(self, source: Any, target_surface: Any, *, name: str | None = None, **params: Any) -> NodeRef:
+        return self.node("surface_sample", source, target_surface, name=name, **params)
+
+    def segment_regions(self, surface_mesh: Any, *, name: str | None = None, **params: Any) -> NodeRef:
+        return self.node("segment_regions", surface_mesh, name=name, **params)
 
     def copy_to_points(self, *prototypes: Any, points: Any, name: str | None = None, **params: Any) -> NodeRef:
         proto_list = _flatten_inputs(prototypes)

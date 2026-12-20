@@ -211,6 +211,21 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "Compute geodesic/weighted shortest paths across a mesh surface between waypoints or groups.",
             { "op": "shortest_path", "start_pos": [-1.0, 0.0, 0.0], "end_pos": [1.0, 0.0, 0.0] }
         ),
+        entry!(
+            "extract_curves", ["boundary_curves", "feature_edges"], "curves", "1", ["surface_mesh"],
+            "Extract ordered polylines from mesh open boundaries, group/region borders, material seams, sharp creases, or planar cross-sections.",
+            { "op": "extract_curves", "mode": "region_border", "simplify_collinear_deg": 0.5 }
+        ),
+        entry!(
+            "orient_frame", ["polyframe", "local_frame"], "curves", "1", ["curves_or_surface"],
+            "Compute orthonormal local frames (`@tangent`, `@N`, `@bitangent`, `@orient`) plus curve straight-run/corner analysis (`@turn_angle`, `@run_id`, `@run_length`).",
+            { "op": "orient_frame", "straight_angle_tol_deg": 12.0 }
+        ),
+        entry!(
+            "offset_curve", ["inset_curve", "poly_offset_2d"], "curves", "1 or 2", ["closed_curves_a", "optional_clip_curves_b"],
+            "Offset closed coplanar curves inward/outward (miter/bevel/round/square) or perform 2D planar boolean clipping (`union`, `difference`, `intersect`).",
+            { "op": "offset_curve", "distance": -0.04, "join_type": "miter" }
+        ),
         // ---- spatial ----
         entry!(
             "scatter", [], "spatial", "1", ["surface_mesh"],
@@ -219,8 +234,18 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "ray_project", [], "spatial", "2", ["source_points", "target_surface"],
-            "Snap source points onto a target surface along rays or point normals via BVH.",
-            { "op": "ray_project", "direction": [0.0, -1.0, 0.0], "max_distance": 10.0 }
+            "Snap or probe source points onto a target surface along rays or point normals via BVH, optionally recording `hit_group`, `dist_attrib`, and transferring attributes.",
+            { "op": "ray_project", "direction": [0.0, -1.0, 0.0], "max_distance": 10.0, "hit_group": "ray_hit" }
+        ),
+        entry!(
+            "surface_sample", ["attrib_transfer", "closest_point"], "spatial", "2", ["source", "target_surface"],
+            "BVH closest-point surface query writing `@closest_P`, `@closest_N`, `@closest_dist`, and transferring arbitrary target attributes & groups onto source elements.",
+            { "op": "surface_sample", "transfer_attribs": ["material", "region_id"], "snap_position": false }
+        ),
+        entry!(
+            "segment_regions", ["connectivity", "planar_regions"], "spatial", "1", ["surface_mesh"],
+            "Segment meshes into connected shells (`@part_id`) or coplanar flat regions (`@region_id`, `@region_area`, 2D OBB `@region_size`, `@region_orient`, optional `emit_centers`).",
+            { "op": "segment_regions", "mode": "planar", "angle_threshold_deg": 5.0, "min_area": 0.05 }
         ),
         entry!(
             "copy_to_points", ["instance_on_points", "scatter_copy"], "spatial", "2+", ["prototype_0..N (geometry to copy)", "target_points (placement points; last input)"],

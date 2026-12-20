@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use glam::{Mat3, Quat, Vec2, Vec3, Vec4};
 use parry3d::math::Vector as PVec;
-use parry3d::query::{PointQuery, Ray, RayCast};
+use parry3d::query::{PointQuery, PointQueryWithLocation, Ray, RayCast};
 use parry3d::shape::TriMesh;
 use polyinvoker_geo::{
     AttributeColumn, AttributeDomain, Geometry, PrimKind, Topology, orient_from_normal_and_up,
@@ -874,6 +874,18 @@ pub struct RayProjectParams {
     pub offset: f32,
     #[serde(default = "default_true")]
     pub align_normal: bool,
+    /// When `true` (default), move hit points onto the surface; set `false` for non-destructive probe-only mode.
+    #[serde(default = "default_true")]
+    pub snap_position: bool,
+    /// Optional `Point` group name populated with points that hit the target within `max_distance`.
+    #[serde(default)]
+    pub hit_group: Option<String>,
+    /// Optional `Point` `F32` attribute name receiving hit distance (`-1.0` on miss).
+    #[serde(default)]
+    pub dist_attrib: Option<String>,
+    /// Optional target `Point` or `Primitive` attribute names to sample from the hit triangle onto hit source points.
+    #[serde(default)]
+    pub transfer_attribs: Vec<String>,
     #[serde(default)]
     pub group: Option<String>,
 }
@@ -887,6 +899,10 @@ impl Default for RayProjectParams {
             max_distance: 100.0,
             offset: 0.0,
             align_normal: true,
+            snap_position: true,
+            hit_group: None,
+            dist_attrib: None,
+            transfer_attribs: Vec::new(),
             group: None,
         }
     }
@@ -921,7 +937,7 @@ pub fn eval_ray_project(
         None => None,
     };
 
-    let (trimesh, _) = build_surface_trimesh(target_surface, None)?;
+    let (trimesh, tri_meta) = build_surface_trimesh(target_surface, None)?;
     let fixed_dir = params
         .direction
         .map_or(Vec3::NEG_Y, |d| Vec3::from_array(d).normalize_or_zero());
@@ -946,6 +962,7 @@ pub fn eval_ray_project(
         None
     };
 
+    let pt_count = source.point_count();
     let mut out = source.clone();
     let mut new_normals: Vec<Vec3> = if params.align_normal {
         if let Some(pn) = out
@@ -954,12 +971,21 @@ pub fn eval_ray_project(
         {
             pn.to_vec()
         } else {
-            vec![Vec3::Y; out.point_count()]
+            vec![Vec3::Y; pt_count]
         }
     } else {
         Vec::new()
     };
 
+    let mut hit_mask = vec![false; pt_count];
+    let mut hit_dists = vec![-1.0f32; pt_count];
+    let mut hit_records: Vec<Option<SampleHit>> = if params.transfer_attribs.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; pt_count]
+    };
+
+    let target_pos = target_surface.positions();
     let max_d = params.max_distance;
     let positions = out.positions_mut();
 
@@ -1005,8 +1031,29 @@ pub fn eval_ray_project(
             if hit_n == Vec3::ZERO {
                 hit_n = -dir;
             }
-            let landed = *p + cast_dir * hit.time_of_impact + hit_n * params.offset;
-            *p = landed;
+            let surf_pt = *p + cast_dir * hit.time_of_impact;
+            let landed = surf_pt + hit_n * params.offset;
+            hit_mask[idx] = true;
+            hit_dists[idx] = hit.time_of_impact;
+            if !hit_records.is_empty()
+                && let Some(tm) = tri_meta.get(hit.subshape as usize)
+            {
+                let a = target_pos[tm.pts[0] as usize];
+                let b = target_pos[tm.pts[1] as usize];
+                let c = target_pos[tm.pts[2] as usize];
+                let w = barycentric_coords(surf_pt, a, b, c);
+                hit_records[idx] = Some(SampleHit {
+                    pos: surf_pt,
+                    normal: hit_n,
+                    dist: hit.time_of_impact,
+                    prim_idx: Some(tm.prim_idx),
+                    tri_pts: Some([tm.pts[0] as usize, tm.pts[1] as usize, tm.pts[2] as usize]),
+                    bary: w,
+                });
+            }
+            if params.snap_position {
+                *p = landed;
+            }
             if params.align_normal {
                 new_normals[idx] = hit_n;
             }
@@ -1018,6 +1065,36 @@ pub fn eval_ray_project(
             AttributeDomain::Point,
             "N",
             AttributeColumn::from_vec3(new_normals),
+        )?;
+    }
+    if let Some(hg) = params
+        .hit_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert_group(hg.to_string(), AttributeDomain::Point, hit_mask)?;
+    }
+    if let Some(da) = params
+        .dist_attrib
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert_attrib(
+            AttributeDomain::Point,
+            da.to_string(),
+            AttributeColumn::from_f32(hit_dists),
+        )?;
+    }
+    if !params.transfer_attribs.is_empty() {
+        apply_transferred_attribs_and_groups(
+            &mut out,
+            target_surface,
+            AttributeDomain::Point,
+            &hit_records,
+            &params.transfer_attribs,
+            &[],
         )?;
     }
     Ok(out)
@@ -2603,5 +2680,694 @@ pub fn eval_attrib_falloff(
             AttributeColumn::from_f32(dv),
         )?;
     }
+    Ok(out)
+}
+
+// ============================================================================
+// 6. SURFACE_SAMPLE (Closest-Point Query & Arbitrary Attribute/Group Transfer)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+struct SampleHit {
+    pos: Vec3,
+    normal: Vec3,
+    dist: f32,
+    prim_idx: Option<usize>,
+    tri_pts: Option<[usize; 3]>,
+    bary: [f32; 3],
+}
+
+fn dominant_bary_index(pts: [usize; 3], w: [f32; 3]) -> usize {
+    if w[0] >= w[1] && w[0] >= w[2] {
+        pts[0]
+    } else if w[1] >= w[2] {
+        pts[1]
+    } else {
+        pts[2]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceSampleParams {
+    /// Element domain on the source geometry to query (`point` default, or `primitive` using face centroids).
+    #[serde(default = "default_point_domain")]
+    pub domain: AttributeDomain,
+    /// Optional source group restricting which elements are sampled.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Optional target `Primitive` group restricting which target surface triangles/elements can be matched.
+    #[serde(default)]
+    pub target_group: Option<String>,
+    /// Optional cutoff distance in meters; elements farther than `max_distance` count as misses.
+    #[serde(default)]
+    pub max_distance: Option<f32>,
+    /// When `true` on `point` domain, snaps `@P` to `@closest_P + @closest_N * offset`.
+    #[serde(default)]
+    pub snap_position: bool,
+    /// Surface normal offset in meters applied when `snap_position = true`.
+    #[serde(default)]
+    pub offset: f32,
+    /// When `true`, writes sampled target surface normal into `@N`.
+    #[serde(default)]
+    pub align_normal: bool,
+    /// Write closest point coordinates into `@closest_P` (`default = true`).
+    #[serde(default = "default_true")]
+    pub write_closest_pos: bool,
+    /// Write sampled surface normal into `@closest_N` (`default = true`).
+    #[serde(default = "default_true")]
+    pub write_closest_normal: bool,
+    /// Write Euclidean closest distance into `@closest_dist` (`-1.0` on miss; `default = true`).
+    #[serde(default = "default_true")]
+    pub write_closest_dist: bool,
+    /// Write matched target primitive index into `@closest_prim` (`-1` on miss; `default = false`).
+    #[serde(default)]
+    pub write_closest_prim: bool,
+    /// Optional group name created on `domain` marking elements that matched within `max_distance`.
+    #[serde(default)]
+    pub hit_group: Option<String>,
+    /// Target `Point` or `Primitive` attribute names to transfer onto `source` (supports `"*"` for all custom attributes).
+    #[serde(default)]
+    pub transfer_attribs: Vec<String>,
+    /// Target `Primitive` or `Point` group names to transfer onto `source`.
+    #[serde(default)]
+    pub transfer_groups: Vec<String>,
+}
+
+impl Default for SurfaceSampleParams {
+    fn default() -> Self {
+        Self {
+            domain: AttributeDomain::Point,
+            group: None,
+            target_group: None,
+            max_distance: None,
+            snap_position: false,
+            offset: 0.0,
+            align_normal: false,
+            write_closest_pos: true,
+            write_closest_normal: true,
+            write_closest_dist: true,
+            write_closest_prim: false,
+            hit_group: None,
+            transfer_attribs: Vec::new(),
+            transfer_groups: Vec::new(),
+        }
+    }
+}
+
+fn apply_transferred_attribs_and_groups(
+    out: &mut Geometry,
+    target: &Geometry,
+    domain: AttributeDomain,
+    hits: &[Option<SampleHit>],
+    transfer_attribs: &[String],
+    transfer_groups: &[String],
+) -> Result<(), OpError> {
+    let elem_count = hits.len();
+    let wildcard = transfer_attribs.iter().any(|s| s.trim() == "*");
+    let mut attr_names: Vec<String> = Vec::new();
+    if wildcard {
+        for k in target.point_attribs.keys() {
+            if k != "P" && k != "N" && !attr_names.contains(k) {
+                attr_names.push(k.clone());
+            }
+        }
+        for k in target.prim_attribs.keys() {
+            if !attr_names.contains(k) {
+                attr_names.push(k.clone());
+            }
+        }
+    } else {
+        for raw in transfer_attribs {
+            let t = raw.trim();
+            if !t.is_empty() && !attr_names.iter().any(|x| x == t) {
+                attr_names.push(t.to_string());
+            }
+        }
+    }
+
+    for attr_name in attr_names {
+        // Prefer matching domain on target, else fall back between Point <-> Primitive.
+        let (src_domain, src_col) = match domain {
+            AttributeDomain::Primitive => {
+                if let Some(c) = target.get_attrib(AttributeDomain::Primitive, &attr_name) {
+                    (AttributeDomain::Primitive, c)
+                } else if let Some(c) = target.get_attrib(AttributeDomain::Point, &attr_name) {
+                    (AttributeDomain::Point, c)
+                } else {
+                    continue;
+                }
+            }
+            _ => {
+                if let Some(c) = target.get_attrib(AttributeDomain::Point, &attr_name) {
+                    (AttributeDomain::Point, c)
+                } else if let Some(c) = target.get_attrib(AttributeDomain::Primitive, &attr_name) {
+                    (AttributeDomain::Primitive, c)
+                } else {
+                    continue;
+                }
+            }
+        };
+
+        let existing = out.get_attrib(domain, &attr_name);
+        let new_col = match src_col {
+            AttributeColumn::F32(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_f32)
+                    .map_or_else(|| vec![0.0f32; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[pts[0]] * h.bary[0]
+                                + src[pts[1]] * h.bary[1]
+                                + src[pts[2]] * h.bary[2];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_f32(vals)
+            }
+            AttributeColumn::I32(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_i32)
+                    .map_or_else(|| vec![0i32; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[dominant_bary_index(pts, h.bary)];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_i32(vals)
+            }
+            AttributeColumn::Bool(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_bool)
+                    .map_or_else(|| vec![false; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[dominant_bary_index(pts, h.bary)];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_bool(vals)
+            }
+            AttributeColumn::Vec2(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_vec2)
+                    .map_or_else(|| vec![Vec2::ZERO; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[pts[0]] * h.bary[0]
+                                + src[pts[1]] * h.bary[1]
+                                + src[pts[2]] * h.bary[2];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_vec2(vals)
+            }
+            AttributeColumn::Vec3(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_vec3)
+                    .map_or_else(|| vec![Vec3::ZERO; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[pts[0]] * h.bary[0]
+                                + src[pts[1]] * h.bary[1]
+                                + src[pts[2]] * h.bary[2];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_vec3(vals)
+            }
+            AttributeColumn::Vec4(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_vec4)
+                    .map_or_else(|| vec![Vec4::ZERO; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[pts[0]] * h.bary[0]
+                                + src[pts[1]] * h.bary[1]
+                                + src[pts[2]] * h.bary[2];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_vec4(vals)
+            }
+            AttributeColumn::Quat(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_quat)
+                    .map_or_else(|| vec![Quat::IDENTITY; elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[dominant_bary_index(pts, h.bary)];
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi];
+                    }
+                }
+                AttributeColumn::from_quat(vals)
+            }
+            AttributeColumn::String(src) => {
+                let mut vals = existing
+                    .and_then(AttributeColumn::as_strings)
+                    .map_or_else(|| vec![String::new(); elem_count], |s| s.to_vec());
+                for (i, hit_opt) in hits.iter().enumerate() {
+                    let Some(h) = hit_opt else { continue };
+                    if src_domain == AttributeDomain::Point {
+                        if let Some(pts) = h.tri_pts {
+                            vals[i] = src[dominant_bary_index(pts, h.bary)].clone();
+                        }
+                    } else if let Some(pi) = h.prim_idx
+                        && pi < src.len()
+                    {
+                        vals[i] = src[pi].clone();
+                    }
+                }
+                AttributeColumn::from_strings(vals)
+            }
+        };
+        out.insert_attrib(domain, attr_name, new_col)?;
+    }
+
+    for raw_g in transfer_groups {
+        let gname = raw_g.trim();
+        if gname.is_empty() {
+            continue;
+        }
+        let Some(tgrp) = target.get_group(gname) else {
+            continue;
+        };
+        let mut mask = vec![false; elem_count];
+        for (i, hit_opt) in hits.iter().enumerate() {
+            let Some(h) = hit_opt else { continue };
+            match tgrp.domain {
+                AttributeDomain::Primitive => {
+                    if let Some(pi) = h.prim_idx {
+                        mask[i] = tgrp.contains(pi);
+                    }
+                }
+                AttributeDomain::Point => {
+                    if let Some(pts) = h.tri_pts {
+                        mask[i] = tgrp.contains(dominant_bary_index(pts, h.bary));
+                    }
+                }
+                AttributeDomain::Detail => {
+                    mask[i] = tgrp.contains(0);
+                }
+                AttributeDomain::Vertex => {}
+            }
+        }
+        out.insert_group(gname.to_string(), domain, mask)?;
+    }
+
+    Ok(())
+}
+
+pub fn eval_surface_sample(
+    source: &Geometry,
+    target: &Geometry,
+    params: &SurfaceSampleParams,
+) -> Result<Geometry, OpError> {
+    if !matches!(
+        params.domain,
+        AttributeDomain::Point | AttributeDomain::Primitive
+    ) {
+        return Err(OpError::InvalidParam {
+            op: "surface_sample",
+            param: "domain",
+            reason: "surface_sample supports 'point' or 'primitive' domain".to_string(),
+        });
+    }
+    crate::limits::EvalLimits::require_finite_f32("surface_sample", "offset", params.offset)?;
+    if let Some(md) = params.max_distance
+        && (!md.is_finite() || md < 0.0)
+    {
+        return Err(OpError::InvalidParam {
+            op: "surface_sample",
+            param: "max_distance",
+            reason: format!("max_distance must be finite and >= 0, got {md}"),
+        });
+    }
+
+    let source_mask: Option<Vec<bool>> = match &params.group {
+        Some(gname) => {
+            let grp = source
+                .get_group(gname)
+                .ok_or_else(|| OpError::group_not_found(source, gname))?;
+            if grp.domain == params.domain {
+                Some(grp.mask.as_ref().clone())
+            } else {
+                let pt_mask = source
+                    .resolve_point_mask(gname)
+                    .ok_or_else(|| OpError::group_not_found(source, gname))?;
+                Some(match params.domain {
+                    AttributeDomain::Point => pt_mask,
+                    AttributeDomain::Primitive => (0..source.prim_count())
+                        .map(|p| {
+                            let pts = source.topology.prim_points(p);
+                            !pts.is_empty() && pts.iter().all(|&pt| pt_mask[pt as usize])
+                        })
+                        .collect(),
+                    _ => unreachable!(),
+                })
+            }
+        }
+        None => None,
+    };
+
+    let target_prim_filter: Option<Vec<bool>> = match &params.target_group {
+        Some(tg) => {
+            let grp = target
+                .get_group(tg)
+                .ok_or_else(|| OpError::group_not_found(target, tg))?;
+            if grp.domain == AttributeDomain::Primitive {
+                Some(grp.mask.as_ref().clone())
+            } else {
+                let pt_mask = target
+                    .resolve_point_mask(tg)
+                    .ok_or_else(|| OpError::group_not_found(target, tg))?;
+                Some(
+                    (0..target.prim_count())
+                        .map(|p| {
+                            let pts = target.topology.prim_points(p);
+                            !pts.is_empty() && pts.iter().all(|&pt| pt_mask[pt as usize])
+                        })
+                        .collect(),
+                )
+            }
+        }
+        None => None,
+    };
+
+    // Build target surface query (polygon TriMesh BVH preferred, else polyline segments, else point cloud).
+    let target_pos = target.positions();
+    let trimesh_opt = build_surface_trimesh(target, target_prim_filter.as_deref()).ok();
+    let target_prim_normals = if trimesh_opt.is_some() {
+        target.compute_prim_normals()
+    } else {
+        Vec::new()
+    };
+    let target_pt_normals = target
+        .get_attrib(AttributeDomain::Point, "N")
+        .and_then(AttributeColumn::as_vec3);
+
+    // Fallback segments & points for polyline / point-cloud targets
+    let mut fallback_segs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut fallback_pts: Vec<usize> = Vec::new();
+    if trimesh_opt.is_none() {
+        for prim_idx in 0..target.prim_count() {
+            if target_prim_filter.as_ref().is_some_and(|m| !m[prim_idx]) {
+                continue;
+            }
+            if let PrimKind::Polyline { closed } = target.topology.prim_kind(prim_idx) {
+                let pts = target.topology.prim_points(prim_idx);
+                if pts.len() >= 2 {
+                    for i in 0..(pts.len() - 1) {
+                        fallback_segs.push((pts[i] as usize, pts[i + 1] as usize, prim_idx));
+                    }
+                    if closed {
+                        fallback_segs.push((
+                            pts[pts.len() - 1] as usize,
+                            pts[0] as usize,
+                            prim_idx,
+                        ));
+                    }
+                }
+            }
+        }
+        if fallback_segs.is_empty() {
+            fallback_pts = (0..target.point_count()).collect();
+        }
+    }
+
+    if trimesh_opt.is_none() && fallback_segs.is_empty() && fallback_pts.is_empty() {
+        return Err(OpError::InvalidParam {
+            op: "surface_sample",
+            param: "inputs",
+            reason: "target geometry contains no sampleable polygons, polylines, or points"
+                .to_string(),
+        });
+    }
+
+    let elem_count = source.domain_len(params.domain);
+    let src_pos = source.positions();
+    let query_pts: Vec<Vec3> = match params.domain {
+        AttributeDomain::Point => src_pos.to_vec(),
+        AttributeDomain::Primitive => (0..source.prim_count())
+            .map(|p| {
+                let pts = source.topology.prim_points(p);
+                if pts.is_empty() {
+                    Vec3::ZERO
+                } else {
+                    pts.iter().map(|&i| src_pos[i as usize]).sum::<Vec3>() / pts.len() as f32
+                }
+            })
+            .collect(),
+        _ => unreachable!(),
+    };
+
+    let max_d = params.max_distance.unwrap_or(f32::INFINITY);
+
+    let eval_one = |idx: usize| -> Option<SampleHit> {
+        if source_mask.as_ref().is_some_and(|m| !m[idx]) {
+            return None;
+        }
+        let q = query_pts[idx];
+        if !q.is_finite() {
+            return None;
+        }
+        if let Some((trimesh, tri_meta)) = &trimesh_opt {
+            let (proj, (tri_id, _loc)) =
+                trimesh.project_local_point_and_get_location(to_pvec(q), false);
+            let cp = from_pvec(proj.point);
+            let dist = q.distance(cp);
+            if dist > max_d {
+                return None;
+            }
+            let tm = &tri_meta[tri_id as usize];
+            let a = target_pos[tm.pts[0] as usize];
+            let b = target_pos[tm.pts[1] as usize];
+            let c = target_pos[tm.pts[2] as usize];
+            let w = barycentric_coords(cp, a, b, c);
+            let mut n = if let Some(pns) = target_pt_normals {
+                (pns[tm.pts[0] as usize] * w[0]
+                    + pns[tm.pts[1] as usize] * w[1]
+                    + pns[tm.pts[2] as usize] * w[2])
+                    .normalize_or_zero()
+            } else {
+                Vec3::ZERO
+            };
+            if n == Vec3::ZERO {
+                n = target_prim_normals
+                    .get(tm.prim_idx)
+                    .copied()
+                    .unwrap_or(Vec3::Y)
+                    .normalize_or_zero();
+            }
+            if n == Vec3::ZERO {
+                n = (b - a).cross(c - a).normalize_or_zero();
+            }
+            if n == Vec3::ZERO {
+                n = Vec3::Y;
+            }
+            Some(SampleHit {
+                pos: cp,
+                normal: n,
+                dist,
+                prim_idx: Some(tm.prim_idx),
+                tri_pts: Some([tm.pts[0] as usize, tm.pts[1] as usize, tm.pts[2] as usize]),
+                bary: w,
+            })
+        } else if !fallback_segs.is_empty() {
+            let mut best_d2 = max_d * max_d;
+            let mut best: Option<SampleHit> = None;
+            for &(ia, ib, pi) in &fallback_segs {
+                let a = target_pos[ia];
+                let b = target_pos[ib];
+                let ab = b - a;
+                let denom = ab.length_squared();
+                let t = if denom > 1e-12 {
+                    ((q - a).dot(ab) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cp = a + ab * t;
+                let d2 = q.distance_squared(cp);
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    let n = target_pt_normals
+                        .map(|pns| (pns[ia] * (1.0 - t) + pns[ib] * t).normalize_or_zero())
+                        .filter(|v| *v != Vec3::ZERO)
+                        .unwrap_or(Vec3::Y);
+                    best = Some(SampleHit {
+                        pos: cp,
+                        normal: n,
+                        dist: d2.sqrt(),
+                        prim_idx: Some(pi),
+                        tri_pts: Some([ia, ib, ib]),
+                        bary: [1.0 - t, t, 0.0],
+                    });
+                }
+            }
+            best
+        } else {
+            let mut best_d2 = max_d * max_d;
+            let mut best: Option<SampleHit> = None;
+            for &pi in &fallback_pts {
+                let p = target_pos[pi];
+                let d2 = q.distance_squared(p);
+                if d2 <= best_d2 {
+                    best_d2 = d2;
+                    let n = target_pt_normals
+                        .and_then(|pns| pns.get(pi).copied())
+                        .filter(|v| *v != Vec3::ZERO)
+                        .unwrap_or(Vec3::Y);
+                    best = Some(SampleHit {
+                        pos: p,
+                        normal: n,
+                        dist: d2.sqrt(),
+                        prim_idx: None,
+                        tri_pts: Some([pi, pi, pi]),
+                        bary: [1.0, 0.0, 0.0],
+                    });
+                }
+            }
+            best
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let hits: Vec<Option<SampleHit>> = if elem_count >= 512 {
+        (0..elem_count).into_par_iter().map(eval_one).collect()
+    } else {
+        (0..elem_count).map(eval_one).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let hits: Vec<Option<SampleHit>> = (0..elem_count).map(eval_one).collect();
+
+    let mut out = source.clone();
+
+    if params.snap_position && params.domain == AttributeDomain::Point {
+        let pos_mut = out.positions_mut();
+        for (i, hit_opt) in hits.iter().enumerate() {
+            if let Some(h) = hit_opt {
+                pos_mut[i] = h.pos + h.normal * params.offset;
+            }
+        }
+    }
+
+    if params.align_normal {
+        let mut norms = out
+            .get_attrib(params.domain, "N")
+            .and_then(AttributeColumn::as_vec3)
+            .map_or_else(|| vec![Vec3::Y; elem_count], |s| s.to_vec());
+        for (i, hit_opt) in hits.iter().enumerate() {
+            if let Some(h) = hit_opt {
+                norms[i] = h.normal;
+            }
+        }
+        out.insert_attrib(params.domain, "N", AttributeColumn::from_vec3(norms))?;
+    }
+
+    if params.write_closest_pos {
+        let cpos: Vec<Vec3> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| h.map_or(query_pts[i], |hit| hit.pos))
+            .collect();
+        out.insert_attrib(params.domain, "closest_P", AttributeColumn::from_vec3(cpos))?;
+    }
+    if params.write_closest_normal {
+        let cnorm: Vec<Vec3> = hits
+            .iter()
+            .map(|h| h.map_or(Vec3::Y, |hit| hit.normal))
+            .collect();
+        out.insert_attrib(
+            params.domain,
+            "closest_N",
+            AttributeColumn::from_vec3(cnorm),
+        )?;
+    }
+    if params.write_closest_dist {
+        let cdist: Vec<f32> = hits
+            .iter()
+            .map(|h| h.map_or(-1.0, |hit| hit.dist))
+            .collect();
+        out.insert_attrib(
+            params.domain,
+            "closest_dist",
+            AttributeColumn::from_f32(cdist),
+        )?;
+    }
+    if params.write_closest_prim {
+        let cprim: Vec<i32> = hits
+            .iter()
+            .map(|h| h.and_then(|hit| hit.prim_idx).map_or(-1, |pi| pi as i32))
+            .collect();
+        out.insert_attrib(
+            params.domain,
+            "closest_prim",
+            AttributeColumn::from_i32(cprim),
+        )?;
+    }
+    if let Some(hg) = params
+        .hit_group
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mask: Vec<bool> = hits.iter().map(Option::is_some).collect();
+        out.insert_group(hg.to_string(), params.domain, mask)?;
+    }
+
+    if !params.transfer_attribs.is_empty() || !params.transfer_groups.is_empty() {
+        apply_transferred_attribs_and_groups(
+            &mut out,
+            target,
+            params.domain,
+            &hits,
+            &params.transfer_attribs,
+            &params.transfer_groups,
+        )?;
+    }
+
     Ok(out)
 }

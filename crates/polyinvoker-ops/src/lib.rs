@@ -9,6 +9,7 @@ pub mod deform_mirror;
 pub mod error;
 pub mod expr;
 pub mod generators;
+pub mod geometry_driven;
 pub mod hard_surface;
 pub mod limits;
 pub mod loft_thicken;
@@ -58,6 +59,12 @@ pub use crate::generators::{
     SphereKind, SphereParams, eval_box, eval_cylinder, eval_grid, eval_import_glb, eval_import_obj,
     eval_sphere,
 };
+pub use crate::geometry_driven::{
+    ExtractCurvesMode, ExtractCurvesParams, OffsetCurveMode, OffsetCurveParams, OffsetJoinType,
+    OrientFrameParams, PlanarObbFrame, SegmentRegionsMode, SegmentRegionsParams,
+    canonical_plane_basis, eval_extract_curves, eval_offset_curve, eval_orient_frame,
+    eval_segment_regions, fit_planar_frame_obb,
+};
 pub use crate::hard_surface::{
     BevelParams, ConvexDecompositionParams, UvProjectMode, UvProjectParams, eval_bevel,
     eval_convex_decomposition, eval_uv_project,
@@ -77,8 +84,9 @@ pub use crate::noise_measure::{
 pub use crate::normals::{NormalsMode, NormalsParams, eval_normals};
 pub use crate::spatial::{
     AttribFalloffParams, AttribOcclusionParams, CopyToPointsParams, FalloffBlendMode,
-    RayProjectParams, ScatterParams, eval_attrib_falloff, eval_attrib_occlusion,
-    eval_copy_to_points, eval_ray_project, eval_scatter,
+    RayProjectParams, ScatterParams, SurfaceSampleParams, eval_attrib_falloff,
+    eval_attrib_occlusion, eval_copy_to_points, eval_ray_project, eval_scatter,
+    eval_surface_sample,
 };
 pub use crate::subdiv_blur::{
     AttribBlurParams, SubdivideMode, SubdivideParams, eval_attrib_blur, eval_subdivide,
@@ -175,6 +183,21 @@ pub enum OperatorParams {
     Scatter(ScatterParams),
     /// Project points along rays or surface normals onto a target mesh surface via BVH.
     RayProject(RayProjectParams),
+    /// Query closest point, surface normal, distance, and transfer arbitrary attributes/groups from a target surface (`aliases: attrib_transfer, closest_point`).
+    #[serde(alias = "attrib_transfer", alias = "closest_point")]
+    SurfaceSample(SurfaceSampleParams),
+    /// Segment connected shells (`@part_id`) or coplanar flat regions (`@region_id`, 2D OBB `@region_size`, `@region_orient`) (`aliases: connectivity, planar_regions`).
+    #[serde(alias = "connectivity", alias = "planar_regions")]
+    SegmentRegions(SegmentRegionsParams),
+    /// Extract ordered polyline curves from mesh open boundaries, group/region borders, material seams, sharp creases, or planar cross-sections (`aliases: boundary_curves, feature_edges`).
+    #[serde(alias = "boundary_curves", alias = "feature_edges")]
+    ExtractCurves(ExtractCurvesParams),
+    /// Compute deterministic orthonormal local frames (`@tangent`, `@N`, `@bitangent`, `@orient`) plus curve straight-run & corner analysis (`@turn_angle`, `@run_id`, `@run_length`) (`aliases: polyframe, local_frame`).
+    #[serde(alias = "polyframe", alias = "local_frame")]
+    OrientFrame(OrientFrameParams),
+    /// Offset coplanar closed curves inward/outward or run 2D planar boolean clipping (`union`, `difference`, `intersect`) via pure-Rust Clipper2 (`aliases: inset_curve, poly_offset_2d`).
+    #[serde(alias = "inset_curve", alias = "poly_offset_2d")]
+    OffsetCurve(OffsetCurveParams),
     /// Bake ambient occlusion, sky exposure, and context contact distance into `@ao`, `@sky_occlusion`, `@contact_dist` (`aliases: bake_ao, compute_ao, occlusion`).
     #[serde(alias = "bake_ao", alias = "compute_ao", alias = "occlusion")]
     AttribOcclusion(AttribOcclusionParams),
@@ -276,6 +299,11 @@ impl OperatorParams {
             Self::ShortestPath(_) => "shortest_path",
             Self::Scatter(_) => "scatter",
             Self::RayProject(_) => "ray_project",
+            Self::SurfaceSample(_) => "surface_sample",
+            Self::SegmentRegions(_) => "segment_regions",
+            Self::ExtractCurves(_) => "extract_curves",
+            Self::OrientFrame(_) => "orient_frame",
+            Self::OffsetCurve(_) => "offset_curve",
             Self::AttribOcclusion(_) => "attrib_occlusion",
             Self::AttribFalloff(_) => "attrib_falloff",
             Self::CopyToPoints(_) => "copy_to_points",
@@ -454,6 +482,29 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             }
             eval_ray_project(inputs[0], inputs[1], p)
         }
+        OperatorParams::SurfaceSample(p) => {
+            if inputs.len() != 2 {
+                return Err(OpError::InputCountMismatch {
+                    op: "surface_sample",
+                    expected: "2 (source, target_surface)",
+                    actual: inputs.len(),
+                });
+            }
+            eval_surface_sample(inputs[0], inputs[1], p)
+        }
+        OperatorParams::SegmentRegions(p) => {
+            let input = require_one("segment_regions")?;
+            eval_segment_regions(input, p)
+        }
+        OperatorParams::ExtractCurves(p) => {
+            let input = require_one("extract_curves")?;
+            eval_extract_curves(input, p)
+        }
+        OperatorParams::OrientFrame(p) => {
+            let input = require_one("orient_frame")?;
+            eval_orient_frame(input, p)
+        }
+        OperatorParams::OffsetCurve(p) => eval_offset_curve(inputs, p),
         OperatorParams::AttribOcclusion(p) => eval_attrib_occlusion(inputs, p),
         OperatorParams::AttribFalloff(p) => eval_attrib_falloff(inputs, p),
         OperatorParams::CopyToPoints(p) => eval_copy_to_points(inputs, p),
