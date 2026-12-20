@@ -1,5 +1,5 @@
 name: "PolyInvoker 3D Spatial Inspector"
-description: "Headless scale-aware 3D mesh & Graph IR QA gate (manifold, watertight, floating parts, intersections, Z-fighting, UV health) with Markdown summaries and auto-focus anomaly PNGs."
+description: "Headless 3D mesh & Graph IR QA gate (manifold, watertight, floating parts, intersections, UV) with auto-focus PNGs."
 author: "PolyInvoker Contributors"
 
 branding:
