@@ -2885,9 +2885,23 @@
       }
     }
 
+    const DEFAULT_PRESET_SENTINEL = "\u0000__polyi_default__";
     let renderedParamSignature = "";
     function renderInspector(data) {
-      document.getElementById("asset-title").textContent = data.title || "asset";
+      const titleEl = document.getElementById("asset-title");
+      const meta = data.meta || null;
+      if (meta && meta.name) {
+        const ver = meta.version ? ` v${meta.version}` : "";
+        titleEl.textContent = `${meta.name}${ver}`;
+        const tipParts = [];
+        if (meta.description) tipParts.push(meta.description);
+        if (meta.author) tipParts.push(`Author: ${meta.author}`);
+        if (Array.isArray(meta.tags) && meta.tags.length > 0) tipParts.push(`Tags: ${meta.tags.join(", ")}`);
+        titleEl.title = tipParts.join(" · ");
+      } else {
+        titleEl.textContent = data.title || "asset";
+        titleEl.title = "";
+      }
 
       // Node switcher
       const nodeSel = document.getElementById("node-select");
@@ -2913,6 +2927,7 @@
       // Parameters panel & Presets
       const params = data.params || {};
       const defaults = data.default_params || {};
+      const paramTypes = data.param_types || {};
       const paramSpecs = data.param_specs || {};
       const presets = data.presets || {};
       const keys = Object.keys(params);
@@ -2924,11 +2939,11 @@
       const presetSel = document.getElementById("preset-select");
       if (presetKeys.length > 0) {
         presetBar.style.display = "flex";
-        const pSig = presetKeys.join("|");
+        const pSig = JSON.stringify(presetKeys);
         if (presetSel.dataset.sig !== pSig) {
           presetSel.replaceChildren();
           const optDef = document.createElement("option");
-          optDef.value = "__default__";
+          optDef.value = DEFAULT_PRESET_SENTINEL;
           optDef.textContent = "default";
           presetSel.appendChild(optDef);
           for (const pk of presetKeys) {
@@ -2939,10 +2954,21 @@
           }
           presetSel.dataset.sig = pSig;
         }
+        let matchedPreset = DEFAULT_PRESET_SENTINEL;
+        for (const pk of presetKeys) {
+          const pmap = presets[pk] || {};
+          const expected = { ...defaults, ...pmap };
+          const same = keys.every((k) => JSON.stringify(params[k]) === JSON.stringify(expected[k]));
+          if (same) {
+            matchedPreset = pk;
+            break;
+          }
+        }
+        presetSel.value = matchedPreset;
         if (!presetSel.dataset.bound) {
           presetSel.dataset.bound = "1";
           presetSel.addEventListener("change", () => {
-            if (presetSel.value === "__default__") {
+            if (presetSel.value === DEFAULT_PRESET_SENTINEL) {
               postEval({ reset_params: true });
             } else {
               postEval({ preset: presetSel.value });
@@ -2953,7 +2979,8 @@
         presetBar.style.display = "none";
       }
 
-      const paramTypeTag = (v) => {
+      const paramTypeTag = (k, v) => {
+        if (paramTypes[k]) return paramTypes[k];
         if (v === null || v === undefined) return "null";
         if (Array.isArray(v)) return "array";
         if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
@@ -2961,8 +2988,8 @@
       };
       const paramSig = keys.map((k) => {
         const sp = paramSpecs[k];
-        const spSig = sp ? `${sp.min ?? ""}:${sp.max ?? ""}:${sp.step ?? ""}:${(sp.choices || []).length}:${sp.description ?? ""}` : "";
-        return `${k}:${paramTypeTag(defaults[k] ?? params[k])}:${spSig}`;
+        const spSig = sp ? `${sp.min ?? ""}:${sp.max ?? ""}:${sp.step ?? ""}:${JSON.stringify(sp.choices || [])}:${sp.description ?? ""}` : "";
+        return `${k}:${paramTypeTag(k, defaults[k] ?? params[k])}:${spSig}`;
       }).join("|");
       const paramList = document.getElementById("param-list");
 
@@ -2978,7 +3005,7 @@
         renderedParamSignature = paramSig;
         paramList.replaceChildren();
         for (const key of keys) {
-          paramList.appendChild(buildParamControl(key, params[key], defaults[key], paramSpecs[key]));
+          paramList.appendChild(buildParamControl(key, params[key], defaults[key], paramSpecs[key], paramTypes[key]));
         }
       } else {
         // Sync existing controls cleanly without clobbering active focus unless changed externally
@@ -3166,7 +3193,7 @@
       }
     }
 
-    function buildParamControl(key, val, defVal, spec) {
+    function buildParamControl(key, val, defVal, spec, paramType) {
       const row = document.createElement("div");
       row.className = "param-row";
       row.dataset.paramKey = key;
@@ -3225,7 +3252,18 @@
       }
 
       if (typeof val === "number") {
-        const isInt = Number.isInteger(defVal ?? val);
+        const hasFractionalSpec = !!(
+          spec && (
+            (typeof spec.step === "number" && !Number.isInteger(spec.step)) ||
+            (typeof spec.min === "number" && !Number.isInteger(spec.min)) ||
+            (typeof spec.max === "number" && !Number.isInteger(spec.max))
+          )
+        );
+        const isInt = paramType === "int"
+          ? !hasFractionalSpec
+          : paramType === "float"
+            ? false
+            : (Number.isInteger(defVal ?? val) && !hasFractionalSpec);
         const base = Math.abs(defVal ?? val);
         const isSeed = key.toLowerCase().includes("seed") && !(spec && typeof spec.min === "number" && typeof spec.max === "number");
         const num = document.createElement("input");
@@ -3376,6 +3414,9 @@
         const data = await res.json();
         if (data.ok === false || data.error) {
           showErrorBanner(data.error || "Evaluation error");
+          if (appState.serverData) {
+            renderInspector(appState.serverData);
+          }
           return;
         }
         showErrorBanner(appState.threeFailedNotice);

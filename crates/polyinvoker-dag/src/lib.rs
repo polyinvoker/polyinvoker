@@ -661,14 +661,15 @@ impl DagEngine {
                     input_hashes.push(self.content_hash_of(g));
                 }
 
-                let exec_key = compute_exec_key(graph, &def.params, &input_hashes);
+                let exec_key = compute_exec_key(graph, node_name, &def.params, &input_hashes);
                 if let Some(semantic_hit) = self.cache_get(&exec_key) {
                     self.cache_insert(&[recipe_key], &semantic_hit);
                     (semantic_hit, true)
                 } else {
                     let computed = match &def.params {
                         OperatorParams::ForEach(fe) => {
-                            self.eval_for_each_node(graph, node_name, fe, &input_arcs, 0)?
+                            let budget = crate::for_each::ForEachBudget::new();
+                            self.eval_for_each_node(graph, node_name, fe, &input_arcs, 0, &budget)?
                         }
                         _ => execute_op(&def.params, &input_geos).map_err(|source| {
                             DagError::NodeEval {
@@ -1042,45 +1043,47 @@ impl DagEngine {
         target: &str,
         preloaded: &HashMap<String, Arc<Geometry>>,
         for_each_depth: usize,
+        budget: &crate::for_each::ForEachBudget,
     ) -> Result<Arc<Geometry>, DagError> {
-        // Topological sort of nodes in `graph`, treating `preloaded` names as already-available external inputs.
-        let mut visited: HashSet<String> = HashSet::new();
-        let mut active: HashSet<String> = HashSet::new();
+        // Iterative explicit-stack postorder topological sort (safe on Rayon worker stacks
+        // even for deep linear chains up to MAX_EXPANDED_NODES).
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut active: HashSet<&str> = HashSet::new();
         let mut order: Vec<String> = Vec::new();
-        fn dfs(
-            node: &str,
-            graph: &GraphIr,
-            preloaded: &HashMap<String, Arc<Geometry>>,
-            visited: &mut HashSet<String>,
-            active: &mut HashSet<String>,
-            order: &mut Vec<String>,
-        ) -> Result<(), DagError> {
-            if preloaded.contains_key(node) || visited.contains(node) {
-                return Ok(());
+        let mut stack: Vec<(&str, bool)> = vec![(target, false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if preloaded.contains_key(node) {
+                continue;
             }
-            if !active.insert(node.to_string()) {
+            if expanded {
+                active.remove(node);
+                if visited.insert(node) {
+                    order.push(node.to_string());
+                }
+                continue;
+            }
+            if visited.contains(node) {
+                continue;
+            }
+            if !active.insert(node) {
                 return Err(DagError::CycleDetected(node.to_string()));
             }
             let def = graph
                 .nodes
                 .get(node)
                 .ok_or_else(|| DagError::UnknownTargetNode(node.to_string()))?;
-            for inp in &def.inputs {
-                dfs(inp, graph, preloaded, visited, active, order)?;
+            stack.push((node, true));
+            for inp in def.inputs.iter().rev() {
+                let inp_s = inp.as_str();
+                if preloaded.contains_key(inp_s) || visited.contains(inp_s) {
+                    continue;
+                }
+                if active.contains(inp_s) {
+                    return Err(DagError::CycleDetected(inp.clone()));
+                }
+                stack.push((inp_s, false));
             }
-            active.remove(node);
-            visited.insert(node.to_string());
-            order.push(node.to_string());
-            Ok(())
         }
-        dfs(
-            target,
-            graph,
-            preloaded,
-            &mut visited,
-            &mut active,
-            &mut order,
-        )?;
 
         let mut evaluated: HashMap<String, Arc<Geometry>> = preloaded.clone();
         for node_name in &order {
@@ -1096,14 +1099,19 @@ impl DagEngine {
                 input_arcs.push(Arc::clone(g));
                 input_hashes.push(self.content_hash_of(g));
             }
-            let exec_key = compute_exec_key(graph, &def.params, &input_hashes);
+            let exec_key = compute_exec_key(graph, node_name, &def.params, &input_hashes);
             let arc_geo = if let Some(hit) = self.cache_get(&exec_key) {
                 hit
             } else {
                 let computed = match &def.params {
-                    OperatorParams::ForEach(fe) => {
-                        self.eval_for_each_node(graph, node_name, fe, &input_arcs, for_each_depth)?
-                    }
+                    OperatorParams::ForEach(fe) => self.eval_for_each_node(
+                        graph,
+                        node_name,
+                        fe,
+                        &input_arcs,
+                        for_each_depth,
+                        budget,
+                    )?,
                     _ => execute_op(&def.params, &input_geos).map_err(|source| {
                         DagError::NodeEval {
                             node: node_name.clone(),
@@ -1126,11 +1134,26 @@ impl DagEngine {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+const MAX_HASHED_CONTENT_BYTES: u64 = 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
 fn hash_single_file_stamp(hasher: &mut ContentHasher, path: &std::path::Path) -> Option<u64> {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canon.to_string_lossy();
+    hasher.update(&(path_str.len() as u64).to_le_bytes());
+    hasher.update(path_str.as_bytes());
+    match std::fs::metadata(&canon) {
+        Ok(meta) if meta.is_file() => {
             hasher.update(&[1u8]);
             hasher.update(&meta.len().to_le_bytes());
+            if meta.len() <= MAX_HASHED_CONTENT_BYTES
+                && let Ok(bytes) = std::fs::read(&canon)
+            {
+                hasher.update(&[0xC1u8]);
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+                return Some(meta.len());
+            }
             if let Ok(mtime) = meta.modified() {
                 match mtime.duration_since(std::time::UNIX_EPOCH) {
                     Ok(dur) => {
@@ -1150,7 +1173,7 @@ fn hash_single_file_stamp(hasher: &mut ContentHasher, path: &std::path::Path) ->
             }
             Some(meta.len())
         }
-        Err(_) => {
+        _ => {
             hasher.update(&[0u8]);
             None
         }
@@ -1189,7 +1212,120 @@ fn hash_external_asset_stamp(hasher: &mut ContentHasher, path: &std::path::Path)
     }
 }
 
-fn hash_operator_params(hasher: &mut ContentHasher, graph: &GraphIr, params: &OperatorParams) {
+#[allow(clippy::too_many_arguments)]
+fn hash_subgraph_closure(
+    hasher: &mut ContentHasher,
+    sub_def: &crate::ir::SubgraphDef,
+    available_inlines: &BTreeMap<String, crate::ir::SubgraphDef>,
+    cur_base_dir: Option<&std::path::Path>,
+    sandbox_root: Option<&std::path::Path>,
+    visited_inlines: &mut HashSet<String>,
+    visited_files: &mut HashSet<std::path::PathBuf>,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    if let Ok(sub_bytes) = serde_json::to_vec(sub_def) {
+        hasher.update(&[0x53u8]);
+        hasher.update(&(sub_bytes.len() as u64).to_le_bytes());
+        hasher.update(&sub_bytes);
+    }
+    let mut merged_inlines = available_inlines.clone();
+    for (k, v) in &sub_def.subgraphs {
+        merged_inlines.insert(k.clone(), v.clone());
+    }
+    for raw_node in sub_def.nodes.values() {
+        let Some(obj) = raw_node.as_object() else {
+            continue;
+        };
+        let Some(op) = obj.get("op").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        match op {
+            "subgraph" | "for_each" => {
+                if let Some(sub_name) = obj.get("subgraph").and_then(serde_json::Value::as_str)
+                    && visited_inlines.len() < 64
+                    && visited_inlines.insert(sub_name.to_string())
+                    && let Some(child_def) = merged_inlines.get(sub_name)
+                {
+                    hasher.update(sub_name.as_bytes());
+                    hash_subgraph_closure(
+                        hasher,
+                        child_def,
+                        &merged_inlines,
+                        cur_base_dir,
+                        sandbox_root,
+                        visited_inlines,
+                        visited_files,
+                        depth + 1,
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(raw_p) = obj.get("path").and_then(serde_json::Value::as_str)
+                    && visited_files.len() < 64
+                    && let Ok(resolved) = crate::ir::resolve_existing_file_with_sandbox(
+                        raw_p,
+                        cur_base_dir,
+                        sandbox_root,
+                        "<cache-hash>",
+                        &["toml", "json"],
+                    )
+                {
+                    let key_p = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                    if visited_files.insert(key_p.clone()) {
+                        let _ = hash_single_file_stamp(hasher, &key_p);
+                        if let Ok(meta) = std::fs::metadata(&key_p)
+                            && meta.is_file()
+                            && meta.len() <= MAX_HASHED_CONTENT_BYTES
+                            && let Ok(src) = std::fs::read_to_string(&key_p)
+                            && let Ok(child_def) = crate::ir::SubgraphDef::parse_auto(&src)
+                        {
+                            let next_dir = key_p.parent().filter(|d| !d.as_os_str().is_empty());
+                            hash_subgraph_closure(
+                                hasher,
+                                &child_def,
+                                &merged_inlines,
+                                next_dir.or(cur_base_dir),
+                                sandbox_root,
+                                visited_inlines,
+                                visited_files,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            "import_glb" | "import_obj" => {
+                if let Some(raw_p) = obj.get("path").and_then(serde_json::Value::as_str) {
+                    let allowed: &[&str] = if op == "import_glb" {
+                        &["glb", "gltf"]
+                    } else {
+                        &["obj"]
+                    };
+                    if let Ok(resolved) = crate::ir::resolve_existing_file_with_sandbox(
+                        raw_p,
+                        cur_base_dir,
+                        sandbox_root,
+                        "<cache-hash>",
+                        allowed,
+                    ) {
+                        hash_external_asset_stamp(hasher, &resolved);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hash_operator_params(
+    hasher: &mut ContentHasher,
+    graph: &GraphIr,
+    node_name: &str,
+    params: &OperatorParams,
+) {
     let param_bytes = params.canonical_json_bytes();
     hasher.update(&(param_bytes.len() as u64).to_le_bytes());
     hasher.update(&param_bytes);
@@ -1203,16 +1339,83 @@ fn hash_operator_params(hasher: &mut ContentHasher, graph: &GraphIr, params: &Op
             hash_external_asset_stamp(hasher, std::path::Path::new(&obj.path));
         }
         OperatorParams::ForEach(fe) => {
+            let scope = graph.for_each_scopes.get(node_name);
+            let scope_subgraphs = scope
+                .map(|s| &s.inline_subgraphs)
+                .unwrap_or(&graph.subgraphs);
+            let scope_base_dir = scope
+                .map(|s| s.base_dir.as_deref())
+                .unwrap_or(graph.base_dir.as_deref());
+
+            // Always include lexical base_dir to prevent cross-directory cache poisoning.
+            if let Some(bd) = scope_base_dir {
+                #[cfg(not(target_arch = "wasm32"))]
+                let bd_canon = std::fs::canonicalize(bd).unwrap_or_else(|_| bd.to_path_buf());
+                #[cfg(target_arch = "wasm32")]
+                let bd_canon = bd.to_path_buf();
+                let s = bd_canon.to_string_lossy();
+                hasher.update(&[0x42u8]);
+                hasher.update(&(s.len() as u64).to_le_bytes());
+                hasher.update(s.as_bytes());
+            } else {
+                hasher.update(&[0x40u8]);
+            }
+
+            let mut visited_inlines = HashSet::new();
+            let mut visited_files = HashSet::new();
             if let Some(sub_name) = &fe.subgraph
-                && let Some(sub_def) = graph.subgraphs.get(sub_name)
-                && let Ok(sub_bytes) = serde_json::to_vec(sub_def)
+                && let Some(sub_def) = scope_subgraphs.get(sub_name)
             {
-                hasher.update(&(sub_bytes.len() as u64).to_le_bytes());
-                hasher.update(&sub_bytes);
+                visited_inlines.insert(sub_name.clone());
+                hash_subgraph_closure(
+                    hasher,
+                    sub_def,
+                    scope_subgraphs,
+                    scope_base_dir,
+                    graph.sandbox_root.as_deref(),
+                    &mut visited_inlines,
+                    &mut visited_files,
+                    0,
+                );
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(p) = &fe.path {
-                hash_single_file_stamp(hasher, std::path::Path::new(p));
+                let resolve_base = if graph.is_expanded {
+                    None
+                } else {
+                    scope_base_dir
+                };
+                if let Ok(resolved) = crate::ir::resolve_existing_file_with_sandbox(
+                    p,
+                    resolve_base,
+                    graph.sandbox_root.as_deref(),
+                    node_name,
+                    &["toml", "json"],
+                ) {
+                    let key_p = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+                    visited_files.insert(key_p.clone());
+                    let _ = hash_single_file_stamp(hasher, &key_p);
+                    if let Ok(meta) = std::fs::metadata(&key_p)
+                        && meta.is_file()
+                        && meta.len() <= MAX_HASHED_CONTENT_BYTES
+                        && let Ok(src) = std::fs::read_to_string(&key_p)
+                        && let Ok(sub_def) = crate::ir::SubgraphDef::parse_auto(&src)
+                    {
+                        let next_dir = key_p.parent().filter(|d| !d.as_os_str().is_empty());
+                        hash_subgraph_closure(
+                            hasher,
+                            &sub_def,
+                            scope_subgraphs,
+                            next_dir.or(scope_base_dir),
+                            graph.sandbox_root.as_deref(),
+                            &mut visited_inlines,
+                            &mut visited_files,
+                            0,
+                        );
+                    }
+                } else {
+                    let _ = hash_single_file_stamp(hasher, std::path::Path::new(p));
+                }
             }
         }
         _ => {}
@@ -1225,7 +1428,7 @@ fn compute_recipe_keys(graph: &GraphIr, topo_order: &[String]) -> HashMap<String
         let def = &graph.nodes[node_name];
         let mut hasher = ContentHasher::new();
         hasher.update(b"POLYINVOKER_DAG_RECIPE_V1");
-        hash_operator_params(&mut hasher, graph, &def.params);
+        hash_operator_params(&mut hasher, graph, node_name, &def.params);
         hasher.update(&(def.inputs.len() as u64).to_le_bytes());
         for inp in &def.inputs {
             let inp_key: &ContentHash = &keys[inp];
@@ -1238,12 +1441,13 @@ fn compute_recipe_keys(graph: &GraphIr, topo_order: &[String]) -> HashMap<String
 
 fn compute_exec_key(
     graph: &GraphIr,
+    node_name: &str,
     params: &OperatorParams,
     input_hashes: &[ContentHash],
 ) -> ContentHash {
     let mut hasher = ContentHasher::new();
     hasher.update(b"POLYINVOKER_DAG_EXEC_V1");
-    hash_operator_params(&mut hasher, graph, params);
+    hash_operator_params(&mut hasher, graph, node_name, params);
     hasher.update(&(input_hashes.len() as u64).to_le_bytes());
     for h in input_hashes {
         hasher.update(h.as_bytes());

@@ -673,6 +673,7 @@ target = "b"
     assert_eq!(state_json["meta"]["name"], "Studio Box Kit");
     assert_eq!(state_json["param_specs"]["width"]["min"], 0.5);
     assert_eq!(state_json["param_specs"]["width"]["max"], 2.5);
+    assert_eq!(state_json["param_types"]["width"], "float");
     assert_eq!(state_json["presets"]["wide"]["width"], 2.25);
 
     let (st_eval, eval_bytes) =
@@ -682,6 +683,44 @@ target = "b"
     assert_eq!(eval_json["ok"], true);
     assert_eq!(eval_json["params"]["width"], 2.25);
     assert!((eval_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+
+    // P1-B1: verify_kit --random must never panic with % 0 or overflow on extreme numeric ranges
+    let extreme_kit_src = r#"
+[params.huge_float]
+default = 1.0
+min = 0.0
+max = 1e30
+step = 1e-10
+
+[params.huge_int]
+default = 0
+min = -1e20
+max = 1e20
+
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+
+[output]
+target = "b"
+"#;
+    let extreme_ir = polyinvoker_dag::GraphIr::from_toml_str(extreme_kit_src).unwrap();
+    let kit_rep = crate::kit_cmd::verify_kit_with_engine(
+        &polyinvoker_dag::DagEngine::new(),
+        &extreme_ir,
+        "extreme_test",
+        &crate::kit_cmd::KitVerifyOptions {
+            extremes: true,
+            random: 5,
+            seed: 42,
+            strict: false,
+            allow_out_of_range: false,
+            node: None,
+            inspection: Default::default(),
+        },
+    )
+    .expect("extreme bounds random sampling must not panic");
+    assert!(kit_rep.passed);
 
     srv.stop();
     let _ = fs::remove_dir_all(&tmp_dir);

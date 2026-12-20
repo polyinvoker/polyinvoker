@@ -446,9 +446,17 @@ enum Commands {
         #[arg(long)]
         fail_fast: bool,
 
+        /// Apply a named `[presets.<name>]` from the Graph IR before any `-p` overrides
+        #[arg(long)]
+        preset: Option<String>,
+
         /// Override top-level `[params]` entries when validating a Graph IR
         #[arg(short = 'p', long = "param", value_name = "KEY=VALUE")]
         params: Vec<String>,
+
+        /// Allow `-p` parameter overrides outside declared `[params.<name>]` min/max/choices bounds
+        #[arg(long)]
+        allow_out_of_range: bool,
 
         /// Specific node to validate when input is a Graph IR (defaults to '[output].target')
         #[arg(short, long)]
@@ -1373,9 +1381,26 @@ fn render_validation_focus_png(
         .with_context(|| format!("failed to render --auto-focus PNG '{}'", out_path.display()))
 }
 
+fn apply_cli_preset_and_params(
+    ir: &mut GraphIr,
+    preset: Option<&str>,
+    params: &[String],
+    allow_out_of_range: bool,
+) -> Result<()> {
+    let overrides = parse_param_overrides(params, ir)?;
+    if let Some(preset_name) = preset {
+        ir.apply_preset_with_overrides(preset_name, &overrides, !allow_out_of_range)?;
+    } else {
+        ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+    }
+    Ok(())
+}
+
 fn evaluate_single_validation_target(
     input: &Path,
+    preset: Option<&str>,
     params: &[String],
+    allow_out_of_range: bool,
     node: Option<&str>,
     blind_clay: bool,
     inspection: &InspectionArgs,
@@ -1399,8 +1424,7 @@ fn evaluate_single_validation_target(
         Ok((geo, report))
     } else {
         let mut ir = load_graph_ir(input)?;
-        let overrides = parse_param_overrides(params, &ir)?;
-        ir.set_params(&overrides)?;
+        apply_cli_preset_and_params(&mut ir, preset, params, allow_out_of_range)?;
         let mut insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
         insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
         let engine = DagEngine::new();
@@ -1570,11 +1594,7 @@ fn run() -> Result<ExitCode> {
             inspection,
         } => {
             let mut ir = load_graph_ir(&graph)?;
-            if let Some(preset_name) = &preset {
-                ir.apply_preset(preset_name)?;
-            }
-            let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+            apply_cli_preset_and_params(&mut ir, preset.as_deref(), &params, allow_out_of_range)?;
             let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
             let engine = DagEngine::new();
 
@@ -1690,15 +1710,22 @@ fn run() -> Result<ExitCode> {
             blind_clay,
         } => {
             let raw_geo = if is_mesh_asset_path(&graph) {
+                if preset.is_some() || !params.is_empty() || allow_out_of_range {
+                    bail!(
+                        "--preset, -p/--param, and --allow-out-of-range are only supported for Graph IR (.toml/.json) inputs, not mesh file '{}'",
+                        graph.display()
+                    );
+                }
                 import_mesh_file(&graph)
                     .with_context(|| format!("failed to import mesh '{}'", graph.display()))?
             } else {
                 let mut ir = load_graph_ir(&graph)?;
-                if let Some(preset_name) = &preset {
-                    ir.apply_preset(preset_name)?;
-                }
-                let overrides = parse_param_overrides(&params, &ir)?;
-                ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+                apply_cli_preset_and_params(
+                    &mut ir,
+                    preset.as_deref(),
+                    &params,
+                    allow_out_of_range,
+                )?;
                 let engine = DagEngine::new();
                 let no_inspect = InspectionOptions {
                     level: InspectionLevel::None,
@@ -1759,6 +1786,12 @@ fn run() -> Result<ExitCode> {
             inspection,
         } => {
             if is_mesh_asset_path(&graph) {
+                if preset.is_some() || !params.is_empty() || allow_out_of_range {
+                    bail!(
+                        "--preset, -p/--param, and --allow-out-of-range are only supported for Graph IR (.toml/.json) inputs, not mesh file '{}'",
+                        graph.display()
+                    );
+                }
                 let insp_opts = inspection.resolve_over(None)?;
                 let raw_geo = import_mesh_for_inspection(&graph, &insp_opts)
                     .with_context(|| format!("failed to import mesh '{}'", graph.display()))?;
@@ -1806,11 +1839,12 @@ fn run() -> Result<ExitCode> {
                 }
             } else {
                 let mut ir = load_graph_ir(&graph)?;
-                if let Some(preset_name) = &preset {
-                    ir.apply_preset(preset_name)?;
-                }
-                let overrides = parse_param_overrides(&params, &ir)?;
-                ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+                apply_cli_preset_and_params(
+                    &mut ir,
+                    preset.as_deref(),
+                    &params,
+                    allow_out_of_range,
+                )?;
                 let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
                 let engine = DagEngine::new();
 
@@ -1922,11 +1956,7 @@ fn run() -> Result<ExitCode> {
             inspection,
         } => {
             let mut ir = load_graph_ir(&graph)?;
-            if let Some(preset_name) = &preset {
-                ir.apply_preset(preset_name)?;
-            }
-            let overrides = parse_param_overrides(&params, &ir)?;
-            ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+            apply_cli_preset_and_params(&mut ir, preset.as_deref(), &params, allow_out_of_range)?;
             let insp_opts = inspection.resolve_over(ir.inspection.as_ref())?;
             let engine = DagEngine::new();
             let (diff, after_geo) = engine.compare_nodes(&ir, &before, &after, &insp_opts)?;
@@ -1958,7 +1988,9 @@ fn run() -> Result<ExitCode> {
             glob,
             max_files,
             fail_fast,
+            preset,
             params,
+            allow_out_of_range,
             node,
             blind_clay,
             auto_focus,
@@ -1989,7 +2021,9 @@ fn run() -> Result<ExitCode> {
                 }
                 let (geo, report) = evaluate_single_validation_target(
                     input,
+                    preset.as_deref(),
                     &params,
+                    allow_out_of_range,
                     node.as_deref(),
                     blind_clay,
                     &inspection,
@@ -2060,7 +2094,9 @@ fn run() -> Result<ExitCode> {
             for (idx, file_path) in files.iter().enumerate() {
                 let eval_res = evaluate_single_validation_target(
                     file_path,
+                    preset.as_deref(),
                     &params,
+                    allow_out_of_range,
                     node.as_deref(),
                     blind_clay,
                     &inspection,

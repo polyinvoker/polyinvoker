@@ -104,19 +104,29 @@ pub struct KitVerifyReport {
     pub cases: Vec<KitCaseResult>,
 }
 
+fn sanitize_md_inline(raw: &str) -> String {
+    raw.replace(['\r', '\n'], " ")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('|', "\\|")
+        .replace('`', "'")
+}
+
 impl KitVerifyReport {
     pub fn to_markdown(&self) -> String {
         let mut md = String::new();
-        let title = self
-            .meta
-            .as_ref()
-            .and_then(|m| m.name.as_deref())
-            .unwrap_or(&self.source);
+        let title = sanitize_md_inline(
+            self.meta
+                .as_ref()
+                .and_then(|m| m.name.as_deref())
+                .unwrap_or(&self.source),
+        );
+        let source_safe = sanitize_md_inline(&self.source);
+        let target_safe = sanitize_md_inline(&self.target);
         let badge = if self.passed { "PASS" } else { "FAIL" };
         md.push_str(&format!(
-            "## Kit Verification: {title} ({badge})\n\n- **Source**: `{}`\n- **Target**: `{}`\n- **Strict**: `{}`\n- **Passed**: {}/{} ({:.1}%)\n- **Total Time**: {:.1} ms\n\n",
-            self.source,
-            self.target,
+            "## Kit Verification: {title} ({badge})\n\n- **Source**: `{source_safe}`\n- **Target**: `{target_safe}`\n- **Strict**: `{}`\n- **Passed**: {}/{} ({:.1}%)\n- **Total Time**: {:.1} ms\n\n",
             self.strict,
             self.passed_cases,
             self.total_cases,
@@ -130,11 +140,15 @@ impl KitVerifyReport {
         for c in &self.cases {
             let st = if c.passed { "PASS" } else { "FAIL" };
             let note = if let Some(err) = &c.error {
-                err.replace('\n', " ")
+                err.clone()
             } else if let Some(reg) = &c.first_regression
                 && let Some(culprit) = &reg.first_regression_node
             {
-                format!("first regression @ `{culprit}`: {}", reg.reasons.join("; "))
+                format!(
+                    "first regression @ '{}': {}",
+                    culprit,
+                    reg.reasons.join("; ")
+                )
             } else if !c.failed_assertions.is_empty() {
                 c.failed_assertions
                     .iter()
@@ -152,13 +166,13 @@ impl KitVerifyReport {
             };
             md.push_str(&format!(
                 "| `{}` | {} | {:.1} | {} | {} | {} | {} |\n",
-                c.name,
+                sanitize_md_inline(&c.name),
                 st,
                 c.eval_time_ms,
                 c.errors.len(),
                 c.warnings.len(),
                 c.failed_assertions.len(),
-                note.replace('|', "\\|")
+                sanitize_md_inline(&note)
             ));
         }
         md
@@ -184,13 +198,15 @@ fn value_type_name(v: &Value) -> &'static str {
 
 pub fn build_kit_info(ir: &GraphIr, source: &str) -> KitInfoPayload {
     let mut params = BTreeMap::new();
+    let declared_defaults = ir.default_params();
     for (k, v) in &ir.params {
+        let def_val = declared_defaults.get(k).unwrap_or(v);
         if let Some(spec) = ir.param_specs.get(k) {
             params.insert(
                 k.clone(),
                 KitParamInfo {
-                    default: v.clone(),
-                    param_type: value_type_name(v).to_string(),
+                    default: spec.default.clone(),
+                    param_type: value_type_name(&spec.default).to_string(),
                     min: spec.min,
                     max: spec.max,
                     step: spec.step,
@@ -202,8 +218,8 @@ pub fn build_kit_info(ir: &GraphIr, source: &str) -> KitInfoPayload {
             params.insert(
                 k.clone(),
                 KitParamInfo {
-                    default: v.clone(),
-                    param_type: value_type_name(v).to_string(),
+                    default: def_val.clone(),
+                    param_type: value_type_name(def_val).to_string(),
                     min: None,
                     max: None,
                     step: None,
@@ -233,15 +249,57 @@ pub fn build_kit_info(ir: &GraphIr, source: &str) -> KitInfoPayload {
     }
 }
 
-fn number_value_matching_default(num: f64, default_val: &Value) -> Value {
+fn number_value_matching_default(
+    num: f64,
+    default_val: &Value,
+    lo: Option<f64>,
+    hi: Option<f64>,
+    round_up_int: bool,
+) -> Value {
     if default_val.is_i64() || default_val.is_u64() {
-        Value::from(num.round() as i64)
+        let mut iv = if round_up_int {
+            num.ceil()
+        } else {
+            num.floor()
+        };
+        if let Some(min_v) = lo {
+            iv = iv.max(min_v.ceil());
+        }
+        if let Some(max_v) = hi {
+            iv = iv.min(max_v.floor());
+        }
+        if !iv.is_finite() {
+            return default_val.clone();
+        }
+        let clamped = iv.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+        Value::from(clamped)
     } else {
-        // Round to 6 decimal places to eliminate binary float representation noise
-        let clean = (num * 1_000_000.0).round() / 1_000_000.0;
+        let mut clean = if num.abs() >= 1e-3 && num.abs() < 1e9 {
+            let rounded = (num * 1_000_000.0).round() / 1_000_000.0;
+            let in_lo = lo.is_none_or(|l| rounded >= l - 1e-12);
+            let in_hi = hi.is_none_or(|h| rounded <= h + 1e-12);
+            if in_lo && in_hi { rounded } else { num }
+        } else {
+            num
+        };
+        if let Some(l) = lo {
+            clean = clean.max(l);
+        }
+        if let Some(h) = hi {
+            clean = clean.min(h);
+        }
         serde_json::Number::from_f64(clean)
             .map(Value::Number)
-            .unwrap_or_else(|| Value::from(0.0))
+            .unwrap_or_else(|| default_val.clone())
+    }
+}
+
+fn uniform_float_in_range(lo: f64, hi: f64, t: f64) -> f64 {
+    let diff = hi - lo;
+    if diff.is_finite() {
+        (lo + t * diff).clamp(lo, hi)
+    } else {
+        (lo * (1.0 - t) + hi * t).clamp(lo, hi)
     }
 }
 
@@ -296,6 +354,18 @@ pub fn verify_kit_with_engine(
     insp_opts.level = insp_opts.level.at_least(InspectionLevel::Standard);
     insp_opts.validate()?;
 
+    if opts.random > MAX_KIT_RANDOM_SAMPLES {
+        anyhow::bail!(
+            "--random ({}) exceeds maximum allowed sample count ({MAX_KIT_RANDOM_SAMPLES})",
+            opts.random
+        );
+    }
+
+    // Reset to declared kit defaults so verify_kit never leaks mutated MCP session params.
+    let mut base_ir = ir.clone();
+    base_ir.reset_params_to_defaults()?;
+    let ir = &base_ir;
+
     let mut test_cases: Vec<(String, BTreeMap<String, Value>)> = Vec::new();
     test_cases.push(("default".to_string(), BTreeMap::new()));
 
@@ -305,11 +375,23 @@ pub fn verify_kit_with_engine(
 
     if opts.extremes {
         for (key, spec) in &ir.param_specs {
+            if !spec.choices.is_empty() {
+                for choice in &spec.choices {
+                    let mut m = BTreeMap::new();
+                    m.insert(key.clone(), choice.clone());
+                    let label = match choice {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    test_cases.push((format!("choice:{key}={label}"), m));
+                }
+                continue;
+            }
             if let Some(lo) = spec.min {
                 let mut m = BTreeMap::new();
                 m.insert(
                     key.clone(),
-                    number_value_matching_default(lo, &spec.default),
+                    number_value_matching_default(lo, &spec.default, spec.min, spec.max, true),
                 );
                 test_cases.push((format!("extreme:{key}=min"), m));
             }
@@ -317,23 +399,14 @@ pub fn verify_kit_with_engine(
                 let mut m = BTreeMap::new();
                 m.insert(
                     key.clone(),
-                    number_value_matching_default(hi, &spec.default),
+                    number_value_matching_default(hi, &spec.default, spec.min, spec.max, false),
                 );
                 test_cases.push((format!("extreme:{key}=max"), m));
-            }
-            for choice in &spec.choices {
-                let mut m = BTreeMap::new();
-                m.insert(key.clone(), choice.clone());
-                let label = match choice {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-                test_cases.push((format!("choice:{key}={label}"), m));
             }
         }
     }
 
-    let random_count = opts.random.min(MAX_KIT_RANDOM_SAMPLES);
+    let random_count = opts.random;
     if random_count > 0 {
         let mut rng = SplitMix64::new(opts.seed);
         for idx in 0..random_count {
@@ -343,32 +416,66 @@ pub fn verify_kit_with_engine(
                     let pick = (rng.next_u64() as usize) % spec.choices.len();
                     m.insert(key.clone(), spec.choices[pick].clone());
                 } else if let (Some(lo), Some(hi)) = (spec.min, spec.max) {
-                    let sampled = if let Some(step) = spec.step
+                    let is_int = spec.default.is_i64() || spec.default.is_u64();
+                    let sampled_val = if let Some(step) = spec.step
                         && step > 0.0
                     {
-                        let n_steps = ((hi - lo) / step).floor().max(0.0) as u64;
-                        let k = if n_steps == 0 {
-                            0
+                        let raw_steps = (hi - lo) / step;
+                        let sampled = if raw_steps.is_finite()
+                            && raw_steps >= 0.0
+                            && raw_steps <= (u64::MAX / 2) as f64
+                        {
+                            let n_steps = (raw_steps + 1e-9).floor().max(0.0) as u64;
+                            let k = if n_steps == 0 {
+                                0
+                            } else {
+                                rng.next_u64() % n_steps.saturating_add(1)
+                            };
+                            (lo + (k as f64) * step).min(hi)
                         } else {
-                            rng.next_u64() % (n_steps + 1)
+                            uniform_float_in_range(lo, hi, rng.next_f64())
                         };
-                        (lo + (k as f64) * step).min(hi)
-                    } else if spec.default.is_i64() || spec.default.is_u64() {
-                        let i_lo = lo.ceil() as i64;
-                        let i_hi = hi.floor() as i64;
-                        if i_hi <= i_lo {
-                            i_lo as f64
+                        number_value_matching_default(
+                            sampled,
+                            &spec.default,
+                            Some(lo),
+                            Some(hi),
+                            false,
+                        )
+                    } else if is_int {
+                        let lo_ceil = lo.ceil();
+                        let hi_floor = hi.floor();
+                        if !lo_ceil.is_finite()
+                            || !hi_floor.is_finite()
+                            || hi_floor < lo_ceil
+                            || lo_ceil > i64::MAX as f64
+                            || hi_floor < i64::MIN as f64
+                        {
+                            spec.default.clone()
                         } else {
-                            let span = (i_hi - i_lo + 1) as u64;
-                            (i_lo + (rng.next_u64() % span) as i64) as f64
+                            let i_lo = lo_ceil.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                            let i_hi = hi_floor.clamp(i64::MIN as f64, i64::MAX as f64) as i64;
+                            let span: i128 = i128::from(i_hi) - i128::from(i_lo) + 1;
+                            let picked = if span <= 1 {
+                                i_lo
+                            } else {
+                                let r128 =
+                                    (u128::from(rng.next_u64()) << 64) | u128::from(rng.next_u64());
+                                (i128::from(i_lo) + (r128 % (span as u128)) as i128) as i64
+                            };
+                            Value::from(picked)
                         }
                     } else {
-                        lo + rng.next_f64() * (hi - lo)
+                        let sampled = uniform_float_in_range(lo, hi, rng.next_f64());
+                        number_value_matching_default(
+                            sampled,
+                            &spec.default,
+                            Some(lo),
+                            Some(hi),
+                            false,
+                        )
                     };
-                    m.insert(
-                        key.clone(),
-                        number_value_matching_default(sampled, &spec.default),
-                    );
+                    m.insert(key.clone(), sampled_val);
                 }
             }
             test_cases.push((format!("random:{:03}", idx + 1), m));
@@ -415,8 +522,12 @@ pub fn verify_kit_with_engine(
                 };
                 let case_passed = health_ok && failed_assertions.is_empty();
                 let first_regression = if !case_passed {
+                    let reg_opts = polyinvoker_inspect::effective_options_for_assertions(
+                        &insp_opts,
+                        &assertions,
+                    );
                     engine
-                        .find_first_regression(&case_ir, &target, &insp_opts, &[], opts.strict)
+                        .find_first_regression(&case_ir, &target, &reg_opts, &[], opts.strict)
                         .ok()
                         .map(|(rep, _)| rep)
                 } else {

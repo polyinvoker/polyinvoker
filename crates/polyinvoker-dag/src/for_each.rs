@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use glam::{Quat, Vec3};
 use polyinvoker_geo::{
@@ -20,6 +21,23 @@ use crate::error::DagError;
 use crate::ir::GraphIr;
 
 pub(crate) const MAX_FOR_EACH_DEPTH: usize = 4;
+pub(crate) const MAX_FOR_EACH_TOTAL_ITERATIONS: usize = 4_096;
+
+/// Shared atomic execution budget across nested `for_each` invocations to prevent
+/// exponential CPU DoS (`1024^4`) and unbounded memory accumulation.
+pub(crate) struct ForEachBudget {
+    pub(crate) total_iterations: AtomicUsize,
+    pub(crate) aborted: AtomicBool,
+}
+
+impl ForEachBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            total_iterations: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum PieceKey {
@@ -115,8 +133,8 @@ fn extract_prim_subset(geo: &Geometry, prim_indices: &[usize]) -> Result<Geometr
 }
 
 /// Computes or reads the canonical planar OBB frame + surface area for a piece.
-fn resolve_piece_frame_and_area(piece: &Geometry) -> (PlanarObbFrame, f32) {
-    // Compute actual polygon area sum
+fn resolve_piece_frame_and_area(piece: &Geometry, piece_attrib: &str) -> (PlanarObbFrame, f32) {
+    // Compute actual polygon area sum and area-weighted normal sum (`2 * area_i * n_i`)
     let positions = piece.positions();
     let mut total_area = 0.0f32;
     let mut weighted_n = Vec3::ZERO;
@@ -134,14 +152,20 @@ fn resolve_piece_frame_and_area(piece: &Geometry) -> (PlanarObbFrame, f32) {
             n += (positions[pts[i] as usize] - o).cross(positions[pts[i + 1] as usize] - o);
         }
         let l = n.length();
-        if l > 1e-12 {
+        if l.is_finite() && l > 1e-12 {
             total_area += 0.5 * l;
             weighted_n += n;
         }
     }
 
-    // Reuse exact `segment_regions` planar frame attributes if present on the piece!
-    if piece.prim_count() > 0
+    let has_clear_poly_normal =
+        weighted_n.is_finite() && weighted_n.length() > 1e-4 * (2.0 * total_area).max(1e-8);
+
+    // Reuse `segment_regions` planar frame attributes ONLY when iterating by `region_id`,
+    // all stored fields are finite/positive, and the piece has not been subsetted/bent away
+    // from the original region (e.g. via an upstream `group` filter).
+    if piece_attrib == "region_id"
+        && piece.prim_count() > 0
         && let (Some(orients), Some(centroids), Some(normals), Some(u_lens), Some(v_lens)) = (
             piece
                 .get_attrib(AttributeDomain::Primitive, "region_orient")
@@ -159,48 +183,102 @@ fn resolve_piece_frame_and_area(piece: &Geometry) -> (PlanarObbFrame, f32) {
                 .get_attrib(AttributeDomain::Primitive, "region_v_len")
                 .and_then(AttributeColumn::as_f32),
         )
+        && centroids[0].is_finite()
+        && normals[0].is_finite()
+        && orients[0].is_finite()
+        && u_lens[0].is_finite()
+        && v_lens[0].is_finite()
+        && u_lens[0] > 0.0
+        && v_lens[0] > 0.0
     {
         let q = normalize_quat_safe(orients[0]);
         let n = normals[0].normalize_or_zero();
-        let n = if n == Vec3::ZERO { Vec3::Y } else { n };
-        let u_axis = (q * Vec3::X).normalize_or_zero();
-        let v_axis = (q * Vec3::Z).normalize_or_zero();
-        let area = piece
+        let stored_area = piece
             .get_attrib(AttributeDomain::Primitive, "region_area")
             .and_then(AttributeColumn::as_f32)
             .and_then(|a| a.first().copied())
-            .filter(|&a| a > 0.0)
-            .unwrap_or(total_area);
-        let thickness = piece
-            .get_attrib(AttributeDomain::Primitive, "region_size")
-            .and_then(AttributeColumn::as_vec3)
-            .and_then(|s| s.first().map(|v| v.y))
-            .unwrap_or(0.0);
-        return (
-            PlanarObbFrame {
-                centroid: centroids[0],
-                normal: n,
-                u_axis,
-                v_axis,
-                u_len: u_lens[0],
-                v_len: v_lens[0],
-                thickness,
-                orient: q,
-            },
-            area,
-        );
+            .filter(|&a| a.is_finite() && a > 0.0);
+        let area_matches = match stored_area {
+            Some(sa) if total_area > 0.0 => (total_area - sa).abs() <= 0.02 * sa,
+            _ => true,
+        };
+        let normal_matches = if has_clear_poly_normal && n != Vec3::ZERO {
+            weighted_n.normalize().dot(n) >= 0.996
+        } else {
+            n != Vec3::ZERO
+        };
+
+        if area_matches && normal_matches {
+            let u_axis = (q * Vec3::X).normalize_or_zero();
+            let v_axis = (q * Vec3::Z).normalize_or_zero();
+            let area = stored_area.unwrap_or(total_area);
+            let thickness = piece
+                .get_attrib(AttributeDomain::Primitive, "region_size")
+                .and_then(AttributeColumn::as_vec3)
+                .and_then(|s| s.first().map(|v| v.y))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            return (
+                PlanarObbFrame {
+                    centroid: centroids[0],
+                    normal: n,
+                    u_axis,
+                    v_axis,
+                    u_len: u_lens[0],
+                    v_len: v_lens[0],
+                    thickness,
+                    orient: q,
+                },
+                area,
+            );
+        }
     }
 
-    let n_hint = if weighted_n.length_squared() > 1e-12 {
-        weighted_n.normalize()
-    } else if let Some(pn) = piece
+    // For planar polyline pieces (including vertical XY/YZ loops), compute Newell normal.
+    let mut polyline_newell = Vec3::ZERO;
+    if total_area == 0.0 {
+        for p in 0..piece.prim_count() {
+            if !matches!(piece.topology.prim_kind(p), PrimKind::Polyline { .. }) {
+                continue;
+            }
+            let pts = piece.topology.prim_points(p);
+            if pts.len() < 3 {
+                continue;
+            }
+            let mut acc = Vec3::ZERO;
+            for i in 0..pts.len() {
+                let a = positions[pts[i] as usize];
+                let b = positions[pts[(i + 1) % pts.len()] as usize];
+                acc.x += (a.y - b.y) * (a.z + b.z);
+                acc.y += (a.z - b.z) * (a.x + b.x);
+                acc.z += (a.x - b.x) * (a.y + b.y);
+            }
+            if acc.is_finite() {
+                polyline_newell += acc;
+            }
+        }
+    }
+
+    let first_attr_n = piece
         .get_attrib(AttributeDomain::Primitive, "N")
         .or_else(|| piece.get_attrib(AttributeDomain::Point, "N"))
         .and_then(AttributeColumn::as_vec3)
-        && let Some(&first_n) = pn.first()
-        && first_n.length_squared() > 1e-8
-    {
-        first_n.normalize()
+        .and_then(|pn| pn.first().copied())
+        .filter(|n| n.is_finite() && n.length_squared() > 1e-8)
+        .map(Vec3::normalize);
+
+    let n_hint = if has_clear_poly_normal {
+        weighted_n.normalize()
+    } else if polyline_newell.is_finite() && polyline_newell.length_squared() > 1e-10 {
+        let mut n = polyline_newell.normalize();
+        if let Some(an) = first_attr_n
+            && n.dot(an) < -1e-4
+        {
+            n = -n;
+        }
+        n
+    } else if let Some(an) = first_attr_n {
+        an
     } else {
         Vec3::Y
     };
@@ -209,14 +287,33 @@ fn resolve_piece_frame_and_area(piece: &Geometry) -> (PlanarObbFrame, f32) {
 }
 
 /// Applies a pure rigid transform (`p' = rot * (p + pre_offset) + post_offset`) to `geo`,
-/// transporting all positions, normals, tangents, bitangents, and `@orient` quaternions cleanly.
+/// transporting all positions, normals, tangents, bitangents, `@up`, packed instances, and `@orient` quaternions cleanly.
 fn apply_rigid_transform(geo: &mut Geometry, pre_offset: Vec3, rot: Quat, post_offset: Vec3) {
     let q = normalize_quat_safe(rot);
+
+    // Pre-collect packed `PrimKind::Instance` anchor orientations before mutating `@P` / `@N` / `@up`.
+    let mut inst_orients: Vec<(usize, Quat)> = Vec::new();
+    let mut is_inst_anchor = vec![false; geo.point_count()];
+    if !geo.prototypes.is_empty() && q != Quat::IDENTITY {
+        for pi in 0..geo.prim_count() {
+            if let Some((_, _, r_i, _)) = geo.instance_trs(pi)
+                && let &[pt_raw] = geo.topology.prim_points(pi)
+            {
+                let pt_idx = pt_raw as usize;
+                if pt_idx < geo.point_count() && !is_inst_anchor[pt_idx] {
+                    is_inst_anchor[pt_idx] = true;
+                    inst_orients.push((pt_idx, normalize_quat_safe(q * r_i)));
+                }
+            }
+        }
+    }
+
     for p in geo.positions_mut() {
         *p = post_offset + q * (*p + pre_offset);
     }
     let dir_attrs = [
         "N",
+        "up",
         "tangent",
         "bitangent",
         "region_normal",
@@ -241,7 +338,14 @@ fn apply_rigid_transform(geo: &mut Geometry, pre_offset: Vec3, rot: Quat, post_o
             if let Some(col) = geo.get_attrib_mut(domain, qname)
                 && let Some(qs) = col.make_mut_quat()
             {
-                for o in qs.iter_mut() {
+                for (idx, o) in qs.iter_mut().enumerate() {
+                    if domain == AttributeDomain::Point
+                        && qname == "orient"
+                        && idx < is_inst_anchor.len()
+                        && is_inst_anchor[idx]
+                    {
+                        continue;
+                    }
                     *o = normalize_quat_safe(q * *o);
                 }
             }
@@ -251,6 +355,26 @@ fn apply_rigid_transform(geo: &mut Geometry, pre_offset: Vec3, rot: Quat, post_o
         {
             for c in cs.iter_mut() {
                 *c = post_offset + q * (*c + pre_offset);
+            }
+        }
+    }
+
+    if !inst_orients.is_empty() {
+        let pt_len = geo.point_count();
+        if geo.get_attrib(AttributeDomain::Point, "orient").is_none() {
+            let _ = geo.insert_attrib(
+                AttributeDomain::Point,
+                "orient",
+                AttributeColumn::from_quat(vec![Quat::IDENTITY; pt_len]),
+            );
+        }
+        if let Some(col) = geo.get_attrib_mut(AttributeDomain::Point, "orient")
+            && let Some(qs) = col.make_mut_quat()
+        {
+            for &(idx, nr) in &inst_orients {
+                if idx < qs.len() {
+                    qs[idx] = nr;
+                }
             }
         }
     }
@@ -320,6 +444,11 @@ fn inject_piece_detail_metadata(
         "piece_normal",
         AttributeColumn::from_vec3(vec![frame.normal]),
     );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_orient",
+        AttributeColumn::from_quat(vec![frame.orient]),
+    );
 }
 
 fn build_auto_piece_params(
@@ -360,6 +489,7 @@ impl DagEngine {
         params: &ForEachParams,
         input_geos: &[Arc<Geometry>],
         depth: usize,
+        budget: &ForEachBudget,
     ) -> Result<Geometry, DagError> {
         if depth >= MAX_FOR_EACH_DEPTH {
             return Err(DagError::Subgraph {
@@ -389,6 +519,10 @@ impl DagEngine {
                 },
             });
         }
+
+        // Resolve & validate the target subgraph ONCE prior to iterating (prevents per-piece
+        // duplicate disk reads / TOCTOU races and validates target & args even on 0-piece inputs).
+        let resolved_target = parent_graph.resolve_for_each_target(node_name, params)?;
 
         let primary = input_geos[0].as_ref();
         let prim_count = primary.prim_count();
@@ -498,10 +632,29 @@ impl DagEngine {
 
         let pieces: Vec<(PieceKey, Vec<usize>)> = buckets.into_iter().collect();
         let piece_count = pieces.len();
+        let level_points = AtomicUsize::new(0);
+        let level_prims = AtomicUsize::new(0);
 
         let eval_piece = |(piece_idx, (key, prim_indices)): (usize, &(PieceKey, Vec<usize>))| -> Result<Geometry, DagError> {
+            if budget.aborted.load(Ordering::Relaxed) {
+                return Err(DagError::Subgraph {
+                    node: node_name.to_string(),
+                    message: "for_each aborted after exceeding safety budget".to_string(),
+                });
+            }
+            let total_iters = budget.total_iterations.fetch_add(1, Ordering::Relaxed) + 1;
+            if total_iters > MAX_FOR_EACH_TOTAL_ITERATIONS {
+                budget.aborted.store(true, Ordering::Relaxed);
+                return Err(DagError::Subgraph {
+                    node: node_name.to_string(),
+                    message: format!(
+                        "for_each exceeded total nested iteration budget ({MAX_FOR_EACH_TOTAL_ITERATIONS})"
+                    ),
+                });
+            }
+
             let mut piece_geo = extract_prim_subset(primary, prim_indices)?;
-            let (frame, area) = resolve_piece_frame_and_area(&piece_geo);
+            let (frame, area) = resolve_piece_frame_and_area(&piece_geo, attr_name);
             if params.align_to_local_frame {
                 apply_rigid_transform(
                     &mut piece_geo,
@@ -525,9 +678,9 @@ impl DagEngine {
                 placeholder_names.push(pname);
             }
 
-            let iter_graph = parent_graph.instantiate_for_each_iteration(
-                node_name,
-                params,
+            let iter_graph = parent_graph.instantiate_for_each_iteration_from_resolved(
+                &resolved_target,
+                &params.args,
                 &placeholder_names,
                 &auto_params,
             )?;
@@ -542,7 +695,22 @@ impl DagEngine {
                 iter_target,
                 &preloaded,
                 depth + 1,
+                budget,
             )?;
+
+            let pts = result_arc.point_count();
+            let prims = result_arc.prim_count();
+            let acc_pts = level_points.fetch_add(pts, Ordering::Relaxed) + pts;
+            let acc_prims = level_prims.fetch_add(prims, Ordering::Relaxed) + prims;
+            if let Err(source) =
+                EvalLimits::check_output_budget("for_each", "max_pieces", acc_prims, acc_pts)
+            {
+                budget.aborted.store(true, Ordering::Relaxed);
+                return Err(DagError::NodeEval {
+                    node: node_name.to_string(),
+                    source,
+                });
+            }
 
             let mut piece_out = (*result_arc).clone();
             if params.align_to_local_frame {
@@ -581,9 +749,13 @@ impl DagEngine {
             .map(eval_piece)
             .collect::<Result<Vec<_>, _>>()?;
 
-        if params.keep_unselected && !unselected_prims.is_empty() {
-            let kept = extract_prim_subset(primary, &unselected_prims)?;
-            results.insert(0, kept);
+        if params.keep_unselected {
+            if !unselected_prims.is_empty() {
+                let kept = extract_prim_subset(primary, &unselected_prims)?;
+                results.insert(0, kept);
+            } else if prim_count == 0 && primary.point_count() > 0 && group_mask.is_none() {
+                results.insert(0, primary.clone());
+            }
         }
 
         let non_empty: Vec<&Geometry> = results

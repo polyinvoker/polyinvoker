@@ -175,3 +175,307 @@ target = "placed"
     let ir_over = GraphIr::parse_auto(&toml_over).unwrap();
     assert!(engine.eval_graph(&ir_over).is_err());
 }
+
+#[test]
+fn for_each_handles_deep_chain_without_stack_overflow_and_caps_nested_iterations() {
+    // P0-1: Deep linear node chain inside a parallel (>=2 pieces) for_each subgraph must not stack-overflow
+    let mut nodes_toml = String::new();
+    nodes_toml.push_str("[subgraphs.deep_chain]\ninput_ports = [\"p\"]\n");
+    nodes_toml.push_str("[subgraphs.deep_chain.nodes.n0]\nop = \"transform\"\ninputs = [\"$p\"]\ntranslate = [0.0, 0.0, 0.0]\n");
+    let chain_len = 600usize;
+    for i in 1..chain_len {
+        nodes_toml.push_str(&format!(
+            "[subgraphs.deep_chain.nodes.n{i}]\nop = \"transform\"\ninputs = [\"n{}\"]\ntranslate = [0.0, 0.0, 0.0]\n",
+            i - 1
+        ));
+    }
+    nodes_toml.push_str(&format!(
+        "[subgraphs.deep_chain.output]\ntarget = \"n{}\"\n",
+        chain_len - 1
+    ));
+    nodes_toml.push_str(
+        r#"
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+
+[nodes.fe]
+op = "for_each"
+inputs = ["b"]
+piece_attrib = "__prim"
+subgraph = "deep_chain"
+
+[output]
+target = "fe"
+"#,
+    );
+    let ir = GraphIr::from_toml_str(&nodes_toml).unwrap();
+    let engine = DagEngine::new();
+    let out = engine
+        .eval_graph(&ir)
+        .expect("deep chain inside for_each must succeed iteratively");
+    assert_eq!(out.geometry.prim_count(), 6);
+
+    // P0-2: Nested 2-level for_each exceeding total iteration budget (4096) must fail cleanly
+    // Grid 12x12 = 121 prims outer * 49 prims inner = 5,929 > 4,096 (varying per piece to bypass Tier-2 cache)
+    let nested_dos = r#"
+[subgraphs.inner]
+input_ports = ["p"]
+[subgraphs.inner.params]
+offset = 0.0
+[subgraphs.inner.nodes.k]
+op = "transform"
+inputs = ["$p"]
+translate = [0.0, "$offset", 0.0]
+[subgraphs.inner.output]
+target = "k"
+
+[subgraphs.outer]
+input_ports = ["p"]
+[subgraphs.outer.params]
+piece_index = 0
+[subgraphs.outer.nodes.g]
+op = "grid"
+size = [1.0, 1.0]
+rows = 8
+cols = 8
+[subgraphs.outer.nodes.fe2]
+op = "for_each"
+inputs = ["g"]
+piece_attrib = "__prim"
+subgraph = "inner"
+args = { offset = "$eval(piece_index * 0.001)" }
+[subgraphs.outer.output]
+target = "fe2"
+
+[nodes.g1]
+op = "grid"
+size = [1.0, 1.0]
+rows = 12
+cols = 12
+
+[nodes.fe1]
+op = "for_each"
+inputs = ["g1"]
+piece_attrib = "__prim"
+subgraph = "outer"
+
+[output]
+target = "fe1"
+"#;
+    let ir_dos = GraphIr::from_toml_str(nested_dos).unwrap();
+    let err = engine
+        .eval_graph(&ir_dos)
+        .expect_err("nested for_each exceeding 4096 total iterations must fail");
+    assert!(
+        err.to_string().contains("budget"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn for_each_relative_path_module_local_subgraphs_and_cache_isolation() {
+    use std::fs;
+    let base = std::env::temp_dir().join(format!("polyi_fe_batch1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let sub_a = base.join("dir_a");
+    let sub_b = base.join("dir_b");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::create_dir_all(&sub_b).unwrap();
+
+    // P1-B2 + P1-B3: relative for_each.path with nested module-local [subgraphs.*]
+    let child_toml = r#"
+input_ports = ["p"]
+
+[subgraphs.local_bump]
+input_ports = ["x"]
+[subgraphs.local_bump.nodes.t]
+op = "transform"
+inputs = ["$x"]
+translate = [0.0, 0.5, 0.0]
+[subgraphs.local_bump.output]
+target = "t"
+
+[nodes.fe_inner]
+op = "for_each"
+inputs = ["$p"]
+piece_attrib = "__prim"
+subgraph = "local_bump"
+
+[output]
+target = "fe_inner"
+"#;
+    fs::write(sub_a.join("child.toml"), child_toml).unwrap();
+
+    let parent_toml = r#"
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+center = [0.0, 0.5, 0.0]
+
+[nodes.fe]
+op = "for_each"
+inputs = ["b"]
+piece_attrib = "__prim"
+path = "child.toml"
+
+[output]
+target = "fe"
+"#;
+    let parent_file = sub_a.join("parent.toml");
+    fs::write(&parent_file, parent_toml).unwrap();
+
+    // Load using a relative path from `base` so `base_dir` is relative (`dir_a`)
+    let rel_ir = GraphIr::from_toml_str(parent_toml)
+        .unwrap()
+        .with_base_dir(&sub_a);
+    let engine = DagEngine::new();
+    let out = engine
+        .eval_graph(&rel_ir)
+        .expect("relative for_each.path + module-local subgraph must succeed without double-join");
+    assert!((out.report.bounds.unwrap().min[1] - 0.5).abs() < 1e-4);
+
+    // P1-B3: invoking a module with inline for_each via `op = "subgraph"` must NOT be shadowed by caller!
+    let kit_mod = r#"
+[subgraphs.shared_name]
+input_ports = ["x"]
+[subgraphs.shared_name.nodes.t]
+op = "transform"
+inputs = ["$x"]
+translate = [0.0, 2.0, 0.0]
+[subgraphs.shared_name.output]
+target = "t"
+
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+center = [0.0, 0.5, 0.0]
+
+[nodes.fe]
+op = "for_each"
+inputs = ["b"]
+piece_attrib = "__prim"
+subgraph = "shared_name"
+
+[output]
+target = "fe"
+"#;
+    fs::write(sub_a.join("kit_mod.toml"), kit_mod).unwrap();
+    let caller_toml = r#"
+[subgraphs.shared_name]
+input_ports = ["x"]
+[subgraphs.shared_name.nodes.t]
+op = "transform"
+inputs = ["$x"]
+translate = [0.0, 99.0, 0.0]
+[subgraphs.shared_name.output]
+target = "t"
+
+[nodes.call]
+op = "subgraph"
+path = "kit_mod.toml"
+
+[output]
+target = "call"
+"#;
+    let caller_ir = GraphIr::from_toml_str(caller_toml)
+        .unwrap()
+        .with_base_dir(&sub_a);
+    let out_mod = engine
+        .eval_graph(&caller_ir)
+        .expect("subgraph containing for_each(inline) must preserve lexical scope");
+    assert!(
+        (out_mod.report.bounds.unwrap().min[1] - 2.0).abs() < 1e-4,
+        "must execute module's own shared_name (+2.0), not caller's (+99.0)"
+    );
+
+    // P1-B4: cross-directory cache isolation on shared DagEngine
+    let obj_a = "v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+    let obj_b = "v 0 0 0\nv 5 0 0\nv 0 0 5\nf 1 2 3\n";
+    fs::write(sub_a.join("part.obj"), obj_a).unwrap();
+    fs::write(sub_b.join("part.obj"), obj_b).unwrap();
+    let imp_fe = r#"
+[subgraphs.load_part]
+input_ports = ["p"]
+[subgraphs.load_part.nodes.m]
+op = "import_obj"
+path = "part.obj"
+[subgraphs.load_part.output]
+target = "m"
+
+[nodes.g]
+op = "grid"
+size = [1.0, 1.0]
+rows = 2
+cols = 2
+
+[nodes.fe]
+op = "for_each"
+inputs = ["g"]
+piece_attrib = "__prim"
+subgraph = "load_part"
+
+[output]
+target = "fe"
+"#;
+    let ir_a = GraphIr::from_toml_str(imp_fe)
+        .unwrap()
+        .with_base_dir(&sub_a);
+    let ir_b = GraphIr::from_toml_str(imp_fe)
+        .unwrap()
+        .with_base_dir(&sub_b);
+    let out_a = engine.eval_graph(&ir_a).unwrap();
+    let out_b = engine.eval_graph(&ir_b).unwrap();
+    assert!((out_a.report.bounds.unwrap().size[0] - 1.0).abs() < 1e-4);
+    assert!(
+        (out_b.report.bounds.unwrap().size[0] - 5.0).abs() < 1e-4,
+        "dir_b must not be poisoned by dir_a cache entry"
+    );
+
+    // P1-B4: editing a transitive inline subgraph invalidates for_each cache
+    let trans_v1 = r#"
+[subgraphs.leaf]
+input_ports = ["x"]
+[subgraphs.leaf.nodes.t]
+op = "transform"
+inputs = ["$x"]
+translate = [0.0, 1.0, 0.0]
+[subgraphs.leaf.output]
+target = "t"
+
+[subgraphs.mid]
+input_ports = ["x"]
+[subgraphs.mid.nodes.c]
+op = "subgraph"
+inputs = ["$x"]
+subgraph = "leaf"
+[subgraphs.mid.output]
+target = "c"
+
+[nodes.g]
+op = "grid"
+size = [1.0, 1.0]
+rows = 2
+cols = 2
+
+[nodes.fe]
+op = "for_each"
+inputs = ["g"]
+piece_attrib = "__prim"
+subgraph = "mid"
+
+[output]
+target = "fe"
+"#;
+    let trans_v2 = trans_v1.replace("translate = [0.0, 1.0, 0.0]", "translate = [0.0, 7.0, 0.0]");
+    let out_v1 = engine
+        .eval_graph(&GraphIr::from_toml_str(trans_v1).unwrap())
+        .unwrap();
+    let out_v2 = engine
+        .eval_graph(&GraphIr::from_toml_str(&trans_v2).unwrap())
+        .unwrap();
+    assert!((out_v1.report.bounds.unwrap().min[1] - 1.0).abs() < 1e-4);
+    assert!((out_v2.report.bounds.unwrap().min[1] - 7.0).abs() < 1e-4);
+
+    let _ = fs::remove_dir_all(&base);
+}

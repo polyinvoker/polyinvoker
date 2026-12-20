@@ -616,11 +616,29 @@ impl McpServer {
                 c => normalized.push(c),
             }
         }
-        // Canonicalize first so Windows 8.3 short paths (`RUNNER~1`), `\\?\` verbatim prefixes,
-        // and macOS `/var` -> `/private/var` symlinks match `self.workspace_root` accurately,
-        // while strictly rejecting any real path or symlink target outside `self.workspace_root`.
-        let canon = fs::canonicalize(&normalized)
-            .map_err(|_| anyhow!("file '{}' does not exist inside MCP workspace", raw))?;
+        // Enforce lexical containment before touching the filesystem so probing paths
+        // outside `--root` cannot act as a host file-existence oracle.
+        let mut lex_root = PathBuf::new();
+        for comp in self.workspace_root.components() {
+            match comp {
+                Component::CurDir => {}
+                c => lex_root.push(c),
+            }
+        }
+        let lex_in_root =
+            normalized.starts_with(&self.workspace_root) || normalized.starts_with(&lex_root);
+        let canon = match fs::canonicalize(&normalized) {
+            Ok(c) => c,
+            Err(_) if !lex_in_root => {
+                bail!(
+                    "refusing to read '{}': path escapes MCP workspace root",
+                    raw
+                );
+            }
+            Err(_) => {
+                bail!("file '{}' does not exist inside MCP workspace", raw);
+            }
+        };
         if !canon.starts_with(&self.workspace_root) {
             bail!(
                 "refusing to read '{}': path escapes MCP workspace root",
@@ -780,6 +798,19 @@ impl McpServer {
             .to_string();
 
         let overrides = Self::extract_param_overrides(args)?;
+        let preset_name = args.get("preset").and_then(Value::as_str);
+        let allow_out_of_range = args
+            .get("allow_out_of_range")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let apply_overrides = |ir: &mut GraphIr| -> Result<()> {
+            if let Some(p) = preset_name {
+                ir.apply_preset_with_overrides(p, &overrides, !allow_out_of_range)?;
+            } else if !overrides.is_empty() {
+                ir.set_params_with_bounds(&overrides, !allow_out_of_range)?;
+            }
+            Ok(())
+        };
 
         if let Some(inline_src) = args.get("graph").and_then(Value::as_str) {
             if inline_src.len() as u64 > MAX_MCP_GRAPH_FILE_BYTES {
@@ -790,13 +821,13 @@ impl McpServer {
             }
             let mut ir = GraphIr::parse_auto(inline_src)?;
             ir.set_sandbox_root(&self.workspace_root);
-            ir.set_params(&overrides)?;
+            apply_overrides(&mut ir)?;
             return Ok((graph_id, ir, true));
         }
         if let Some(graph_obj) = args.get("graph").filter(|v| v.is_object()) {
             let mut ir: GraphIr = serde_json::from_value(graph_obj.clone())?;
             ir.set_sandbox_root(&self.workspace_root);
-            ir.set_params(&overrides)?;
+            apply_overrides(&mut ir)?;
             return Ok((graph_id, ir, true));
         }
         if let Some(path_str) = args.get("path").and_then(Value::as_str) {
@@ -804,7 +835,7 @@ impl McpServer {
             let mut ir = GraphIr::from_file(&safe_path)
                 .with_context(|| format!("failed to parse graph file '{}'", safe_path.display()))?;
             ir.set_sandbox_root(&self.workspace_root);
-            ir.set_params(&overrides)?;
+            apply_overrides(&mut ir)?;
             return Ok((graph_id, ir, true));
         }
 
@@ -814,9 +845,7 @@ impl McpServer {
             )
         })?;
         existing.set_sandbox_root(&self.workspace_root);
-        if !overrides.is_empty() {
-            existing.set_params(&overrides)?;
-        }
+        apply_overrides(&mut existing)?;
         Ok((graph_id, existing, false))
     }
 

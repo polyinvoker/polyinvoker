@@ -151,4 +151,73 @@ op = "box"
 size = ["$w", 1.0, 1.0]
 "#;
     assert!(GraphIr::from_toml_str(bad_preset_key).is_err());
+
+    // P2-12: rich param missing default must be rejected
+    let missing_default = r#"
+[params.w]
+min = 0.5
+max = 2.0
+
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+"#;
+    assert!(GraphIr::from_toml_str(missing_default).is_err());
+
+    // P2-12: choice outside min/max or mismatched type must be rejected
+    let bad_choice_bounds = r#"
+[params.w]
+default = 1.0
+min = 0.5
+max = 2.0
+choices = [1.0, 9.0]
+
+[nodes.b]
+op = "box"
+size = ["$w", 1.0, 1.0]
+"#;
+    assert!(GraphIr::from_toml_str(bad_choice_bounds).is_err());
+
+    // P1-B7: out-of-range runtime override must NOT corrupt serialized ParamSpec.default,
+    // and SubgraphDef with mixed rich+scalar params must serialize cleanly without ValueAfterTable
+    let mixed_sub = r#"
+[params.w]
+default = 1.0
+min = 0.5
+max = 2.0
+
+[subgraphs.s]
+input_ports = ["in"]
+[subgraphs.s.params]
+zeta = 2.0
+[subgraphs.s.params.alpha]
+default = 1.0
+min = 0.5
+max = 2.0
+[subgraphs.s.nodes.t]
+op = "transform"
+inputs = ["$in"]
+translate = ["$alpha", 0.0, "$zeta"]
+[subgraphs.s.output]
+target = "t"
+
+[nodes.b]
+op = "box"
+size = ["$w", 1.0, 1.0]
+
+[nodes.out]
+op = "subgraph"
+inputs = ["b"]
+subgraph = "s"
+
+[output]
+target = "out"
+"#;
+    let mut ir = GraphIr::from_toml_str(mixed_sub).expect("mixed subgraph params parse");
+    ir.set_params_with_bounds(&BTreeMap::from([("w".into(), json!(99.0))]), false)
+        .expect("allow_out_of_range succeeds");
+    let serialized = toml::to_string(&ir).expect("mixed SubgraphDef.params must serialize");
+    let reparsed =
+        GraphIr::from_toml_str(&serialized).expect("reparse after out-of-range override must work");
+    assert_eq!(reparsed.param_specs["w"].default, json!(1.0));
 }
