@@ -121,7 +121,20 @@ npx -y polyinvoker serve --demo clay_chronometer --open
 npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-intersections --strict --summary-md qa.md
 ```
 
-详见 [docs/spatial-inspector.md](docs/spatial-inspector.md)（含可复用 GitHub Action `action.yml` 跨工具 CI 门禁）与 [sdk/python/README.md](sdk/python/README.md)（零依赖 Python Graph Builder SDK）。也可以直接用 `npx -y polyinvoker mcp --root .` 将带沙箱的有状态 MCP 服务器接入 **Cursor**、**Claude Code** 或 **Antigravity**。预编译二进制同步发布于 [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases)。
+也可直接在 PR 工作流中接入可复用 **GitHub Action**（完整输入输出参数详见 [docs/spatial-inspector.md](docs/spatial-inspector.md)）：
+
+```yaml
+- uses: polyinvoker/polyinvoker@v0.4.1
+  with:
+    paths: assets/
+    glob: "*.glb"
+    profile: auto
+    strict: "true"
+    detect-intersections: "true"
+    auto-focus-dir: qa-anomalies
+```
+
+零依赖 Python Graph Builder SDK 详见 [sdk/python/README.md](sdk/python/README.md)。也可以直接用 `npx -y polyinvoker mcp --root .` 将带沙箱的有状态 MCP 服务器接入 **Cursor**、**Claude Code** 或 **Antigravity**。预编译二进制同步发布于 [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases)。
 
 ### 从源码编译（Rust >= 1.90）
 
@@ -152,8 +165,8 @@ polyi schema operators --op loft         # 查看单个算子或别名的精简 
 PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp --root <DIR>`）与官方技能文件 [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md)：
 
 - `list_operators` / `get_operator_schema(op=...)` — 48 个算子及自然语言别名的低 Token 渐进式发现。
-- `eval_graph` / `patch_node`（`set_params` / `upsert` / `remove` / `rename` / `batch` / `set_output`）— 内存 LRU 会话增量求值（`512 MiB` / `1024` 条，`64` 会话），支持 `save_path` 与 `compact_report`。
-- `inspect_node` / `render_sheet`（`views="quad"|"turntable"|"orbit6"|"diagnostic"`，`color_mode="clay"|...`）/ `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — `GeoReport` + `attribute_stats` + `craft_hints`、`attrib.*` 断言、多视图快照与沙箱导出。
+- `eval_graph` / `patch_node`（`set_params` / `upsert` / `remove` / `rename` / `batch` / `checkpoint` / `restore` / `rollback_on_failure` / `set_output`）— 内存 LRU 会话增量求值（`512 MiB` / `1024` 条，`64` 会话），支持 `save_path` 与 `compact_report`。
+- `inspect_node` / `validate_asset` / `render_sheet`（`views="quad"|"turntable"|"orbit6"|"diagnostic"`，`color_mode="clay"|...`）/ `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — `GeoReport` + `ValidationReport` + `attribute_stats` + `craft_hints`、`attrib.*` 断言、多视图快照与无损往返校验导出。
 
 ```json
 {
@@ -181,6 +194,8 @@ PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp
 - [`integrations/godot`](integrations/godot/README.md) — Godot 4 插件（`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + `.toml` 编辑器编译）。
 - [`integrations/unity`](integrations/unity/README.md) — Unity UPM 包（`com.polyinvoker.unity`：URP 顶点色/叶卡 Shader、`UCX_` 凸包碰撞后处理、`.polyi`/`.toml` 导入器）。
 - [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — 入门套件、纯几何白模与精雕旗舰案例（`clay_horological_orrery_chronometer.toml`、`clay_gothic_sanctuary_vault.toml`、`clay_aerospace_recon_pod.toml`、`overgrown_astrolabe.toml`、`weathered_shrine_lantern.toml`）、旋转废墟套件、智能遮罩神龛与覆藤废墟案例。
+- [`sdk/python`](sdk/python/README.md) — 零依赖纯 Python Graph Builder SDK（`Graph`、`Subgraph`、`PolyInvoker`、持久会话 `McpClient`、高阶 CAD 构建器与 `$eval` 数学助手）。
+- [`action.yml`](action.yml) · [`docs/spatial-inspector.md`](docs/spatial-inspector.md) — 可复用 GitHub Action 与独立批量 Spatial Inspector CLI 文档。
 - [`skills/polyinvoker`](skills/polyinvoker/SKILL.md) · [`docs/zh-CN/architecture.md`](docs/zh-CN/architecture.md) · [`docs/zh-CN/contributing.md`](docs/zh-CN/contributing.md) · [`SECURITY.md`](SECURITY.md)
 
 ---

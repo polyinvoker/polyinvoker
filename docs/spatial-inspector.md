@@ -66,7 +66,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: polyinvoker/polyinvoker@v0.4.0
+      - uses: polyinvoker/polyinvoker@v0.4.1
         with:
           paths: assets/
           glob: "*.glb"

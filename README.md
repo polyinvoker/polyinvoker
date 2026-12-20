@@ -121,7 +121,20 @@ npx -y polyinvoker serve --demo clay_chronometer --open
 npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-intersections --strict --summary-md qa.md
 ```
 
-See [docs/spatial-inspector.md](docs/spatial-inspector.md) for the reusable GitHub Action (`action.yml`) and cross-tool QA workflow, or [sdk/python/README.md](sdk/python/README.md) for the zero-dependency Python Graph Builder SDK. Or connect the sandboxed MCP server directly into **Cursor**, **Claude Code**, or **Antigravity** via `npx -y polyinvoker mcp --root .`. Prebuilt native binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases).
+Or drop the reusable **GitHub Action** directly into your PR workflow (see [docs/spatial-inspector.md](docs/spatial-inspector.md) for all inputs & outputs):
+
+```yaml
+- uses: polyinvoker/polyinvoker@v0.4.1
+  with:
+    paths: assets/
+    glob: "*.glb"
+    profile: auto
+    strict: "true"
+    detect-intersections: "true"
+    auto-focus-dir: qa-anomalies
+```
+
+See [sdk/python/README.md](sdk/python/README.md) for the zero-dependency Python Graph Builder SDK, or connect the sandboxed MCP server directly into **Cursor**, **Claude Code**, or **Antigravity** via `npx -y polyinvoker mcp --root .`. Prebuilt native binaries for Linux, macOS, and Windows are published on [GitHub Releases](https://github.com/polyinvoker/polyinvoker/releases).
 
 ### Build from Source (Rust >= 1.90)
 
@@ -152,8 +165,8 @@ polyi schema operators --op loft         # Focused JSON Schema for a single oper
 PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio (`polyinvoker mcp --root <DIR>`) and an official Agent Skill in [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md):
 
 - `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 48 operators and aliases.
-- `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `rename` / `batch` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions) with optional `save_path` & `compact_report`.
-- `inspect_node` / `render_sheet` (`views="quad"|"turntable"|"orbit6"|"diagnostic"`, `color_mode="clay"|...`) / `export_asset(target="web"|"godot"|"unity", ...)` / `close_session` — Structured `GeoReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), multi-view PNGs, and sandboxed exports.
+- `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `rename` / `batch` / `checkpoint` / `restore` / `rollback_on_failure` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions) with optional `save_path` & `compact_report`.
+- `inspect_node` / `validate_asset` / `render_sheet` (`views="quad"|"turntable"|"orbit6"|"diagnostic"`, `color_mode="clay"|...`) / `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — Structured `GeoReport` + `ValidationReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), multi-view PNGs, and lossless round-trip verified exports.
 
 ```json
 {
@@ -181,6 +194,8 @@ PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio 
 - [`integrations/godot`](integrations/godot/README.md) — Godot 4 addon (`EXT_mesh_gpu_instancing` → `MultiMeshInstance3D` + `.toml` editor compiler).
 - [`integrations/unity`](integrations/unity/README.md) — Unity UPM package (`com.polyinvoker.unity`: URP vertex-color/alpha-clip shader, `UCX_` convex `MeshCollider` postprocessor, `.polyi`/`.toml` importer).
 - [`examples/kits`](examples/kits) · [`examples/core`](examples/core) · [`examples/showcases`](examples/showcases) — Starter kits, sculpted white-model & hero showcases (`clay_horological_orrery_chronometer.toml`, `clay_gothic_sanctuary_vault.toml`, `clay_aerospace_recon_pod.toml`, `overgrown_astrolabe.toml`, `weathered_shrine_lantern.toml`), revolved ruins kit, smart-mask shrine, and overgrown ruins.
+- [`sdk/python`](sdk/python/README.md) — Zero-dependency pure-Python Graph Builder SDK (`Graph`, `Subgraph`, `PolyInvoker`, persistent `McpClient`, high-level CAD builders & `$eval` helpers).
+- [`action.yml`](action.yml) · [`docs/spatial-inspector.md`](docs/spatial-inspector.md) — Reusable GitHub Action & standalone batch Spatial Inspector CLI documentation.
 - [`skills/polyinvoker`](skills/polyinvoker/SKILL.md) · [`docs/architecture.md`](docs/architecture.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md)
 
 ---

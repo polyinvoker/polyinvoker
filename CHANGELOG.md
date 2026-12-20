@@ -5,6 +5,12 @@ All notable changes to **PolyInvoker** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-20
+
+### Fixed
+- **GitHub Marketplace Action Metadata (`action.yml`)**: Shortened `action.yml` `description` under GitHub Marketplace's 125-character limit so the reusable PolyInvoker 3D Spatial Inspector Action publishes cleanly to GitHub Marketplace.
+- **Documentation Sync**: Added the reusable GitHub Action snippet, `sdk/python`, `validate_asset`, and `checkpoint`/`restore` MCP details to `README.md` / `README.zh-CN.md`, and updated `docs/spatial-inspector.md` and `sdk/python/README.md` for `v0.4.1`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added
