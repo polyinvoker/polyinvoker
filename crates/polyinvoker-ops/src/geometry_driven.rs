@@ -27,7 +27,11 @@ fn default_true() -> bool {
 pub fn canonical_plane_basis(normal: Vec3) -> (Vec3, Vec3, Vec3) {
     let n = {
         let l = normal.length();
-        if l > 1e-10 { normal / l } else { Vec3::Y }
+        if l.is_finite() && l > 1e-10 {
+            normal / l
+        } else {
+            Vec3::Y
+        }
     };
     let ref_axis = if n.y.abs() < 0.9 {
         Vec3::Y
@@ -114,10 +118,29 @@ pub fn fit_planar_frame_obb(points: &[Vec3], normal_hint: Vec3) -> PlanarObbFram
     let mut max_n = f32::NEG_INFINITY;
     let mut pts_2d: Vec<Vec2> = Vec::with_capacity(points.len());
     for &p in points {
+        if !p.is_finite() {
+            continue;
+        }
         let dn = p.dot(n);
+        if !dn.is_finite() {
+            continue;
+        }
         min_n = min_n.min(dn);
         max_n = max_n.max(dn);
         pts_2d.push(Vec2::new(p.dot(e1), p.dot(e2)));
+    }
+    if pts_2d.is_empty() {
+        let orient = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(e1, n, e2)));
+        return PlanarObbFrame {
+            centroid: Vec3::ZERO,
+            normal: n,
+            u_axis: e1,
+            v_axis: e2,
+            u_len: 0.0,
+            v_len: 0.0,
+            thickness: 0.0,
+            orient,
+        };
     }
     let thickness = (max_n - min_n).max(0.0);
     let mid_n = 0.5 * (min_n + max_n);
@@ -311,17 +334,47 @@ fn polygon_area_and_normal(positions: &[Vec3], pts: &[u32]) -> (f32, Vec3) {
         return (0.0, Vec3::Y);
     }
     let origin = positions[pts[0] as usize];
+    if !origin.is_finite() {
+        return (0.0, Vec3::Y);
+    }
     let mut sum = Vec3::ZERO;
     for i in 1..(pts.len() - 1) {
-        let a = positions[pts[i] as usize] - origin;
-        let b = positions[pts[i + 1] as usize] - origin;
+        let pa = positions[pts[i] as usize];
+        let pb = positions[pts[i + 1] as usize];
+        if !pa.is_finite() || !pb.is_finite() {
+            return (0.0, Vec3::Y);
+        }
+        let a = pa - origin;
+        let b = pb - origin;
         sum += a.cross(b);
     }
     let len = sum.length();
-    if len <= 1e-12 {
+    if !len.is_finite() || len <= 1e-12 {
         (0.0, Vec3::Y)
     } else {
         (0.5 * len, sum / len)
+    }
+}
+
+fn newell_normal_3d(pts: &[Vec3]) -> Vec3 {
+    if pts.len() < 3 {
+        return Vec3::ZERO;
+    }
+    let mut acc = Vec3::ZERO;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        if !a.is_finite() || !b.is_finite() {
+            return Vec3::ZERO;
+        }
+        acc.x += (a.y - b.y) * (a.z + b.z);
+        acc.y += (a.z - b.z) * (a.x + b.x);
+        acc.z += (a.x - b.x) * (a.y + b.y);
+    }
+    if acc.is_finite() && acc.length_squared() > 1e-12 {
+        acc.normalize()
+    } else {
+        Vec3::ZERO
     }
 }
 
@@ -340,6 +393,20 @@ pub fn eval_segment_regions(
             param: "angle_threshold_deg",
             reason: "angle_threshold_deg must be in [0, 180]".to_string(),
         });
+    }
+    if let Some(max_dev) = params.max_plane_deviation_deg {
+        crate::limits::EvalLimits::require_finite_f32(
+            "segment_regions",
+            "max_plane_deviation_deg",
+            max_dev,
+        )?;
+        if !(0.0..=180.0).contains(&max_dev) {
+            return Err(OpError::InvalidParam {
+                op: "segment_regions",
+                param: "max_plane_deviation_deg",
+                reason: "max_plane_deviation_deg must be in [0, 180]".to_string(),
+            });
+        }
     }
     crate::limits::EvalLimits::require_finite_f32("segment_regions", "min_area", params.min_area)?;
     if params.min_area < 0.0 {
@@ -527,12 +594,18 @@ pub fn eval_segment_regions(
         if total_area + 1e-12 < params.min_area {
             continue;
         }
-        let cluster_pts: Vec<Vec3> = uniq_pts.iter().map(|&pi| positions[pi as usize]).collect();
-        let n_avg = weighted_n.normalize_or_zero();
-        let frame = fit_planar_frame_obb(
-            &cluster_pts,
-            if n_avg == Vec3::ZERO { Vec3::Y } else { n_avg },
-        );
+        let cluster_pts: Vec<Vec3> = uniq_pts
+            .iter()
+            .map(|&pi| positions[pi as usize])
+            .filter(|p| p.is_finite())
+            .collect();
+        let wn_len = weighted_n.length();
+        let n_avg = if wn_len.is_finite() && wn_len > total_area.max(1e-8) * 1e-4 {
+            weighted_n / wn_len
+        } else {
+            Vec3::Y
+        };
+        let frame = fit_planar_frame_obb(&cluster_pts, n_avg);
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for &pt in &cluster_pts {
@@ -604,6 +677,7 @@ pub fn eval_segment_regions(
         }
 
         let mut out = Geometry::with_points(pts);
+        out.detail_attribs = input.detail_attribs.clone();
         out.insert_attrib(
             AttributeDomain::Point,
             "N",
@@ -878,7 +952,8 @@ impl Default for ExtractCurvesParams {
     }
 }
 
-/// Stitches directed half-edges `(u -> v)` deterministically into ordered closed loops / open chains.
+/// Stitches directed half-edges `(u -> v)` deterministically into simple closed loops / open chains,
+/// splitting at pinch/branch vertices (`in_deg != 1 || out_deg != 1`) to prevent figure-8 self-intersections.
 fn stitch_directed_edges(edges: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
     if edges.is_empty() {
         return Vec::new();
@@ -893,14 +968,21 @@ fn stitch_directed_edges(edges: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
         list.sort_by_key(|&ei| edges[ei].1);
     }
 
+    let is_junction =
+        |u: u32, adj: &BTreeMap<u32, Vec<usize>>, in_deg: &HashMap<u32, usize>| -> bool {
+            let ind = in_deg.get(&u).copied().unwrap_or(0);
+            let outd = adj.get(&u).map_or(0, Vec::len);
+            ind != 1 || outd != 1
+        };
+
     let mut used = vec![false; edges.len()];
     let mut chains: Vec<(Vec<u32>, bool)> = Vec::new();
 
-    // First trace chains starting from open sources (`in_deg == 0`) or branch nodes (`out_deg != in_deg`).
+    // First trace chains starting from open sources (`in_deg == 0`) or branch/pinch junctions.
     let starts: Vec<u32> = adj
         .keys()
         .copied()
-        .filter(|u| in_deg.get(u).copied().unwrap_or(0) == 0)
+        .filter(|&u| is_junction(u, &adj, &in_deg))
         .collect();
     for start_u in starts {
         while let Some(first_e) = adj
@@ -909,27 +991,36 @@ fn stitch_directed_edges(edges: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
         {
             used[first_e] = true;
             let mut chain = vec![edges[first_e].0, edges[first_e].1];
+            let mut seen: HashSet<u32> = HashSet::new();
+            seen.insert(edges[first_e].0);
             let mut cur = edges[first_e].1;
-            while let Some(next_e) = adj
-                .get(&cur)
-                .and_then(|list| list.iter().copied().find(|&ei| !used[ei]))
-            {
-                used[next_e] = true;
-                cur = edges[next_e].1;
-                if cur == chain[0] {
-                    chains.push((chain, true));
-                    chain = Vec::new();
+            let mut closed = false;
+            loop {
+                if cur == start_u {
+                    closed = true;
+                    chain.pop();
                     break;
                 }
+                if is_junction(cur, &adj, &in_deg) || !seen.insert(cur) {
+                    break;
+                }
+                let Some(next_e) = adj
+                    .get(&cur)
+                    .and_then(|list| list.iter().copied().find(|&ei| !used[ei]))
+                else {
+                    break;
+                };
+                used[next_e] = true;
+                cur = edges[next_e].1;
                 chain.push(cur);
             }
             if chain.len() >= 2 {
-                chains.push((chain, false));
+                chains.push((chain, closed));
             }
         }
     }
 
-    // Then trace remaining closed loops deterministically.
+    // Then trace remaining pure simple cycles (`in_deg == 1 && out_deg == 1` everywhere).
     for ei in 0..edges.len() {
         if used[ei] {
             continue;
@@ -937,12 +1028,17 @@ fn stitch_directed_edges(edges: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
         used[ei] = true;
         let start = edges[ei].0;
         let mut chain = vec![start, edges[ei].1];
+        let mut seen: HashSet<u32> = HashSet::new();
+        seen.insert(start);
         let mut cur = edges[ei].1;
         let mut closed = false;
-        while let Some(next_e) = adj
-            .get(&cur)
-            .and_then(|list| list.iter().copied().find(|&idx| !used[idx]))
-        {
+        while seen.insert(cur) {
+            let Some(next_e) = adj
+                .get(&cur)
+                .and_then(|list| list.iter().copied().find(|&idx| !used[idx]))
+            else {
+                break;
+            };
             used[next_e] = true;
             cur = edges[next_e].1;
             if cur == start {
@@ -1047,43 +1143,199 @@ fn stitch_undirected_edges(edges: &[(u32, u32)]) -> Vec<(Vec<u32>, bool)> {
     chains
 }
 
+/// Simplifies nearly collinear consecutive vertices without collapsing smooth curved arcs
+/// (tracks cumulative angular deviation from the last *kept* vertex) and preserves corners
+/// even when duplicate consecutive vertices occur.
 fn simplify_collinear_points(pts: Vec<Vec3>, closed: bool, tol_deg: f32) -> Vec<Vec3> {
-    if tol_deg <= 0.0 || pts.len() < 3 {
+    if pts.len() < 2 {
         return pts;
     }
-    let cos_tol = libm::cosf(tol_deg.to_radians());
-    let mut cur = pts;
-    // Two passes suffice cleanly even on closed loops wrapping across vertex 0.
-    for _ in 0..2 {
-        let n = cur.len();
-        if n < 3 {
-            break;
+    // Step 1: deduplicate consecutive coincident vertices while always retaining one copy.
+    let mut dedup: Vec<Vec3> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if dedup
+            .last()
+            .is_none_or(|prev| prev.distance_squared(p) > 1e-12)
+        {
+            dedup.push(p);
         }
-        let mut kept = Vec::with_capacity(n);
-        for i in 0..n {
-            if !closed && (i == 0 || i + 1 == n) {
-                kept.push(cur[i]);
-                continue;
-            }
-            let prev = cur[(i + n - 1) % n];
-            let p = cur[i];
-            let next = cur[(i + 1) % n];
-            let d1 = (p - prev).normalize_or_zero();
-            let d2 = (next - p).normalize_or_zero();
-            if d1 == Vec3::ZERO || d2 == Vec3::ZERO || d1.dot(d2) >= cos_tol {
+    }
+    if closed
+        && dedup.len() > 2
+        && dedup
+            .first()
+            .unwrap()
+            .distance_squared(*dedup.last().unwrap())
+            <= 1e-12
+    {
+        dedup.pop();
+    }
+    if tol_deg <= 0.0 || dedup.len() < 3 {
+        return dedup;
+    }
+
+    let cos_tol = libm::cosf(tol_deg.to_radians());
+    let n = dedup.len();
+
+    if !closed {
+        let mut kept: Vec<Vec3> = Vec::with_capacity(n);
+        kept.push(dedup[0]);
+        let mut ref_dir = (dedup[1] - dedup[0]).normalize_or_zero();
+        for i in 1..(n - 1) {
+            let last = *kept.last().unwrap();
+            let p = dedup[i];
+            let next = dedup[i + 1];
+            let chord_dir = (p - last).normalize_or_zero();
+            let next_dir = (next - p).normalize_or_zero();
+            let aligned_with_ref = ref_dir != Vec3::ZERO && ref_dir.dot(next_dir) >= cos_tol;
+            let aligned_with_chord = chord_dir != Vec3::ZERO && chord_dir.dot(next_dir) >= cos_tol;
+            if aligned_with_ref && aligned_with_chord {
                 continue;
             }
             kept.push(p);
+            ref_dir = next_dir;
         }
-        if kept.len() < 3 && closed {
-            break;
-        }
-        if kept.len() == cur.len() {
-            break;
-        }
-        cur = kept;
+        kept.push(dedup[n - 1]);
+        return kept;
     }
-    cur
+
+    // Closed loop: rotate to start at the sharpest corner so corner vertices are anchored cleanly.
+    let mut start_idx = 0usize;
+    let mut min_dot = f32::INFINITY;
+    for i in 0..n {
+        let prev = dedup[(i + n - 1) % n];
+        let p = dedup[i];
+        let next = dedup[(i + 1) % n];
+        let d1 = (p - prev).normalize_or_zero();
+        let d2 = (next - p).normalize_or_zero();
+        let dot = d1.dot(d2);
+        if dot < min_dot {
+            min_dot = dot;
+            start_idx = i;
+        }
+    }
+
+    let mut kept: Vec<Vec3> = Vec::with_capacity(n);
+    kept.push(dedup[start_idx]);
+    let mut ref_dir = (dedup[(start_idx + 1) % n] - dedup[start_idx]).normalize_or_zero();
+    for step in 1..n {
+        let idx = (start_idx + step) % n;
+        let next_idx = (start_idx + step + 1) % n;
+        let last = *kept.last().unwrap();
+        let p = dedup[idx];
+        let next = dedup[next_idx];
+        let chord_dir = (p - last).normalize_or_zero();
+        let next_dir = (next - p).normalize_or_zero();
+        let aligned_with_ref = ref_dir != Vec3::ZERO && ref_dir.dot(next_dir) >= cos_tol;
+        let aligned_with_chord = chord_dir != Vec3::ZERO && chord_dir.dot(next_dir) >= cos_tol;
+        if aligned_with_ref && aligned_with_chord {
+            continue;
+        }
+        kept.push(p);
+        ref_dir = next_dir;
+    }
+    if kept.len() < 3 {
+        return dedup;
+    }
+    // Check if `kept[0]` itself is strictly collinear with its neighbors
+    if kept.len() > 3 {
+        let prev = *kept.last().unwrap();
+        let p = kept[0];
+        let next = kept[1];
+        let d1 = (p - prev).normalize_or_zero();
+        let d2 = (next - p).normalize_or_zero();
+        if d1 != Vec3::ZERO && d2 != Vec3::ZERO && d1.dot(d2) >= cos_tol {
+            kept.remove(0);
+        }
+    }
+    kept
+}
+
+/// Ear-clips a 3D planar (potentially concave) polygon into triangle index triples referencing `pts`.
+fn ear_clip_polygon_indices(positions: &[Vec3], pts: &[u32]) -> Vec<[usize; 3]> {
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+    let poly3: Vec<Vec3> = pts.iter().map(|&pi| positions[pi as usize]).collect();
+    if poly3.iter().any(|p| !p.is_finite()) {
+        return Vec::new();
+    }
+    let normal = newell_normal_3d(&poly3);
+    if normal == Vec3::ZERO {
+        return (1..(n - 1)).map(|k| [0, k, k + 1]).collect();
+    }
+    let (u_raw, _, v_raw) = canonical_plane_basis(normal);
+    let u = u_raw;
+    let v = -v_raw; // u × v = +normal
+    let origin = poly3[0];
+    let p2: Vec<Vec2> = poly3
+        .iter()
+        .map(|&p| {
+            let d = p - origin;
+            Vec2::new(d.dot(u), d.dot(v))
+        })
+        .collect();
+    let mut area2 = 0.0f64;
+    for i in 0..n {
+        let a = p2[i];
+        let b = p2[(i + 1) % n];
+        area2 += a.x as f64 * b.y as f64 - b.x as f64 * a.y as f64;
+    }
+    let winding = if area2 < 0.0 { -1.0f64 } else { 1.0f64 };
+    let cross2 = |a: Vec2, b: Vec2, c: Vec2| -> f64 {
+        ((b.x as f64 - a.x as f64) * (c.y as f64 - a.y as f64)
+            - (b.y as f64 - a.y as f64) * (c.x as f64 - a.x as f64))
+            * winding
+    };
+    let pt_in_tri = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| -> bool {
+        let c1 = cross2(a, b, p);
+        let c2 = cross2(b, c, p);
+        let c3 = cross2(c, a, p);
+        c1 >= -1e-10 && c2 >= -1e-10 && c3 >= -1e-10
+    };
+
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = n * n;
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let ia = rem[(i + m - 1) % m];
+            let ib = rem[i];
+            let ic = rem[(i + 1) % m];
+            if cross2(p2[ia], p2[ib], p2[ic]) <= 1e-12 {
+                continue;
+            }
+            let any_inside = rem
+                .iter()
+                .copied()
+                .filter(|&k| k != ia && k != ib && k != ic)
+                .any(|k| pt_in_tri(p2[k], p2[ia], p2[ib], p2[ic]));
+            if !any_inside {
+                tris.push([ia, ib, ic]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        tris.push([rem[0], rem[1], rem[2]]);
+    } else if rem.len() > 3 {
+        for k in 1..(rem.len() - 1) {
+            tris.push([rem[0], rem[k], rem[k + 1]]);
+        }
+    }
+    tris
 }
 
 fn polyline_length(pts: &[Vec3], closed: bool) -> f32 {
@@ -1109,16 +1361,37 @@ pub fn eval_extract_curves(
         "angle_threshold_deg",
         params.angle_threshold_deg,
     )?;
+    if !(0.0..=180.0).contains(&params.angle_threshold_deg) {
+        return Err(OpError::InvalidParam {
+            op: "extract_curves",
+            param: "angle_threshold_deg",
+            reason: "angle_threshold_deg must be in [0, 180]".to_string(),
+        });
+    }
     crate::limits::EvalLimits::require_finite_f32(
         "extract_curves",
         "min_length",
         params.min_length,
     )?;
+    if params.min_length < 0.0 {
+        return Err(OpError::InvalidParam {
+            op: "extract_curves",
+            param: "min_length",
+            reason: "min_length must be >= 0".to_string(),
+        });
+    }
     crate::limits::EvalLimits::require_finite_f32(
         "extract_curves",
         "simplify_collinear_deg",
         params.simplify_collinear_deg,
     )?;
+    if !(0.0..=180.0).contains(&params.simplify_collinear_deg) {
+        return Err(OpError::InvalidParam {
+            op: "extract_curves",
+            param: "simplify_collinear_deg",
+            reason: "simplify_collinear_deg must be in [0, 180]".to_string(),
+        });
+    }
 
     let prim_count = input.prim_count();
     let positions = input.positions();
@@ -1160,6 +1433,7 @@ pub fn eval_extract_curves(
         closed: bool,
         normal: Vec3,
         region_id: i32,
+        region_str: Option<String>,
         material: String,
     }
 
@@ -1204,9 +1478,9 @@ pub fn eval_extract_curves(
                 }
             }
             let mut border_edges: Vec<(u32, u32)> = directed_counts
-                .keys()
-                .copied()
-                .filter(|&(u, v)| !directed_counts.contains_key(&(v, u)))
+                .iter()
+                .filter(|&(&(u, v), &cnt)| cnt == 1 && !directed_counts.contains_key(&(v, u)))
+                .map(|(&edge, _)| edge)
                 .collect();
             border_edges.sort_unstable();
 
@@ -1226,6 +1500,7 @@ pub fn eval_extract_curves(
                         region_id: region_ids_col
                             .and_then(|c| c.get(first_owner).copied())
                             .unwrap_or(-1),
+                        region_str: None,
                         material: mats
                             .and_then(|m| m.get(first_owner))
                             .cloned()
@@ -1235,33 +1510,64 @@ pub fn eval_extract_curves(
             }
         }
         ExtractCurvesMode::RegionBorder => {
+            #[derive(PartialEq, Eq, PartialOrd, Ord)]
+            enum RegionKey {
+                Int(i32),
+                Str(String),
+            }
             let attr_name = params.attrib.as_deref().unwrap_or("region_id");
-            let mut buckets: BTreeMap<i32, Vec<usize>> = BTreeMap::new();
-            if let Some(ints) = input
+            let col = input
                 .get_attrib(AttributeDomain::Primitive, attr_name)
-                .and_then(AttributeColumn::as_i32)
-            {
-                for (p, &rid) in ints.iter().enumerate() {
-                    if rid < 0 || input.topology.prim_kind(p) != PrimKind::Polygon {
-                        continue;
+                .ok_or_else(|| {
+                    OpError::attrib_not_found(
+                        input,
+                        "extract_curves",
+                        "attrib",
+                        Some(AttributeDomain::Primitive),
+                        attr_name,
+                    )
+                })?;
+            let mut buckets: BTreeMap<RegionKey, Vec<usize>> = BTreeMap::new();
+            match col {
+                AttributeColumn::I32(ints) => {
+                    for (p, &rid) in ints.iter().enumerate() {
+                        if rid < 0 || input.topology.prim_kind(p) != PrimKind::Polygon {
+                            continue;
+                        }
+                        if prim_filter.as_ref().is_some_and(|m| !m[p]) {
+                            continue;
+                        }
+                        buckets.entry(RegionKey::Int(rid)).or_default().push(p);
                     }
-                    if prim_filter.as_ref().is_some_and(|m| !m[p]) {
-                        continue;
-                    }
-                    buckets.entry(rid).or_default().push(p);
                 }
-            } else {
-                return Err(OpError::attrib_not_found(
-                    input,
-                    "extract_curves",
-                    "attrib",
-                    Some(AttributeDomain::Primitive),
-                    attr_name,
-                ));
+                AttributeColumn::String(strs) => {
+                    for (p, s) in strs.iter().enumerate() {
+                        if s.is_empty() || input.topology.prim_kind(p) != PrimKind::Polygon {
+                            continue;
+                        }
+                        if prim_filter.as_ref().is_some_and(|m| !m[p]) {
+                            continue;
+                        }
+                        buckets
+                            .entry(RegionKey::Str(s.clone()))
+                            .or_default()
+                            .push(p);
+                    }
+                }
+                other => {
+                    return Err(OpError::InvalidParam {
+                        op: "extract_curves",
+                        param: "attrib",
+                        reason: format!(
+                            "region_border attrib '{attr_name}' must be I32 or String on Primitive domain, got {:?}",
+                            other.data_type()
+                        ),
+                    });
+                }
             }
 
-            for (rid, rprims) in buckets {
-                let mut directed: HashSet<(u32, u32)> = HashSet::new();
+            for (rkey, rprims) in buckets {
+                let mut directed_counts: HashMap<(u32, u32), usize> = HashMap::new();
                 let mut n_acc = Vec3::ZERO;
                 let mut mat_str = String::new();
                 for &p in &rprims {
@@ -1278,7 +1584,7 @@ pub fn eval_extract_curves(
                         let u = pts[i];
                         let v = pts[(i + 1) % k];
                         if u != v {
-                            directed.insert((u, v));
+                            *directed_counts.entry((u, v)).or_insert(0) += 1;
                         }
                     }
                 }
@@ -1286,12 +1592,17 @@ pub fn eval_extract_curves(
                     let nn = n_acc.normalize_or_zero();
                     if nn == Vec3::ZERO { Vec3::Y } else { nn }
                 };
-                let mut border_edges: Vec<(u32, u32)> = directed
+                let mut border_edges: Vec<(u32, u32)> = directed_counts
                     .iter()
-                    .copied()
-                    .filter(|&(u, v)| !directed.contains(&(v, u)))
+                    .filter(|&(&(u, v), &cnt)| cnt == 1 && !directed_counts.contains_key(&(v, u)))
+                    .map(|(&e, _)| e)
                     .collect();
                 border_edges.sort_unstable();
+
+                let (rid_val, rstr_val) = match &rkey {
+                    RegionKey::Int(v) => (*v, None),
+                    RegionKey::Str(s) => (-1, Some(s.clone())),
+                };
 
                 for (chain_idx, closed) in stitch_directed_edges(&border_edges) {
                     let raw_pts: Vec<Vec3> =
@@ -1303,7 +1614,8 @@ pub fn eval_extract_curves(
                             pts: simp,
                             closed,
                             normal: reg_n,
-                            region_id: rid,
+                            region_id: rid_val,
+                            region_str: rstr_val.clone(),
                             material: mat_str.clone(),
                         });
                     }
@@ -1363,11 +1675,18 @@ pub fn eval_extract_curves(
                 let simp =
                     simplify_collinear_points(raw_pts, closed, params.simplify_collinear_deg);
                 if simp.len() >= 2 && polyline_length(&simp, closed) >= params.min_length {
+                    let loop_n = if closed {
+                        let nn = newell_normal_3d(&simp);
+                        if nn == Vec3::ZERO { Vec3::Y } else { nn }
+                    } else {
+                        Vec3::Y
+                    };
                     extracted.push(ExtractedCurve {
                         pts: simp,
                         closed,
-                        normal: Vec3::Y,
+                        normal: loop_n,
                         region_id: -1,
+                        region_str: None,
                         material: String::new(),
                     });
                 }
@@ -1393,21 +1712,58 @@ pub fn eval_extract_curves(
                 });
             }
 
-            // Collect exact triangle-plane intersection segments and weld endpoints
+            // Collect exact triangle-plane intersection segments using unified vertex sign
+            // classification, canonical edge interpolation order, and 27-neighbor spatial welding.
             let mut weld_pts: Vec<Vec3> = Vec::new();
-            let mut weld_map: HashMap<(i64, i64, i64), u32> = HashMap::new();
-            let inv_grid = 1e5f32;
-            let mut intern_pt = |p: Vec3| -> u32 {
-                let key = (
-                    (p.x * inv_grid).round() as i64,
-                    (p.y * inv_grid).round() as i64,
-                    (p.z * inv_grid).round() as i64,
-                );
-                *weld_map.entry(key).or_insert_with(|| {
-                    let id = weld_pts.len() as u32;
-                    weld_pts.push(p);
-                    id
-                })
+            let mut weld_cells: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+            let inv_grid = 2e4f64; // 50 µm cell width
+            let weld_tol_sq = (2.5e-5f32) * (2.5e-5f32);
+            let mut intern_pt = |p: Vec3| -> Option<u32> {
+                if !p.is_finite() {
+                    return None;
+                }
+                let gx = (f64::from(p.x) * inv_grid).floor();
+                let gy = (f64::from(p.y) * inv_grid).floor();
+                let gz = (f64::from(p.z) * inv_grid).floor();
+                if !gx.is_finite()
+                    || !gy.is_finite()
+                    || !gz.is_finite()
+                    || gx.abs() > 4e15
+                    || gy.abs() > 4e15
+                    || gz.abs() > 4e15
+                {
+                    return None;
+                }
+                let (cx, cy, cz) = (gx as i64, gy as i64, gz as i64);
+                let mut best: Option<(u32, f32)> = None;
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        for dz in -1..=1 {
+                            if let Some(bucket) = weld_cells.get(&(cx + dx, cy + dy, cz + dz)) {
+                                for &id in bucket {
+                                    let d2 = weld_pts[id as usize].distance_squared(p);
+                                    if d2 <= weld_tol_sq && best.is_none_or(|(_, bd2)| d2 < bd2) {
+                                        best = Some((id, d2));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((id, _)) = best {
+                    return Some(id);
+                }
+                let id = weld_pts.len() as u32;
+                weld_pts.push(p);
+                weld_cells.entry((cx, cy, cz)).or_default().push(id);
+                Some(id)
+            };
+
+            let plane_eps = 1e-6f32;
+            let cmp_vec3 = |a: Vec3, b: Vec3| {
+                a.x.total_cmp(&b.x)
+                    .then_with(|| a.y.total_cmp(&b.y))
+                    .then_with(|| a.z.total_cmp(&b.z))
             };
 
             let mut segs: Vec<(u32, u32)> = Vec::new();
@@ -1423,35 +1779,70 @@ pub fn eval_extract_curves(
                 if pts.len() < 3 {
                     continue;
                 }
-                let v0 = positions[pts[0] as usize];
-                for k in 1..(pts.len() - 1) {
+                let tris = ear_clip_polygon_indices(positions, pts);
+                for [ia, ib, ic] in tris {
                     let tri = [
-                        v0,
-                        positions[pts[k] as usize],
-                        positions[pts[k + 1] as usize],
+                        positions[pts[ia] as usize],
+                        positions[pts[ib] as usize],
+                        positions[pts[ic] as usize],
                     ];
+                    if !tri[0].is_finite() || !tri[1].is_finite() || !tri[2].is_finite() {
+                        continue;
+                    }
                     let d = [
                         (tri[0] - origin).dot(pn),
                         (tri[1] - origin).dot(pn),
                         (tri[2] - origin).dot(pn),
                     ];
+                    let sign = [
+                        if d[0] > plane_eps {
+                            1i8
+                        } else if d[0] < -plane_eps {
+                            -1
+                        } else {
+                            0
+                        },
+                        if d[1] > plane_eps {
+                            1i8
+                        } else if d[1] < -plane_eps {
+                            -1
+                        } else {
+                            0
+                        },
+                        if d[2] > plane_eps {
+                            1i8
+                        } else if d[2] < -plane_eps {
+                            -1
+                        } else {
+                            0
+                        },
+                    ];
                     let mut hits: Vec<Vec3> = Vec::with_capacity(3);
                     for i in 0..3 {
-                        let j = (i + 1) % 3;
-                        let di = d[i];
-                        let dj = d[j];
-                        if di.abs() <= 1e-6 {
+                        if sign[i] == 0 {
                             hits.push(tri[i]);
-                        } else if (di > 0.0 && dj < 0.0) || (di < 0.0 && dj > 0.0) {
-                            let t = di / (di - dj);
-                            hits.push(tri[i].lerp(tri[j], t));
+                        }
+                    }
+                    for i in 0..3 {
+                        let j = (i + 1) % 3;
+                        if sign[i] * sign[j] < 0 {
+                            // Canonical endpoint ordering guarantees bit-identical crossings on shared edges.
+                            let (pa, da, pb, db) =
+                                if cmp_vec3(tri[i], tri[j]) == std::cmp::Ordering::Less {
+                                    (tri[i], d[i], tri[j], d[j])
+                                } else {
+                                    (tri[j], d[j], tri[i], d[i])
+                                };
+                            let t = (f64::from(da) / (f64::from(da) - f64::from(db))) as f32;
+                            hits.push(pa.lerp(pb, t));
                         }
                     }
                     // Deduplicate hit endpoints on this triangle
                     let mut uniq: Vec<u32> = Vec::with_capacity(2);
                     for h in hits {
-                        let id = intern_pt(h);
-                        if !uniq.contains(&id) {
+                        if let Some(id) = intern_pt(h)
+                            && !uniq.contains(&id)
+                        {
                             uniq.push(id);
                         }
                     }
@@ -1479,6 +1870,7 @@ pub fn eval_extract_curves(
                         closed,
                         normal: pn,
                         region_id: -1,
+                        region_str: None,
                         material: String::new(),
                     });
                 }
@@ -1492,14 +1884,24 @@ pub fn eval_extract_curves(
         return Ok(empty);
     }
 
-    let mut out_positions: Vec<Vec3> = Vec::new();
-    let mut out_pt_normals: Vec<Vec3> = Vec::new();
-    let mut out_curveu: Vec<f32> = Vec::new();
-    let mut out_tangents: Vec<Vec3> = Vec::new();
-    let mut vertex_to_point: Vec<u32> = Vec::new();
+    let total_out_pts: usize = extracted.iter().map(|c| c.pts.len()).sum();
+    crate::limits::EvalLimits::check_output_budget(
+        "extract_curves",
+        "mode",
+        extracted.len(),
+        total_out_pts,
+    )?;
+
+    let mut out_positions: Vec<Vec3> = Vec::with_capacity(total_out_pts);
+    let mut out_pt_normals: Vec<Vec3> = Vec::with_capacity(total_out_pts);
+    let mut out_curveu: Vec<f32> = Vec::with_capacity(total_out_pts);
+    let mut out_tangents: Vec<Vec3> = Vec::with_capacity(total_out_pts);
+    let mut vertex_to_point: Vec<u32> = Vec::with_capacity(total_out_pts);
     let mut prim_offsets: Vec<u32> = vec![0];
     let mut prim_kinds: Vec<PrimKind> = Vec::with_capacity(extracted.len());
     let mut prim_region_ids: Vec<i32> = Vec::with_capacity(extracted.len());
+    let mut prim_region_strs: Vec<String> = Vec::with_capacity(extracted.len());
+    let mut has_region_strs = false;
     let mut prim_normals: Vec<Vec3> = Vec::with_capacity(extracted.len());
     let mut prim_mats: Vec<String> = Vec::with_capacity(extracted.len());
 
@@ -1536,6 +1938,12 @@ pub fn eval_extract_curves(
         prim_offsets.push(vertex_to_point.len() as u32);
         prim_kinds.push(PrimKind::Polyline { closed: c.closed });
         prim_region_ids.push(c.region_id);
+        if let Some(rs) = c.region_str {
+            has_region_strs = true;
+            prim_region_strs.push(rs);
+        } else {
+            prim_region_strs.push(String::new());
+        }
         prim_normals.push(c.normal);
         prim_mats.push(c.material);
     }
@@ -1571,6 +1979,14 @@ pub fn eval_extract_curves(
             AttributeDomain::Primitive,
             "region_id",
             AttributeColumn::from_i32(prim_region_ids),
+        )?;
+    }
+    if has_region_strs {
+        let attr_name = params.attrib.as_deref().unwrap_or("region_id");
+        out.insert_attrib(
+            AttributeDomain::Primitive,
+            attr_name,
+            AttributeColumn::from_strings(prim_region_strs),
         )?;
     }
     if prim_mats.iter().any(|m| !m.is_empty()) {
@@ -1640,6 +2056,13 @@ pub fn eval_orient_frame(
         "straight_angle_tol_deg",
         params.straight_angle_tol_deg,
     )?;
+    if !(0.0..=180.0).contains(&params.straight_angle_tol_deg) {
+        return Err(OpError::InvalidParam {
+            op: "orient_frame",
+            param: "straight_angle_tol_deg",
+            reason: "straight_angle_tol_deg must be in [0, 180]".to_string(),
+        });
+    }
 
     let pt_mask = match &params.group {
         Some(g) => Some(
@@ -1655,11 +2078,20 @@ pub fn eval_orient_frame(
     let existing_n = input
         .get_attrib(AttributeDomain::Point, "N")
         .and_then(AttributeColumn::as_vec3);
+    let existing_t = input
+        .get_attrib(AttributeDomain::Point, "tangent")
+        .and_then(AttributeColumn::as_vec3);
+    let existing_b = input
+        .get_attrib(AttributeDomain::Point, "bitangent")
+        .and_then(AttributeColumn::as_vec3);
+    let existing_q = input
+        .get_attrib(AttributeDomain::Point, "orient")
+        .and_then(AttributeColumn::as_quat);
 
-    let mut tangents = vec![Vec3::X; pt_count];
+    let mut tangents = existing_t.map_or_else(|| vec![Vec3::X; pt_count], |s| s.to_vec());
     let mut normals = existing_n.map_or_else(|| vec![up; pt_count], |s| s.to_vec());
-    let mut bitangents = vec![Vec3::Z; pt_count];
-    let mut orients = vec![Quat::IDENTITY; pt_count];
+    let mut bitangents = existing_b.map_or_else(|| vec![Vec3::Z; pt_count], |s| s.to_vec());
+    let mut orients = existing_q.map_or_else(|| vec![Quat::IDENTITY; pt_count], |s| s.to_vec());
     let mut turn_angles = vec![0.0f32; pt_count];
     let mut seg_lens = vec![0.0f32; pt_count];
     let mut run_ids = vec![-1i32; pt_count];
@@ -1667,9 +2099,12 @@ pub fn eval_orient_frame(
     let mut curveu = vec![0.0f32; pt_count];
     let mut straight_mask = vec![false; pt_count];
     let mut corner_mask = vec![false; pt_count];
+    let mut in_polyline = vec![false; pt_count];
 
     let mut has_polylines = false;
     let mut next_run_id = 0i32;
+
+    let ortho_fallback = |t: Vec3| -> Vec3 { if t.x.abs() < 0.9 { Vec3::X } else { Vec3::Y } };
 
     for prim_idx in 0..input.prim_count() {
         let PrimKind::Polyline { closed } = input.topology.prim_kind(prim_idx) else {
@@ -1681,24 +2116,61 @@ pub fn eval_orient_frame(
             continue;
         }
         has_polylines = true;
+        for &pi in pts {
+            in_polyline[pi as usize] = true;
+        }
 
-        // Edge directions & lengths
+        // Edge directions & lengths (robust against non-finite/overflowed coords & duplicate vertices)
         let edge_count = if closed { n } else { n - 1 };
-        let mut edge_dirs = Vec::with_capacity(edge_count);
+        let mut raw_dirs: Vec<Option<Vec3>> = Vec::with_capacity(edge_count);
         let mut edge_len = Vec::with_capacity(edge_count);
         let mut total_len = 0.0f32;
         for i in 0..edge_count {
             let a = positions[pts[i] as usize];
             let b = positions[pts[(i + 1) % n] as usize];
+            if !a.is_finite() || !b.is_finite() {
+                edge_len.push(0.0);
+                raw_dirs.push(None);
+                continue;
+            }
             let d = b - a;
             let l = d.length();
-            total_len += l;
-            edge_len.push(l);
-            edge_dirs.push(if l > 1e-10 { d / l } else { Vec3::X });
+            if l.is_finite() && l > 1e-10 {
+                total_len += l;
+                edge_len.push(l);
+                raw_dirs.push(Some(d / l));
+            } else {
+                edge_len.push(0.0);
+                raw_dirs.push(None);
+            }
+        }
+        // Propagate valid neighbor directions across zero-length edges so duplicate vertices
+        // never inject spurious 90-degree corners.
+        let mut edge_dirs = vec![Vec3::X; edge_count];
+        let mut last_valid: Option<Vec3> = raw_dirs.iter().rev().flatten().copied().next();
+        for i in 0..edge_count {
+            if let Some(d) = raw_dirs[i] {
+                last_valid = Some(d);
+                edge_dirs[i] = d;
+            } else if let Some(d) = last_valid {
+                edge_dirs[i] = d;
+            }
+        }
+        let mut next_valid: Option<Vec3> = raw_dirs.iter().flatten().copied().next();
+        for i in (0..edge_count).rev() {
+            if let Some(d) = raw_dirs[i] {
+                next_valid = Some(d);
+            } else if raw_dirs[i].is_none()
+                && last_valid.is_none()
+                && let Some(d) = next_valid
+            {
+                edge_dirs[i] = d;
+            }
         }
 
         // Per-vertex tangents, turn angles, local segment lengths, curveu
         let mut v_tangents = Vec::with_capacity(n);
+        let mut v_curveu = Vec::with_capacity(n);
         let mut v_is_corner = vec![false; n];
         let mut acc = 0.0f32;
         let denom = total_len.max(1e-8);
@@ -1707,7 +2179,8 @@ pub fn eval_orient_frame(
                 acc += edge_len[i - 1];
             }
             let pid = pts[i] as usize;
-            curveu[pid] = (acc / denom).clamp(0.0, 1.0);
+            let cu = (acc / denom).clamp(0.0, 1.0);
+            v_curveu.push(cu);
 
             let (d_in, d_out, l_local) = if closed {
                 let prev_e = (i + n - 1) % n;
@@ -1730,21 +2203,31 @@ pub fn eval_orient_frame(
             let dot = d_in.dot(d_out).clamp(-1.0, 1.0);
             let turn_deg = libm::acosf(dot).to_degrees();
             let t_avg = (d_in + d_out).normalize_or_zero();
-            let t = if t_avg == Vec3::ZERO { d_out } else { t_avg };
+            let t = if t_avg.is_finite() && t_avg != Vec3::ZERO {
+                t_avg
+            } else if d_out.is_finite() && d_out != Vec3::ZERO {
+                d_out
+            } else {
+                Vec3::X
+            };
 
             v_tangents.push(t);
-            turn_angles[pid] = turn_deg;
-            seg_lens[pid] = l_local;
             let is_corner = turn_deg > params.straight_angle_tol_deg;
             v_is_corner[i] = is_corner;
-            if is_corner {
-                corner_mask[pid] = true;
-            } else {
-                straight_mask[pid] = true;
+            if pt_mask.as_ref().is_none_or(|m| m[pid]) {
+                curveu[pid] = cu;
+                turn_angles[pid] = turn_deg;
+                seg_lens[pid] = l_local;
+                if is_corner {
+                    corner_mask[pid] = true;
+                } else {
+                    straight_mask[pid] = true;
+                }
             }
         }
 
         // Partition straight runs between corner vertices and compute each run's usable length
+        // (including segments connecting straight endpoints to their bounding corner vertices).
         let first_corner = v_is_corner.iter().position(|&c| c);
         let mut cur_run: Vec<usize> = Vec::new();
         let mut flush_run = |run_vertices: &mut Vec<usize>| {
@@ -1753,27 +2236,54 @@ pub fn eval_orient_frame(
             }
             let rid = next_run_id;
             next_run_id += 1;
-            let mut rlen = 0.0f32;
-            for w in run_vertices.windows(2) {
-                rlen += positions[pts[w[0]] as usize].distance(positions[pts[w[1]] as usize]);
-            }
-            if run_vertices.len() == 1 {
-                let idx = run_vertices[0];
-                rlen = seg_lens[pts[idx] as usize];
-            } else if closed && run_vertices.len() == n {
-                rlen = total_len;
-            }
+            let rlen = if closed && run_vertices.len() == n {
+                total_len
+            } else {
+                let mut sum = 0.0f32;
+                for w in run_vertices.windows(2) {
+                    let e_idx = w[0];
+                    if e_idx < edge_len.len() {
+                        sum += edge_len[e_idx];
+                    }
+                }
+                let first_v = run_vertices[0];
+                let last_v = *run_vertices.last().unwrap();
+                // Include boundary segment from preceding corner -> first_v
+                if closed {
+                    let prev_e = (first_v + n - 1) % n;
+                    if v_is_corner[prev_e] {
+                        sum += edge_len[prev_e];
+                    }
+                    if v_is_corner[(last_v + 1) % n] {
+                        sum += edge_len[last_v];
+                    }
+                } else {
+                    if first_v > 0 && v_is_corner[first_v - 1] {
+                        sum += edge_len[first_v - 1];
+                    }
+                    if last_v + 1 < n && v_is_corner[last_v + 1] {
+                        sum += edge_len[last_v];
+                    }
+                }
+                if sum <= 0.0 && run_vertices.len() == 1 {
+                    let pid = pts[first_v] as usize;
+                    seg_lens[pid]
+                } else {
+                    sum
+                }
+            };
             for &vi in run_vertices.iter() {
                 let pid = pts[vi] as usize;
-                run_ids[pid] = rid;
-                run_lengths[pid] = rlen;
+                if pt_mask.as_ref().is_none_or(|m| m[pid]) {
+                    run_ids[pid] = rid;
+                    run_lengths[pid] = rlen;
+                }
             }
             run_vertices.clear();
         };
 
         if closed {
             if let Some(fc) = first_corner {
-                // Walk starting right after a corner so straight runs never split across index 0
                 for step in 1..=n {
                     let i = (fc + step) % n;
                     if v_is_corner[i] {
@@ -1784,7 +2294,6 @@ pub fn eval_orient_frame(
                 }
                 flush_run(&mut cur_run);
             } else {
-                // Entire closed curve is smooth/straight
                 for i in 0..n {
                     cur_run.push(i);
                 }
@@ -1805,71 +2314,122 @@ pub fn eval_orient_frame(
         let mut prev_t = v_tangents[0];
         let seed_up = existing_n
             .map(|ns| ns[pts[0] as usize].normalize_or_zero())
-            .filter(|v| *v != Vec3::ZERO && v.dot(prev_t).abs() < 0.99)
+            .filter(|v| v.is_finite() && *v != Vec3::ZERO && v.dot(prev_t).abs() < 0.99)
             .unwrap_or(up);
         let init_ref = if prev_t.dot(seed_up).abs() < 0.99 {
             seed_up
-        } else if prev_t.y.abs() < 0.9 {
-            Vec3::Y
         } else {
-            Vec3::Z
+            ortho_fallback(prev_t)
         };
         let mut cur_b = prev_t.cross(init_ref).normalize_or_zero();
         if cur_b == Vec3::ZERO {
-            cur_b = Vec3::Z;
+            cur_b = prev_t.cross(ortho_fallback(prev_t)).normalize_or_zero();
         }
         let mut cur_n = cur_b.cross(prev_t).normalize_or_zero();
 
-        for i in 0..n {
+        let mut frame_n = Vec::with_capacity(n);
+        let mut frame_b = Vec::with_capacity(n);
+        frame_n.push(cur_n);
+        frame_b.push(cur_b);
+
+        for i in 1..n {
             let pid = pts[i] as usize;
             let t = v_tangents[i];
-            if i > 0 {
-                if params.use_parallel_transport {
+            if params.use_parallel_transport {
+                let d_tt = prev_t.dot(t).clamp(-1.0, 1.0);
+                if d_tt < -0.9999 {
+                    // 180° hairpin: keep `cur_n` steady instead of flipping via arbitrary orthonormal vector
+                    cur_b = t.cross(cur_n).normalize_or_zero();
+                    if cur_b == Vec3::ZERO {
+                        cur_b = t.cross(ortho_fallback(t)).normalize_or_zero();
+                    }
+                    cur_n = cur_b.cross(t).normalize_or_zero();
+                } else {
                     let rot = Quat::from_rotation_arc(prev_t, t);
                     cur_n = (rot * cur_n).normalize_or_zero();
                     cur_b = t.cross(cur_n).normalize_or_zero();
                     if cur_b == Vec3::ZERO {
-                        cur_b = Vec3::Z;
+                        cur_b = t.cross(ortho_fallback(t)).normalize_or_zero();
                     }
                     cur_n = cur_b.cross(t).normalize_or_zero();
-                } else {
-                    let local_up = existing_n
-                        .map(|ns| ns[pid].normalize_or_zero())
-                        .filter(|v| *v != Vec3::ZERO && v.dot(t).abs() < 0.99)
-                        .unwrap_or(up);
-                    let r = if t.dot(local_up).abs() < 0.99 {
-                        local_up
-                    } else {
-                        Vec3::X
-                    };
-                    cur_b = t.cross(r).normalize_or_zero();
-                    cur_n = cur_b.cross(t).normalize_or_zero();
                 }
-                prev_t = t;
+            } else {
+                let local_up = existing_n
+                    .map(|ns| ns[pid].normalize_or_zero())
+                    .filter(|v| v.is_finite() && *v != Vec3::ZERO && v.dot(t).abs() < 0.99)
+                    .unwrap_or(up);
+                let r = if t.dot(local_up).abs() < 0.99 {
+                    local_up
+                } else {
+                    ortho_fallback(t)
+                };
+                cur_b = t.cross(r).normalize_or_zero();
+                if cur_b == Vec3::ZERO {
+                    cur_b = t.cross(ortho_fallback(t)).normalize_or_zero();
+                }
+                cur_n = cur_b.cross(t).normalize_or_zero();
             }
+            prev_t = t;
+            frame_n.push(cur_n);
+            frame_b.push(cur_b);
+        }
+
+        // For closed 3D curves under parallel transport, distribute Bishop holonomy twist seamlessly.
+        if closed && params.use_parallel_transport && n >= 3 {
+            let t_last = v_tangents[n - 1];
+            let t_first = v_tangents[0];
+            let d_tt = t_last.dot(t_first).clamp(-1.0, 1.0);
+            let closing_n = if d_tt < -0.9999 {
+                frame_n[n - 1]
+            } else {
+                (Quat::from_rotation_arc(t_last, t_first) * frame_n[n - 1]).normalize_or_zero()
+            };
+            let twist = libm::atan2f(closing_n.dot(frame_b[0]), closing_n.dot(frame_n[0]));
+            if twist.is_finite() && twist.abs() > 1e-5 {
+                for i in 1..n {
+                    let ang = -twist * v_curveu[i];
+                    let rot = Quat::from_axis_angle(v_tangents[i], ang);
+                    let nn = (rot * frame_n[i]).normalize_or_zero();
+                    let nb = v_tangents[i].cross(nn).normalize_or_zero();
+                    if nb != Vec3::ZERO {
+                        frame_n[i] = nb.cross(v_tangents[i]).normalize_or_zero();
+                        frame_b[i] = nb;
+                    }
+                }
+            }
+        }
+
+        for i in 0..n {
+            let pid = pts[i] as usize;
             if pt_mask.as_ref().is_some_and(|m| !m[pid]) {
                 continue;
             }
+            let t = v_tangents[i];
+            let cn = frame_n[i];
+            let cb = frame_b[i];
             tangents[pid] = t;
-            normals[pid] = cur_n;
-            bitangents[pid] = cur_b;
-            // Right-handed `[t, n, b]` (`t × n = b`, local `+X = tangent`, `+Y = normal`, `+Z = bitangent`)
-            orients[pid] = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(t, cur_n, cur_b)));
+            normals[pid] = cn;
+            bitangents[pid] = cb;
+            orients[pid] = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(t, cn, cb)));
         }
     }
 
-    if !has_polylines {
-        // Polygon surface mode: compute per-point orthonormal tangent frames aligned with `up_axis`
+    // Surface mode for all non-polyline points (supports pure meshes AND mixed mesh + curve inputs).
+    if in_polyline.iter().any(|&b| !b) {
         let surf_normals = existing_n
             .map(|s| s.to_vec())
             .unwrap_or_else(|| input.compute_point_normals());
         for pid in 0..pt_count {
-            if pt_mask.as_ref().is_some_and(|m| !m[pid]) {
+            if in_polyline[pid] || pt_mask.as_ref().is_some_and(|m| !m[pid]) {
                 continue;
             }
             let n = {
                 let sn = surf_normals[pid].normalize_or_zero();
-                if sn == Vec3::ZERO { up } else { sn }
+                if sn.is_finite() && sn != Vec3::ZERO {
+                    sn
+                } else {
+                    up
+                }
             };
             let q = orient_from_normal_and_up(n, up);
             let t = q * Vec3::X;
@@ -1982,9 +2542,9 @@ fn default_simplify_eps() -> f32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OffsetCurveParams {
-    /// Offset distance in meters (`< 0` insets inward, `> 0` expands outward, `0` performs cleanup / 2D boolean only; `default = -0.05`).
-    #[serde(default = "default_offset_distance")]
-    pub distance: f32,
+    /// Offset distance in meters (`< 0` insets inward, `> 0` expands outward, `0` performs cleanup / 2D boolean only; defaults to `-0.05` in `offset` mode and `0.0` in `union`/`difference`/`intersect` modes).
+    #[serde(default)]
+    pub distance: Option<f32>,
     /// Operation mode (`offset` default; 2-input `union` / `difference` / `intersect` for coplanar 2D clipping).
     #[serde(default)]
     pub mode: OffsetCurveMode,
@@ -2014,7 +2574,7 @@ pub struct OffsetCurveParams {
 impl Default for OffsetCurveParams {
     fn default() -> Self {
         Self {
-            distance: default_offset_distance(),
+            distance: None,
             mode: OffsetCurveMode::Offset,
             join_type: OffsetJoinType::Miter,
             miter_limit: default_miter_limit(),
@@ -2032,18 +2592,26 @@ fn collect_closed_loops_3d(geo: &Geometry) -> Vec<Vec<Vec3>> {
     let mut loops: Vec<Vec<Vec3>> = Vec::new();
     for p in 0..geo.prim_count() {
         match geo.topology.prim_kind(p) {
-            PrimKind::Polyline { .. } | PrimKind::Polygon => {
+            PrimKind::Polyline { closed: true } | PrimKind::Polygon => {
                 let pts = geo.topology.prim_points(p);
                 if pts.len() >= 3 {
                     let mut ring: Vec<Vec3> = Vec::with_capacity(pts.len());
+                    let mut all_finite = true;
                     for &pi in pts {
                         let v = positions[pi as usize];
+                        if !v.is_finite() {
+                            all_finite = false;
+                            break;
+                        }
                         if ring
                             .last()
                             .is_none_or(|prev| prev.distance_squared(v) > 1e-12)
                         {
                             ring.push(v);
                         }
+                    }
+                    if !all_finite {
+                        continue;
                     }
                     if ring.len() >= 2
                         && ring
@@ -2059,7 +2627,7 @@ fn collect_closed_loops_3d(geo: &Geometry) -> Vec<Vec<Vec3>> {
                     }
                 }
             }
-            PrimKind::Instance { .. } => {}
+            PrimKind::Polyline { closed: false } | PrimKind::Instance { .. } => {}
         }
     }
     loops
@@ -2079,6 +2647,55 @@ fn signed_area_2d(poly: &[MVec2]) -> f64 {
     area2 * 0.5
 }
 
+fn point_in_poly_2d(pt: MVec2, poly: &[MVec2]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = poly[i];
+        let pj = poly[j];
+        let crosses = (pi.y > pt.y) != (pj.y > pt.y);
+        if crosses {
+            let x_int = pi.x + (pt.y - pi.y) * (pj.x - pi.x) / (pj.y - pi.y);
+            if pt.x < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Computes 2D nesting depth parity for every loop (`true` = hole at odd depth, `false` = outer at even depth).
+fn classify_loop_holes_2d(polys: &[Vec<MVec2>]) -> Vec<bool> {
+    let n = polys.len();
+    let mut is_hole = vec![false; n];
+    if n <= 1 {
+        return is_hole;
+    }
+    let abs_areas: Vec<f64> = polys.iter().map(|p| signed_area_2d(p).abs()).collect();
+    for i in 0..n {
+        if polys[i].is_empty() {
+            continue;
+        }
+        let sample = polys[i][0];
+        let mut depth = 0usize;
+        for j in 0..n {
+            if i == j || abs_areas[j] <= abs_areas[i] + 1e-12 {
+                continue;
+            }
+            if point_in_poly_2d(sample, &polys[j]) {
+                depth += 1;
+            }
+        }
+        is_hole[i] = depth % 2 == 1;
+    }
+    is_hole
+}
+
 fn loops_to_cross_section(
     loops: &[Vec<Vec3>],
     origin: Vec3,
@@ -2087,26 +2704,90 @@ fn loops_to_cross_section(
 ) -> CrossSection {
     let mut polys: Vec<Vec<MVec2>> = Vec::with_capacity(loops.len());
     for ring in loops {
-        let mut p2: Vec<MVec2> = ring
+        let p2: Vec<MVec2> = ring
             .iter()
             .map(|&p| {
                 let d = p - origin;
                 MVec2::new(d.dot(u_axis) as f64, d.dot(v_axis) as f64)
             })
             .collect();
-        // If there's only 1 loop (or every loop has negative area due to CW input winding), ensure
-        // outer contours are CCW (+) for Clipper2 Positive fill rule!
-        if loops.len() == 1 && signed_area_2d(&p2) < 0.0 {
-            p2.reverse();
-        }
         polys.push(p2);
     }
-    if polys.len() > 1 && polys.iter().all(|p| signed_area_2d(p) < 0.0) {
-        for p in &mut polys {
+    // Enforce CCW (+) for even-depth outer rings and CW (-) for odd-depth holes so Clipper2
+    // FillRule::Positive never erases CW loops or polygons with holes.
+    let holes = classify_loop_holes_2d(&polys);
+    for (p, &hole) in polys.iter_mut().zip(&holes) {
+        let area = signed_area_2d(p);
+        if (!hole && area < 0.0) || (hole && area > 0.0) {
             p.reverse();
         }
     }
     CrossSection::new(polys)
+}
+
+/// Bit-exact `libm`-deterministic round offset via Minkowski sum/difference with `libm` edge capsules,
+/// avoiding platform-dependent libc trig inside `clipper2-rust`'s `JoinType::Round`.
+fn round_offset_deterministic_libm(
+    cs: &CrossSection,
+    distance: f64,
+    arc_segments: u32,
+) -> CrossSection {
+    let r = distance.abs();
+    let src_polys = cs.to_polygons();
+    if src_polys.is_empty() || r <= 1e-12 {
+        return cs.clone();
+    }
+    let half_steps = arc_segments.clamp(3, 64) as usize;
+    let pi = std::f64::consts::PI;
+    let mut capsules: Vec<Vec<MVec2>> = Vec::new();
+    for ring in &src_polys {
+        let n = ring.len();
+        if n < 2 {
+            continue;
+        }
+        for i in 0..n {
+            let a = ring[i];
+            let b = ring[(i + 1) % n];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = libm::hypot(dx, dy);
+            let mut cap: Vec<MVec2> = Vec::with_capacity(2 * (half_steps + 1));
+            if len <= 1e-12 {
+                let full = half_steps * 2;
+                for k in 0..full {
+                    let ang = (2.0 * pi * (k as f64)) / (full as f64);
+                    let (s, c) = libm::sincos(ang);
+                    cap.push(MVec2::new(a.x + r * c, a.y + r * s));
+                }
+            } else {
+                let base_ang = libm::atan2(dy, dx);
+                // Semicircle around `b` from `base_ang - pi/2` to `base_ang + pi/2` (CCW)
+                for k in 0..=half_steps {
+                    let ang = base_ang - 0.5 * pi + pi * (k as f64) / (half_steps as f64);
+                    let (s, c) = libm::sincos(ang);
+                    cap.push(MVec2::new(b.x + r * c, b.y + r * s));
+                }
+                // Semicircle around `a` from `base_ang + pi/2` to `base_ang + 3*pi/2` (CCW)
+                for k in 0..=half_steps {
+                    let ang = base_ang + 0.5 * pi + pi * (k as f64) / (half_steps as f64);
+                    let (s, c) = libm::sincos(ang);
+                    cap.push(MVec2::new(a.x + r * c, a.y + r * s));
+                }
+            }
+            if cap.len() >= 3 {
+                capsules.push(cap);
+            }
+        }
+    }
+    if capsules.is_empty() {
+        return cs.clone();
+    }
+    let band = CrossSection::new(capsules);
+    if distance > 0.0 {
+        cs.union(&band)
+    } else {
+        cs.difference(&band)
+    }
 }
 
 pub fn eval_offset_curve(
@@ -2120,7 +2801,11 @@ pub fn eval_offset_curve(
             actual: 0,
         });
     }
-    crate::limits::EvalLimits::require_finite_f32("offset_curve", "distance", params.distance)?;
+    let eff_distance = params.distance.unwrap_or(match params.mode {
+        OffsetCurveMode::Offset => default_offset_distance(),
+        OffsetCurveMode::Union | OffsetCurveMode::Difference | OffsetCurveMode::Intersect => 0.0,
+    });
+    crate::limits::EvalLimits::require_finite_f32("offset_curve", "distance", eff_distance)?;
     crate::limits::EvalLimits::require_finite_f32(
         "offset_curve",
         "miter_limit",
@@ -2131,6 +2816,13 @@ pub fn eval_offset_curve(
         "simplify_epsilon",
         params.simplify_epsilon,
     )?;
+    if params.simplify_epsilon < 0.0 {
+        return Err(OpError::InvalidParam {
+            op: "offset_curve",
+            param: "simplify_epsilon",
+            reason: "simplify_epsilon must be >= 0".to_string(),
+        });
+    }
     if params.miter_limit < 1.0 {
         return Err(OpError::InvalidParam {
             op: "offset_curve",
@@ -2148,11 +2840,32 @@ pub fn eval_offset_curve(
 
     let primary = inputs[0];
     let loops_a = collect_closed_loops_3d(primary);
-    if loops_a.is_empty() {
+    let loops_b = if params.mode != OffsetCurveMode::Offset {
+        collect_closed_loops_3d(inputs[1])
+    } else {
+        Vec::new()
+    };
+
+    let empty_with_groups = || -> Result<Geometry, OpError> {
+        let mut empty = Geometry::new();
+        empty.detail_attribs = primary.detail_attribs.clone();
+        empty.insert_group("offset_outer", AttributeDomain::Primitive, Vec::new())?;
+        empty.insert_group("offset_hole", AttributeDomain::Primitive, Vec::new())?;
+        if params.keep_original {
+            empty.insert_group("offset_original", AttributeDomain::Primitive, Vec::new())?;
+            empty.insert_group("offset_result", AttributeDomain::Primitive, Vec::new())?;
+        }
+        Ok(empty)
+    };
+
+    let no_input_loops = if params.mode == OffsetCurveMode::Union {
+        loops_a.is_empty() && loops_b.is_empty()
+    } else {
+        loops_a.is_empty()
+    };
+    if no_input_loops {
         if params.allow_empty {
-            let mut empty = Geometry::new();
-            empty.detail_attribs = primary.detail_attribs.clone();
-            return Ok(empty);
+            return empty_with_groups();
         }
         return Err(OpError::InvalidParam {
             op: "offset_curve",
@@ -2161,18 +2874,42 @@ pub fn eval_offset_curve(
         });
     }
 
-    // Fit projection plane `(origin, u, n, v)` from explicit `plane_normal`, primary `@N`, or Newell normal.
+    let ref_loops = if !loops_a.is_empty() {
+        &loops_a
+    } else {
+        &loops_b
+    };
+    let ref_geo = if !loops_a.is_empty() {
+        primary
+    } else {
+        inputs[1]
+    };
+
+    // Fit projection plane `(origin, u, n, v)` from explicit `plane_normal`, geometric Newell
+    // normal (disambiguated in sign by `@N`), or `@N` fallback.
     let mut sum_pos = Vec3::ZERO;
     let mut cnt_pos = 0usize;
     let mut newell = Vec3::ZERO;
-    for ring in &loops_a {
-        let o = ring[0];
+    for ring in ref_loops {
         for &p in ring {
             sum_pos += p;
             cnt_pos += 1;
         }
-        for i in 1..(ring.len() - 1) {
-            newell += (ring[i] - o).cross(ring[i + 1] - o);
+        let rn = newell_normal_3d(ring);
+        if rn != Vec3::ZERO {
+            // Weight by ring area proxy via cross sum
+            let o = ring[0];
+            let mut acc = Vec3::ZERO;
+            for i in 1..(ring.len() - 1) {
+                acc += (ring[i] - o).cross(ring[i + 1] - o);
+            }
+            if acc.is_finite() {
+                if newell.length_squared() > 1e-12 && acc.dot(newell) < 0.0 {
+                    newell -= acc;
+                } else {
+                    newell += acc;
+                }
+            }
         }
     }
     let origin = if cnt_pos > 0 {
@@ -2180,28 +2917,36 @@ pub fn eval_offset_curve(
     } else {
         Vec3::ZERO
     };
+
+    let attr_n = ref_geo
+        .get_attrib(AttributeDomain::Primitive, "N")
+        .or_else(|| ref_geo.get_attrib(AttributeDomain::Point, "N"))
+        .and_then(AttributeColumn::as_vec3)
+        .and_then(|pn_col| pn_col.first().copied())
+        .filter(|n| n.is_finite() && n.length_squared() > 1e-8)
+        .map(Vec3::normalize);
+
     let n_hint = if let Some(pn) = params.plane_normal {
         let v = crate::limits::EvalLimits::require_finite_vec3("offset_curve", "plane_normal", pn)?
             .normalize_or_zero();
         if v == Vec3::ZERO { Vec3::Y } else { v }
-    } else if let Some(pn_col) = primary
-        .get_attrib(AttributeDomain::Primitive, "N")
-        .or_else(|| primary.get_attrib(AttributeDomain::Point, "N"))
-        .and_then(AttributeColumn::as_vec3)
-        && let Some(&first_n) = pn_col.first()
-        && first_n.length_squared() > 1e-8
-    {
-        first_n.normalize()
+    } else if newell.is_finite() && newell.length_squared() > 1e-12 {
+        let mut nn = newell.normalize();
+        if let Some(an) = attr_n
+            && nn.dot(an) < -1e-4
+        {
+            nn = -nn;
+        }
+        nn
+    } else if let Some(an) = attr_n {
+        an
     } else {
-        let nn = newell.normalize_or_zero();
-        if nn == Vec3::ZERO { Vec3::Y } else { nn }
+        Vec3::Y
     };
 
     // Build orthonormal 2D plane basis `(u, v)` such that `u × v = +n_hint` so CCW in 2D maps
     // directly to CCW around `+n_hint` in 3D!
     let (u_raw, n_unit, v_raw) = canonical_plane_basis(n_hint);
-    // Note: `canonical_plane_basis` gives `u_raw × n_unit = v_raw` => `u_raw × v_raw = -n_unit`.
-    // Flip `v_2d = -v_raw` so `(u_raw, v_2d, n_unit)` is right-handed with `u_raw × v_2d = +n_unit`!
     let u_axis = u_raw;
     let v_axis = -v_raw;
 
@@ -2209,35 +2954,42 @@ pub fn eval_offset_curve(
     let combined = match params.mode {
         OffsetCurveMode::Offset => cs_a,
         OffsetCurveMode::Union => {
-            let loops_b = collect_closed_loops_3d(inputs[1]);
             let cs_b = loops_to_cross_section(&loops_b, origin, u_axis, v_axis);
-            cs_a.union(&cs_b)
+            if loops_a.is_empty() {
+                cs_b
+            } else if loops_b.is_empty() {
+                cs_a
+            } else {
+                cs_a.union(&cs_b)
+            }
         }
         OffsetCurveMode::Difference => {
-            let loops_b = collect_closed_loops_3d(inputs[1]);
             let cs_b = loops_to_cross_section(&loops_b, origin, u_axis, v_axis);
             cs_a.difference(&cs_b)
         }
         OffsetCurveMode::Intersect => {
-            let loops_b = collect_closed_loops_3d(inputs[1]);
             let cs_b = loops_to_cross_section(&loops_b, origin, u_axis, v_axis);
             cs_a.intersection(&cs_b)
         }
     };
 
-    let jt_code = match params.join_type {
-        OffsetJoinType::Square => 0,
-        OffsetJoinType::Round => 1,
-        OffsetJoinType::Miter => 2,
-        OffsetJoinType::Bevel => 3,
-    };
-    let shifted = if params.distance.abs() > 1e-9 {
-        combined.offset_with_params(
-            f64::from(params.distance),
-            jt_code,
-            f64::from(params.miter_limit),
-            params.arc_segments.clamp(3, 64) as i32,
-        )
+    let shifted = if eff_distance.abs() > 1e-9 {
+        if params.join_type == OffsetJoinType::Round {
+            round_offset_deterministic_libm(&combined, f64::from(eff_distance), params.arc_segments)
+        } else {
+            let jt_code = match params.join_type {
+                OffsetJoinType::Square => 0,
+                OffsetJoinType::Round => 1,
+                OffsetJoinType::Miter => 2,
+                OffsetJoinType::Bevel => 3,
+            };
+            combined.offset_with_params(
+                f64::from(eff_distance),
+                jt_code,
+                f64::from(params.miter_limit),
+                params.arc_segments.clamp(3, 64) as i32,
+            )
+        }
     } else {
         combined
     };
@@ -2251,11 +3003,7 @@ pub fn eval_offset_curve(
     let result_polys = cleaned.to_polygons();
     if result_polys.is_empty() && !params.keep_original {
         if params.allow_empty {
-            let mut empty = Geometry::new();
-            empty.detail_attribs = primary.detail_attribs.clone();
-            empty.insert_group("offset_outer", AttributeDomain::Primitive, Vec::new())?;
-            empty.insert_group("offset_hole", AttributeDomain::Primitive, Vec::new())?;
-            return Ok(empty);
+            return empty_with_groups();
         }
         return Err(OpError::InvalidParam {
             op: "offset_curve",
@@ -2264,16 +3012,52 @@ pub fn eval_offset_curve(
         });
     }
 
-    let mut out_positions: Vec<Vec3> = Vec::new();
-    let mut vertex_to_point: Vec<u32> = Vec::new();
+    // Check output budget BEFORE allocating output point/topology arrays.
+    let orig_pts: usize = if params.keep_original {
+        loops_a.iter().map(Vec::len).sum()
+    } else {
+        0
+    };
+    let orig_prims: usize = if params.keep_original {
+        loops_a.len()
+    } else {
+        0
+    };
+    let res_pts: usize = result_polys
+        .iter()
+        .filter(|p| p.len() >= 3)
+        .map(Vec::len)
+        .sum();
+    let res_prims: usize = result_polys.iter().filter(|p| p.len() >= 3).count();
+    crate::limits::EvalLimits::check_output_budget(
+        "offset_curve",
+        "distance",
+        orig_prims + res_prims,
+        orig_pts + res_pts,
+    )?;
+
+    let mut out_positions: Vec<Vec3> = Vec::with_capacity(orig_pts + res_pts);
+    let mut vertex_to_point: Vec<u32> = Vec::with_capacity(orig_pts + res_pts);
     let mut prim_offsets: Vec<u32> = vec![0];
-    let mut prim_kinds: Vec<PrimKind> = Vec::new();
-    let mut is_outer: Vec<bool> = Vec::new();
-    let mut is_hole: Vec<bool> = Vec::new();
-    let mut is_orig: Vec<bool> = Vec::new();
+    let mut prim_kinds: Vec<PrimKind> = Vec::with_capacity(orig_prims + res_prims);
+    let mut is_outer: Vec<bool> = Vec::with_capacity(orig_prims + res_prims);
+    let mut is_hole: Vec<bool> = Vec::with_capacity(orig_prims + res_prims);
+    let mut is_orig: Vec<bool> = Vec::with_capacity(orig_prims + res_prims);
 
     if params.keep_original {
-        for ring in &loops_a {
+        let orig_2d: Vec<Vec<MVec2>> = loops_a
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .map(|&p| {
+                        let d = p - origin;
+                        MVec2::new(d.dot(u_axis) as f64, d.dot(v_axis) as f64)
+                    })
+                    .collect()
+            })
+            .collect();
+        let orig_holes = classify_loop_holes_2d(&orig_2d);
+        for (ring, &hole) in loops_a.iter().zip(&orig_holes) {
             for &p in ring {
                 let id = out_positions.len() as u32;
                 out_positions.push(p);
@@ -2281,8 +3065,8 @@ pub fn eval_offset_curve(
             }
             prim_offsets.push(vertex_to_point.len() as u32);
             prim_kinds.push(PrimKind::Polyline { closed: true });
-            is_outer.push(true);
-            is_hole.push(false);
+            is_outer.push(!hole);
+            is_hole.push(hole);
             is_orig.push(true);
         }
     }
@@ -2305,13 +3089,6 @@ pub fn eval_offset_curve(
         is_hole.push(hole);
         is_orig.push(false);
     }
-
-    crate::limits::EvalLimits::check_output_budget(
-        "offset_curve",
-        "distance",
-        out_positions.len(),
-        prim_kinds.len(),
-    )?;
 
     let pt_count = out_positions.len();
     let prim_count = prim_kinds.len();

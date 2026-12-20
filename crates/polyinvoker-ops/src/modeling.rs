@@ -469,8 +469,32 @@ pub fn eval_merge_with_params(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if let Some(attr_name) = source_attr
+        && matches!(attr_name, "P" | "N" | "uv" | "uv2" | "Cd")
+    {
+        return Err(OpError::InvalidParam {
+            op: "merge",
+            param: "source_attrib",
+            reason: format!(
+                "source_attrib '{attr_name}' cannot overwrite reserved geometry attribute"
+            ),
+        });
+    }
     if inputs.is_empty() {
-        return Ok(Geometry::new());
+        let mut empty = Geometry::new();
+        if let Some(attr_name) = source_attr {
+            empty.insert_attrib(
+                AttributeDomain::Primitive,
+                attr_name.to_string(),
+                AttributeColumn::from_i32(Vec::new()),
+            )?;
+            empty.insert_attrib(
+                AttributeDomain::Point,
+                attr_name.to_string(),
+                AttributeColumn::from_i32(Vec::new()),
+            )?;
+        }
+        return Ok(empty);
     }
     if inputs.len() == 1 {
         let mut out = inputs[0].clone();
@@ -555,9 +579,9 @@ pub fn eval_merge_with_params(
             prim_offsets: Arc::new(prim_offsets),
             prim_kinds: Arc::new(prim_kinds),
         },
-        point_attribs: merge_domain_attribs(inputs, AttributeDomain::Point)?,
-        vertex_attribs: merge_domain_attribs(inputs, AttributeDomain::Vertex)?,
-        prim_attribs: merge_domain_attribs(inputs, AttributeDomain::Primitive)?,
+        point_attribs: merge_domain_attribs(inputs, AttributeDomain::Point, source_attr)?,
+        vertex_attribs: merge_domain_attribs(inputs, AttributeDomain::Vertex, None)?,
+        prim_attribs: merge_domain_attribs(inputs, AttributeDomain::Primitive, source_attr)?,
         detail_attribs: merge_detail_attribs(inputs),
         groups: merge_groups(inputs)?,
         prototypes: merged_prototypes,
@@ -597,10 +621,14 @@ pub fn eval_merge_with_params(
 fn merge_domain_attribs(
     inputs: &[&Geometry],
     domain: AttributeDomain,
+    skip_attr: Option<&str>,
 ) -> Result<BTreeMap<String, AttributeColumn>, OpError> {
     let mut schema: BTreeMap<String, AttributeType> = BTreeMap::new();
     for g in inputs {
         for (name, col) in g.attribs(domain) {
+            if skip_attr == Some(name.as_str()) {
+                continue;
+            }
             let dt = col.data_type();
             if let Some(&existing) = schema.get(name) {
                 if existing != dt {

@@ -1030,7 +1030,7 @@ pub fn eval_import_obj(params: &ImportObjParams) -> Result<Geometry, OpError> {
     } else if params.auto_weld {
         polyinvoker_io::import_obj_file_auto_weld(&params.path)?
     } else {
-        polyinvoker_io::import_obj_file(&params.path)?
+        polyinvoker_io::import_obj_file_with_weld(&params.path, 0.0)?
     };
     crate::limits::EvalLimits::check_output_budget(
         "import_obj",

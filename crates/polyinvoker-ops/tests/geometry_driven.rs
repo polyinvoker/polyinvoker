@@ -387,7 +387,7 @@ fn offset_curve_handles_trapezoid_hexagon_l_notch_tilted_and_2d_clipping() {
     let inset_l = eval_offset_curve(
         &[&tilted_l],
         &OffsetCurveParams {
-            distance: -0.04,
+            distance: Some(-0.04),
             join_type: OffsetJoinType::Miter,
             ..Default::default()
         },
@@ -447,7 +447,7 @@ fn offset_curve_handles_trapezoid_hexagon_l_notch_tilted_and_2d_clipping() {
     let clipped = eval_offset_curve(
         &[&louver_bar, &l_poly],
         &OffsetCurveParams {
-            distance: 0.0,
+            distance: Some(0.0),
             mode: OffsetCurveMode::Intersect,
             ..Default::default()
         },
@@ -467,11 +467,439 @@ fn offset_curve_handles_trapezoid_hexagon_l_notch_tilted_and_2d_clipping() {
     let collapsed = eval_offset_curve(
         &[&l_poly],
         &OffsetCurveParams {
-            distance: -5.0,
+            distance: Some(-5.0),
             allow_empty: true,
             ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(collapsed.prim_count(), 0);
+}
+
+#[test]
+fn batch2_adversarial_geometry_regressions() {
+    use polyinvoker_geo::{AttributeColumn, ElementGroup, Geometry, Topology};
+    use polyinvoker_ops::{
+        AttribExprParams, BevelParams, BoxParams, CylinderParams, MergeParams, UvProjectMode,
+        UvProjectParams, eval_attrib_expr, eval_bevel, eval_box, eval_cylinder, eval_merge,
+        eval_param_expr, eval_uv_project,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // P1-A1: vertical XY-plane closed loop carrying misleading `@N = Vec3::Y` must NOT flatten to empty
+    let mut xy_loop = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    xy_loop
+        .insert_attrib(
+            AttributeDomain::Primitive,
+            "N",
+            AttributeColumn::from_vec3(vec![Vec3::Y]),
+        )
+        .unwrap();
+    let xy_inset = eval_offset_curve(
+        &[&xy_loop],
+        &OffsetCurveParams {
+            distance: Some(-0.1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        xy_inset.prim_count(),
+        1,
+        "vertical XY loop must not flatten"
+    );
+    let xy_b = xy_inset.compute_bounds().unwrap();
+    assert!((xy_b.size()[0] - 0.8).abs() < 1e-3);
+    assert!((xy_b.size()[1] - 0.8).abs() < 1e-3);
+
+    // P1-A2: CW outer + CCW inner hole must survive offset_curve with both outer and hole preserved
+    let cw_outer = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-1.0, 0.0, -1.0],
+            [-1.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [1.0, 0.0, -1.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let ccw_hole = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-0.4, 0.0, -0.4],
+            [0.4, 0.0, -0.4],
+            [0.4, 0.0, 0.4],
+            [-0.4, 0.0, 0.4],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let ring_geo = eval_merge(&[&cw_outer, &ccw_hole]).unwrap();
+    let ring_off = eval_offset_curve(
+        &[&ring_geo],
+        &OffsetCurveParams {
+            distance: Some(-0.05),
+            plane_normal: Some([0.0, 1.0, 0.0]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ring_off.prim_count(),
+        2,
+        "CW outer + CCW hole must retain both outer and hole rings"
+    );
+
+    // P1-A2b: two cylinders sliced via Section -> offset_curve must retain BOTH loops
+    let c1 = eval_cylinder(&CylinderParams {
+        radius: 0.3,
+        height: 1.0,
+        segments: 16,
+        center: [-0.6, 0.5, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    let c2 = eval_cylinder(&CylinderParams {
+        radius: 0.3,
+        height: 1.0,
+        segments: 16,
+        center: [0.6, 0.5, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    let both_cyls = eval_merge(&[&c1, &c2]).unwrap();
+    let sec = eval_extract_curves(
+        &both_cyls,
+        &ExtractCurvesParams {
+            mode: ExtractCurvesMode::Section,
+            plane_origin: [0.0, 0.5, 0.0],
+            plane_normal: [0.0, 1.0, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sec.prim_count(), 2);
+    let sec_off = eval_offset_curve(
+        &[&sec],
+        &OffsetCurveParams {
+            distance: Some(-0.05),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        sec_off.prim_count(),
+        2,
+        "Section -> offset_curve must keep both disconnected loops"
+    );
+
+    // P1-A3: offset_curve boolean mode with default `distance: None` must NOT apply -0.05 inset
+    let thin_bar = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-0.5, 0.0, -0.03],
+            [0.5, 0.0, -0.03],
+            [0.5, 0.0, 0.03],
+            [-0.5, 0.0, 0.03],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let clip_box = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-0.25, 0.0, -0.5],
+            [0.25, 0.0, -0.5],
+            [0.25, 0.0, 0.5],
+            [-0.25, 0.0, 0.5],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let bool_default = eval_offset_curve(
+        &[&thin_bar, &clip_box],
+        &OffsetCurveParams {
+            mode: OffsetCurveMode::Intersect,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bool_default.prim_count(), 1);
+    let bb = bool_default.compute_bounds().unwrap();
+    assert!((bb.size()[0] - 0.50).abs() < 1e-3);
+    assert!((bb.size()[2] - 0.06).abs() < 1e-3);
+
+    // P1-A4: libm-deterministic Round join works for both outset and inset
+    let round_out = eval_offset_curve(
+        &[&clip_box],
+        &OffsetCurveParams {
+            distance: Some(0.08),
+            join_type: OffsetJoinType::Round,
+            arc_segments: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(round_out.prim_count(), 1);
+    assert!(round_out.point_count() > 16);
+    let rb = round_out.compute_bounds().unwrap();
+    assert!((rb.size()[0] - 0.66).abs() < 5e-3);
+
+    // P1-A5: surface_sample with empty target_group on a polygon mesh must produce 0 hits
+    let mut target_mesh = eval_box(&BoxParams::default()).unwrap();
+    target_mesh
+        .insert_group(
+            "empty_pad",
+            AttributeDomain::Primitive,
+            vec![false; target_mesh.prim_count()],
+        )
+        .unwrap();
+    let probe = Geometry::with_points(vec![Vec3::new(0.0, 0.6, 0.0)]);
+    let sampled = eval_surface_sample(
+        &probe,
+        &target_mesh,
+        &SurfaceSampleParams {
+            target_group: Some("empty_pad".to_string()),
+            hit_group: Some("hit".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!sampled.get_group("hit").unwrap().contains(0));
+
+    // P1-A6: smooth 400-segment 180-degree arc must NOT collapse to 2-point chord
+    let n_arc = 400usize;
+    let mut arc_pts = Vec::with_capacity(n_arc + 1);
+    for i in 0..=n_arc {
+        let ang = std::f32::consts::PI * (i as f32) / (n_arc as f32);
+        arc_pts.push(Vec3::new(libm::cosf(ang), 0.0, libm::sinf(ang)));
+    }
+    // Build a thin open strip along the arc and extract Boundary
+    let mut strip_pos = Vec::with_capacity((n_arc + 1) * 2);
+    for &p in &arc_pts {
+        strip_pos.push(p);
+        strip_pos.push(p + Vec3::new(0.0, 0.1, 0.0));
+    }
+    let mut strip_polys = Vec::with_capacity(n_arc);
+    for i in 0..n_arc {
+        let a = (i * 2) as u32;
+        let b = (i * 2 + 2) as u32;
+        let c = (i * 2 + 3) as u32;
+        let d = (i * 2 + 1) as u32;
+        strip_polys.push(vec![a, b, c, d]);
+    }
+    let strip = Geometry::from_points_and_polygons(strip_pos, &strip_polys).unwrap();
+    let arc_curves = eval_extract_curves(&strip, &ExtractCurvesParams::default()).unwrap();
+    assert!(
+        arc_curves.point_count() > 50,
+        "400-seg smooth 180-deg arc must not collapse to a chord (got {} pts)",
+        arc_curves.point_count()
+    );
+
+    // P1-A8: orient_frame with use_parallel_transport=false & up_axis=[1,0,0] along +X must stay orthonormal
+    let x_line = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        closed: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let f_x = eval_orient_frame(
+        &x_line,
+        &OrientFrameParams {
+            up_axis: [1.0, 0.0, 0.0],
+            use_parallel_transport: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fn_col = f_x
+        .get_attrib(AttributeDomain::Point, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    let fb_col = f_x
+        .get_attrib(AttributeDomain::Point, "bitangent")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for i in 0..3 {
+        assert!((fn_col[i].length() - 1.0).abs() < 1e-4);
+        assert!((fb_col[i].length() - 1.0).abs() < 1e-4);
+    }
+
+    // P1-A8 duplicate points: vertical polyline with duplicate point must have 0 fake corners
+    let dup_poly = Geometry::from_raw(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+        ],
+        Topology {
+            vertex_to_point: Arc::new(vec![0, 1, 2, 3]),
+            prim_offsets: Arc::new(vec![0, 4]),
+            prim_kinds: Arc::new(vec![PrimKind::Polyline { closed: false }]),
+        },
+    )
+    .unwrap();
+    let f_dup = eval_orient_frame(&dup_poly, &OrientFrameParams::default()).unwrap();
+    assert_eq!(
+        f_dup
+            .get_group("curve_corners")
+            .unwrap()
+            .mask
+            .iter()
+            .filter(|&&v| v)
+            .count(),
+        0
+    );
+
+    // P1-A9: uv_project(Triplanar) on beveled box has zero degenerate/negative UV faces (including -Z 45 deg bevels)
+    let b = eval_box(&BoxParams::default()).unwrap();
+    let bev = eval_bevel(
+        &b,
+        &BevelParams {
+            width: 0.1,
+            segments: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let uvd = eval_uv_project(
+        &bev,
+        &UvProjectParams {
+            mode: UvProjectMode::Triplanar,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let uv_col = uvd
+        .get_attrib(AttributeDomain::Vertex, "uv")
+        .unwrap()
+        .as_vec2()
+        .unwrap();
+    for p in 0..uvd.prim_count() {
+        let r = uvd.topology.prim_vertex_range(p);
+        let vs: Vec<_> = r.map(|vi| uv_col[vi]).collect();
+        let mut area2 = 0.0f32;
+        for i in 0..vs.len() {
+            let a = vs[i];
+            let b2 = vs[(i + 1) % vs.len()];
+            area2 += a.x * b2.y - b2.x * a.y;
+        }
+        assert!(
+            area2 > 1e-6,
+            "Triplanar UV face {p} collapsed or flipped: area2={area2}"
+        );
+    }
+
+    // P1-A10 & P3-20: dynamic in_group(g), detail() staged write, and $eval rejecting in_group
+    let mut b_grp = eval_box(&BoxParams::default()).unwrap();
+    let mut last_face = vec![false; b_grp.prim_count()];
+    *last_face.last_mut().unwrap() = true;
+    b_grp.groups.insert(
+        "bottom_last".to_string(),
+        ElementGroup::new(AttributeDomain::Primitive, last_face),
+    );
+    let dyn_out = eval_attrib_expr(
+        &b_grp,
+        &AttribExprParams {
+            domain: AttributeDomain::Point,
+            name: Some("hit".to_string()),
+            expr: "let g = \"bottom_last\"; in_group(g)".to_string(),
+            group: None,
+        },
+    )
+    .unwrap();
+    let hit_vals = dyn_out
+        .get_attrib(AttributeDomain::Point, "hit")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert_eq!(hit_vals.iter().filter(|&&v| v > 0.5).count(), 4);
+
+    let det_out = eval_attrib_expr(
+        &b_grp,
+        &AttribExprParams {
+            domain: AttributeDomain::Detail,
+            name: None,
+            expr: "@x = 5.0; @y = detail(\"x\");".to_string(),
+            group: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        det_out
+            .get_attrib(AttributeDomain::Detail, "y")
+            .unwrap()
+            .as_f32()
+            .unwrap()[0],
+        5.0
+    );
+    assert!(eval_param_expr("in_group(\"bottom_last\")", &BTreeMap::new()).is_err());
+
+    // P2-15: bevel(inherit_groups_on_bevel = true) inherits bevel strips even for highest-indexed face
+    let bev_inh = eval_bevel(
+        &b_grp,
+        &BevelParams {
+            width: 0.08,
+            segments: 1,
+            inherit_groups_on_bevel: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inh_cnt = bev_inh
+        .get_group("bottom_last")
+        .unwrap()
+        .mask
+        .iter()
+        .filter(|&&v| v)
+        .count();
+    assert!(
+        inh_cnt >= 5,
+        "highest-indexed face must inherit its 4 edge bevel strips (got {inh_cnt})"
+    );
+
+    // P2-17: merge.source_attrib must not fail on conflicting upstream types of the overwritten column
+    let mut b1 = eval_box(&BoxParams::default()).unwrap();
+    b1.insert_attrib(
+        AttributeDomain::Primitive,
+        "src_id",
+        AttributeColumn::from_strings(vec!["a".to_string(); b1.prim_count()]),
+    )
+    .unwrap();
+    let mut b2 = eval_box(&BoxParams::default()).unwrap();
+    b2.insert_attrib(
+        AttributeDomain::Primitive,
+        "src_id",
+        AttributeColumn::from_i32(vec![1; b2.prim_count()]),
+    )
+    .unwrap();
+    let merged = polyinvoker_ops::eval_merge_with_params(
+        &[&b1, &b2],
+        &MergeParams {
+            source_attrib: Some("src_id".to_string()),
+        },
+    )
+    .expect("merge.source_attrib must skip conflicting upstream types before overwriting");
+    assert_eq!(merged.prim_count(), 12);
 }

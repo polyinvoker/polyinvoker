@@ -688,7 +688,8 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
     // Build output polygons & track provenance + `bevel_faces` group
     let mut out_polys: Vec<Vec<u32>> = Vec::with_capacity(num_faces * 2);
     let mut is_bevel: Vec<bool> = Vec::new();
-    let mut prim_src: Vec<usize> = Vec::new(); // maps to index in `orig_prim_indices`
+    let mut prim_src: Vec<usize> = Vec::new(); // primary source face index in `orig_prim_indices`
+    let mut prim_incident_srcs: Vec<Vec<usize>> = Vec::new(); // all incident source faces for order-independent group inheritance
 
     // 1. Original shrunk faces (keeping exact vertex ordering & provenance!)
     for (f_idx, poly) in polys.iter().enumerate() {
@@ -712,6 +713,7 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
             out_polys.push(loop_pts);
             is_bevel.push(false);
             prim_src.push(f_idx);
+            prim_incident_srcs.push(vec![f_idx]);
         }
     }
 
@@ -842,6 +844,7 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
                 out_polys.push(clean);
                 is_bevel.push(true);
                 prim_src.push(fa);
+                prim_incident_srcs.push(vec![fa, fb]);
             }
         }
     }
@@ -893,10 +896,19 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
         else {
             continue;
         };
+        let mut corner_srcs: Vec<usize> = Vec::new();
+        for (run, _) in &cdata.slots {
+            for &f in run {
+                if !corner_srcs.contains(&f) {
+                    corner_srcs.push(f);
+                }
+            }
+        }
         if segs <= 1 {
             out_polys.push(ring_loop);
             is_bevel.push(true);
             prim_src.push(src_face);
+            prim_incident_srcs.push(corner_srcs);
         } else {
             // Smooth spherical/Bezier apex fan connecting cleanly to all perimeter arc vertices
             let push = if profile >= 0.25 {
@@ -920,6 +932,7 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
                     out_polys.push(vec![c_idx, a, b]);
                     is_bevel.push(true);
                     prim_src.push(src_face);
+                    prim_incident_srcs.push(corner_srcs.clone());
                 }
             }
         }
@@ -1003,11 +1016,17 @@ pub fn eval_bevel(input: &Geometry, params: &BevelParams) -> Result<Geometry, Op
                 out_geo.insert_group(gname.clone(), AttributeDomain::Point, mask)?;
             }
             AttributeDomain::Primitive => {
-                let mask: Vec<bool> = gather_orig
+                let mask: Vec<bool> = prim_incident_srcs
                     .iter()
                     .enumerate()
-                    .map(|(i, &orig_p)| {
-                        (!is_bevel[i] || params.inherit_groups_on_bevel) && grp.contains(orig_p)
+                    .map(|(i, srcs)| {
+                        if !is_bevel[i] {
+                            grp.contains(orig_prim_indices[prim_src[i]])
+                        } else if params.inherit_groups_on_bevel {
+                            srcs.iter().any(|&lf| grp.contains(orig_prim_indices[lf]))
+                        } else {
+                            false
+                        }
                     })
                     .collect();
                 out_geo.insert_group(gname.clone(), AttributeDomain::Primitive, mask)?;
@@ -1313,10 +1332,14 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
         let sx = fn_v.x.signum();
         let sy = fn_v.y.signum();
         let sz = fn_v.z.signum();
-        let tri_wx = ax.powi(4);
-        let tri_wy = ay.powi(4);
-        let tri_wz = az.powi(4);
-        let tri_wsum = (tri_wx + tri_wy + tri_wz).max(1e-6);
+        // Orthonormal per-face tangent basis (`u × v = +fn_v`) guarantees non-canceling,
+        // positive-winding, isometric UV projection across arbitrary 45° bevels/slopes.
+        let (tri_u, tri_v) = if matches!(params.mode, UvProjectMode::Triplanar) {
+            let (u_raw, _, v_raw) = crate::geometry_driven::canonical_plane_basis(fn_v);
+            (u_raw, -v_raw)
+        } else {
+            (Vec3::X, Vec3::Z)
+        };
 
         for v in range {
             let p = positions[input.topology.vertex_to_point[v] as usize];
@@ -1331,12 +1354,7 @@ pub fn eval_uv_project(input: &Geometry, params: &UvProjectParams) -> Result<Geo
                         Vec2::new(p.x * sz, p.y)
                     }
                 }
-                UvProjectMode::Triplanar => {
-                    let ux = Vec2::new(-p.z * sx, p.y);
-                    let uy = Vec2::new(p.x, -p.z * sy);
-                    let uz = Vec2::new(p.x * sz, p.y);
-                    (ux * tri_wx + uy * tri_wy + uz * tri_wz) / tri_wsum
-                }
+                UvProjectMode::Triplanar => Vec2::new(p.dot(tri_u), p.dot(tri_v)),
                 UvProjectMode::Cylindrical | UvProjectMode::Spherical => unreachable!(),
             };
             out_uv[v] = uv * params.scale + offset;

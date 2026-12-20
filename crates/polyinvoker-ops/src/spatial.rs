@@ -118,23 +118,189 @@ fn build_surface_trimesh(
 }
 
 fn barycentric_coords(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f32; 3] {
-    let v0 = b - a;
-    let v1 = c - a;
-    let v2 = p - a;
+    let v0 = glam::DVec3::new(
+        f64::from(b.x) - f64::from(a.x),
+        f64::from(b.y) - f64::from(a.y),
+        f64::from(b.z) - f64::from(a.z),
+    );
+    let v1 = glam::DVec3::new(
+        f64::from(c.x) - f64::from(a.x),
+        f64::from(c.y) - f64::from(a.y),
+        f64::from(c.z) - f64::from(a.z),
+    );
+    let v2 = glam::DVec3::new(
+        f64::from(p.x) - f64::from(a.x),
+        f64::from(p.y) - f64::from(a.y),
+        f64::from(p.z) - f64::from(a.z),
+    );
     let d00 = v0.dot(v0);
     let d01 = v0.dot(v1);
     let d11 = v1.dot(v1);
     let d20 = v2.dot(v0);
     let d21 = v2.dot(v1);
     let denom = d00 * d11 - d01 * d01;
-    if denom.abs() <= 1e-14 {
+    if !denom.is_finite() || denom.abs() <= 1e-26 {
         return [1.0, 0.0, 0.0];
     }
     let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
     let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
     let u = (1.0 - v - w).max(0.0);
     let sum = u + v + w;
-    [u / sum, v / sum, w / sum]
+    if sum <= 0.0 || !sum.is_finite() {
+        [1.0, 0.0, 0.0]
+    } else {
+        [(u / sum) as f32, (v / sum) as f32, (w / sum) as f32]
+    }
+}
+
+/// Lightweight deterministic binary AABB-BVH for O(N log M) nearest-segment & nearest-point queries.
+struct SimpleBvhNode {
+    min: Vec3,
+    max: Vec3,
+    left: u32,  // when `count > 0`, start offset in `indices`
+    right: u32, // unused for leaves
+    count: u32, // > 0 => leaf
+}
+
+struct SimpleBvh {
+    nodes: Vec<SimpleBvhNode>,
+    indices: Vec<usize>,
+}
+
+impl SimpleBvh {
+    fn build(items: &[(usize, Vec3, Vec3)]) -> Self {
+        if items.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                indices: Vec::new(),
+            };
+        }
+        let mut entries: Vec<(usize, Vec3, Vec3, Vec3)> = items
+            .iter()
+            .map(|&(id, mn, mx)| (id, mn, mx, (mn + mx) * 0.5))
+            .collect();
+        let mut nodes = Vec::with_capacity(entries.len() * 2);
+        let mut indices = Vec::with_capacity(entries.len());
+        Self::build_rec(&mut entries, &mut nodes, &mut indices, 0);
+        Self { nodes, indices }
+    }
+
+    fn build_rec(
+        slice: &mut [(usize, Vec3, Vec3, Vec3)],
+        nodes: &mut Vec<SimpleBvhNode>,
+        indices: &mut Vec<usize>,
+        depth: usize,
+    ) -> u32 {
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        for &(_, lo, hi, _) in slice.iter() {
+            mn = mn.min(lo);
+            mx = mx.max(hi);
+        }
+        let node_idx = nodes.len() as u32;
+        if slice.len() <= 8 || depth >= 28 {
+            let start = indices.len() as u32;
+            for &(id, _, _, _) in slice.iter() {
+                indices.push(id);
+            }
+            nodes.push(SimpleBvhNode {
+                min: mn,
+                max: mx,
+                left: start,
+                right: 0,
+                count: slice.len() as u32,
+            });
+            return node_idx;
+        }
+        let ext = mx - mn;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| {
+            let ca = a.3.to_array()[axis];
+            let cb = b.3.to_array()[axis];
+            ca.total_cmp(&cb).then_with(|| a.0.cmp(&b.0))
+        });
+        nodes.push(SimpleBvhNode {
+            min: mn,
+            max: mx,
+            left: 0,
+            right: 0,
+            count: 0,
+        });
+        let (l_slice, r_slice) = slice.split_at_mut(mid);
+        let l_idx = Self::build_rec(l_slice, nodes, indices, depth + 1);
+        let r_idx = Self::build_rec(r_slice, nodes, indices, depth + 1);
+        nodes[node_idx as usize].left = l_idx;
+        nodes[node_idx as usize].right = r_idx;
+        node_idx
+    }
+
+    #[inline]
+    fn aabb_dist_sq(p: Vec3, mn: Vec3, mx: Vec3) -> f32 {
+        let clamped = p.clamp(mn, mx);
+        p.distance_squared(clamped)
+    }
+
+    fn query_nearest<F>(&self, q: Vec3, best_d2: &mut f32, mut visit: F)
+    where
+        F: FnMut(usize, &mut f32),
+    {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        if Self::aabb_dist_sq(q, self.nodes[0].min, self.nodes[0].max) <= *best_d2 {
+            stack[sp] = 0;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp] as usize;
+            let node = &self.nodes[ni];
+            if Self::aabb_dist_sq(q, node.min, node.max) > *best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left as usize;
+                let end = start + node.count as usize;
+                for &id in &self.indices[start..end] {
+                    visit(id, best_d2);
+                }
+            } else {
+                let l = node.left as usize;
+                let r = node.right as usize;
+                let dl = Self::aabb_dist_sq(q, self.nodes[l].min, self.nodes[l].max);
+                let dr = Self::aabb_dist_sq(q, self.nodes[r].min, self.nodes[r].max);
+                // Visit closer child first to tighten `best_d2` rapidly.
+                if dl <= dr {
+                    if dr <= *best_d2 && sp < stack.len() {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
+                    if dl <= *best_d2 && sp < stack.len() {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= *best_d2 && sp < stack.len() {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
+                    if dr <= *best_d2 && sp < stack.len() {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -990,7 +1156,7 @@ pub fn eval_ray_project(
     let positions = out.positions_mut();
 
     for (idx, p) in positions.iter_mut().enumerate() {
-        if pt_mask.as_ref().is_some_and(|m| !m[idx]) {
+        if pt_mask.as_ref().is_some_and(|m| !m[idx]) || !p.is_finite() {
             continue;
         }
         let dir = if let Some(ns) = &src_normals {
@@ -2995,7 +3161,10 @@ fn apply_transferred_attribs_and_groups(
         let Some(tgrp) = target.get_group(gname) else {
             continue;
         };
-        let mut mask = vec![false; elem_count];
+        let mut mask = match out.get_group(gname) {
+            Some(existing) if existing.domain == domain => existing.mask.as_ref().clone(),
+            _ => vec![false; elem_count],
+        };
         for (i, hit_opt) in hits.iter().enumerate() {
             let Some(h) = hit_opt else { continue };
             match tgrp.domain {
@@ -3073,29 +3242,29 @@ pub fn eval_surface_sample(
         None => None,
     };
 
-    let target_prim_filter: Option<Vec<bool>> = match &params.target_group {
-        Some(tg) => {
-            let grp = target
-                .get_group(tg)
-                .ok_or_else(|| OpError::group_not_found(target, tg))?;
-            if grp.domain == AttributeDomain::Primitive {
-                Some(grp.mask.as_ref().clone())
-            } else {
+    let (target_prim_filter, target_pt_filter): (Option<Vec<bool>>, Option<Vec<bool>>) =
+        match &params.target_group {
+            Some(tg) => {
+                let grp = target
+                    .get_group(tg)
+                    .ok_or_else(|| OpError::group_not_found(target, tg))?;
                 let pt_mask = target
                     .resolve_point_mask(tg)
                     .ok_or_else(|| OpError::group_not_found(target, tg))?;
-                Some(
+                let prim_mask = if grp.domain == AttributeDomain::Primitive {
+                    grp.mask.as_ref().clone()
+                } else {
                     (0..target.prim_count())
                         .map(|p| {
                             let pts = target.topology.prim_points(p);
                             !pts.is_empty() && pts.iter().all(|&pt| pt_mask[pt as usize])
                         })
-                        .collect(),
-                )
+                        .collect()
+                };
+                (Some(prim_mask), Some(pt_mask))
             }
-        }
-        None => None,
-    };
+            None => (None, None),
+        };
 
     // Build target surface query (polygon TriMesh BVH preferred, else polyline segments, else point cloud).
     let target_pos = target.positions();
@@ -3109,7 +3278,8 @@ pub fn eval_surface_sample(
         .get_attrib(AttributeDomain::Point, "N")
         .and_then(AttributeColumn::as_vec3);
 
-    // Fallback segments & points for polyline / point-cloud targets
+    // Fallback segments & points for polyline / point-cloud targets.
+    // Never fall back to unfiltered mesh vertices when `target_group` filtered out all mesh primitives!
     let mut fallback_segs: Vec<(usize, usize, usize)> = Vec::new();
     let mut fallback_pts: Vec<usize> = Vec::new();
     if trimesh_opt.is_none() {
@@ -3133,12 +3303,20 @@ pub fn eval_surface_sample(
                 }
             }
         }
-        if fallback_segs.is_empty() {
-            fallback_pts = (0..target.point_count()).collect();
+        if fallback_segs.is_empty() && target.prim_count() == 0 {
+            fallback_pts = (0..target.point_count())
+                .filter(|&pi| {
+                    target_pos[pi].is_finite() && target_pt_filter.as_ref().is_none_or(|m| m[pi])
+                })
+                .collect();
         }
     }
 
-    if trimesh_opt.is_none() && fallback_segs.is_empty() && fallback_pts.is_empty() {
+    // If no `target_group` was supplied and target itself has zero sampleable elements, report an error.
+    // If a valid `target_group` selected 0 elements, treat all queries as clean misses (hit_group=false, dist=-1).
+    let empty_target_selection =
+        trimesh_opt.is_none() && fallback_segs.is_empty() && fallback_pts.is_empty();
+    if empty_target_selection && params.target_group.is_none() {
         return Err(OpError::InvalidParam {
             op: "surface_sample",
             param: "inputs",
@@ -3146,6 +3324,31 @@ pub fn eval_surface_sample(
                 .to_string(),
         });
     }
+
+    let seg_bvh = if trimesh_opt.is_none() && !fallback_segs.is_empty() {
+        let items: Vec<(usize, Vec3, Vec3)> = fallback_segs
+            .iter()
+            .enumerate()
+            .filter_map(|(si, &(ia, ib, _))| {
+                let a = target_pos[ia];
+                let b = target_pos[ib];
+                (a.is_finite() && b.is_finite()).then_some((si, a.min(b), a.max(b)))
+            })
+            .collect();
+        Some(SimpleBvh::build(&items))
+    } else {
+        None
+    };
+    let pt_bvh = if trimesh_opt.is_none() && fallback_segs.is_empty() && !fallback_pts.is_empty() {
+        let items: Vec<(usize, Vec3, Vec3)> = fallback_pts
+            .iter()
+            .copied()
+            .map(|pi| (pi, target_pos[pi], target_pos[pi]))
+            .collect();
+        Some(SimpleBvh::build(&items))
+    } else {
+        None
+    };
 
     let elem_count = source.domain_len(params.domain);
     let src_pos = source.positions();
@@ -3216,10 +3419,11 @@ pub fn eval_surface_sample(
                 tri_pts: Some([tm.pts[0] as usize, tm.pts[1] as usize, tm.pts[2] as usize]),
                 bary: w,
             })
-        } else if !fallback_segs.is_empty() {
+        } else if let Some(bvh) = &seg_bvh {
             let mut best_d2 = max_d * max_d;
             let mut best: Option<SampleHit> = None;
-            for &(ia, ib, pi) in &fallback_segs {
+            bvh.query_nearest(q, &mut best_d2, |si, cur_best_d2| {
+                let (ia, ib, pi) = fallback_segs[si];
                 let a = target_pos[ia];
                 let b = target_pos[ib];
                 let ab = b - a;
@@ -3231,8 +3435,8 @@ pub fn eval_surface_sample(
                 };
                 let cp = a + ab * t;
                 let d2 = q.distance_squared(cp);
-                if d2 <= best_d2 {
-                    best_d2 = d2;
+                if d2 <= *cur_best_d2 {
+                    *cur_best_d2 = d2;
                     let n = target_pt_normals
                         .map(|pns| (pns[ia] * (1.0 - t) + pns[ib] * t).normalize_or_zero())
                         .filter(|v| *v != Vec3::ZERO)
@@ -3246,16 +3450,16 @@ pub fn eval_surface_sample(
                         bary: [1.0 - t, t, 0.0],
                     });
                 }
-            }
+            });
             best
-        } else {
+        } else if let Some(bvh) = &pt_bvh {
             let mut best_d2 = max_d * max_d;
             let mut best: Option<SampleHit> = None;
-            for &pi in &fallback_pts {
+            bvh.query_nearest(q, &mut best_d2, |pi, cur_best_d2| {
                 let p = target_pos[pi];
                 let d2 = q.distance_squared(p);
-                if d2 <= best_d2 {
-                    best_d2 = d2;
+                if d2 <= *cur_best_d2 {
+                    *cur_best_d2 = d2;
                     let n = target_pt_normals
                         .and_then(|pns| pns.get(pi).copied())
                         .filter(|v| *v != Vec3::ZERO)
@@ -3269,8 +3473,10 @@ pub fn eval_surface_sample(
                         bary: [1.0, 0.0, 0.0],
                     });
                 }
-            }
+            });
             best
+        } else {
+            None
         }
     };
 
