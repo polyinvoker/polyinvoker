@@ -30,7 +30,7 @@ polyi kit verify examples/kits/industrial_vent_panel.toml --extremes --random 10
 直接针对任意套件启动锁定本地回环地址的 WebGL2 预览工作室，拖动由 `[params]` 自动生成的参数滑块，并一键下载 `.glb` 或 `.usda`：
 
 ```bash
-# 无需克隆仓库，直接启动内置示例（fractured_pillar、smart_mask_shrine、rope_bridge、stone_archway、stylized_tree）
+# 无需克隆仓库，直接启动内置示例（fractured_pillar、smart_mask_shrine、rope_bridge、stone_archway、stylized_tree、clay_chronometer）
 polyi serve --demo --open
 # 或打开任意本地套件文件
 polyi serve examples/kits/staircase.toml --open
@@ -42,7 +42,7 @@ polyi serve examples/kits/staircase.toml --open
 
 ```bash
 # 检视拓扑健康度遥测信息，并采样前 8 行属性电子表格数据
-polyi inspect examples/kits/stone_archway.toml -p opening_width=2.4 --sample 8
+polyi inspect examples/kits/stone_archway.toml -p opening_width=2.0 --sample 8
 
 # 渲染自定义 1024x1024 四视图 PNG 检视板（支持 material、cd-rgb、cd-a 或 normal 着色模式）
 polyi render examples/kits/wooden_crate.toml --out out/crate_norm.png --color-mode normal --size 1024

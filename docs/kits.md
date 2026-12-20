@@ -30,7 +30,7 @@ polyi kit verify examples/kits/industrial_vent_panel.toml --extremes --random 10
 Launch the loopback-locked local WebGL2 preview studio directly on any kit to drag sliders generated automatically from `[params]` and download `.glb` or `.usda`:
 
 ```bash
-# Built-in zero-clone demo (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree)
+# Built-in zero-clone demo (fractured_pillar, smart_mask_shrine, rope_bridge, stone_archway, stylized_tree, clay_chronometer)
 polyi serve --demo --open
 # Or open any local kit file
 polyi serve examples/kits/staircase.toml --open
@@ -42,7 +42,7 @@ By default `polyi serve` uses an embedded offline WebGL2 viewport (`--renderer o
 
 ```bash
 # Inspect telemetry and sample the first 8 attribute rows
-polyi inspect examples/kits/stone_archway.toml -p opening_width=2.4 --sample 8
+polyi inspect examples/kits/stone_archway.toml -p opening_width=2.0 --sample 8
 
 # Render a custom 1024x1024 4-view PNG sheet (material, cd-rgb, cd-a, or normal shading)
 polyi render examples/kits/wooden_crate.toml --out out/crate_norm.png --color-mode normal --size 1024

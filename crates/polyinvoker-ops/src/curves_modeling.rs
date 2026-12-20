@@ -1538,6 +1538,10 @@ pub fn eval_extrude_with_holes(
 
     let mut hole_rings: Vec<Vec<u32>> = Vec::new();
     for hole_geo in &inputs[1..] {
+        if hole_geo.point_count() == 0 && hole_geo.prim_count() == 0 {
+            // Collapsed inset/boolean hole yields an empty geometry -> extrude solid blank plate.
+            continue;
+        }
         let loops = extract_closed_polyline_loops(hole_geo);
         if loops.is_empty() {
             return Err(OpError::InvalidParam {

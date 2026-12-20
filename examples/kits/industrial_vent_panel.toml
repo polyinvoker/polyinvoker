@@ -345,7 +345,7 @@ use_parallel_transport = false
 
 [subgraphs.vent_panel_from_curve.nodes.bolt_proto]
 op = "cylinder"
-radius = "$bolt_radius"
+radius = "$eval(min(bolt_radius, max(0.0025, (frame_width - 2.0 * bevel_width) * 0.44)))"
 height = 0.006
 segments = 6
 center = [0.0, 0.003, 0.0]

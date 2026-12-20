@@ -129,10 +129,10 @@ trunk_height = "$trunk_height"
 curl_amplitude = 0.30
 curl_frequency = 0.45
 attractor_weight_attrib = "weight"
-influence_radius = 3.0
+influence_radius = "$eval(max(3.0, crown_height - trunk_height + 1.4))"
 kill_distance = 0.45
 step_size = 0.22
-iterations = 46
+iterations = "$eval(int(max(46.0, (crown_height + crown_radius - trunk_height) / 0.095)))"
 inertia = 0.5
 tropism = [0.0, 0.12, 0.0]
 gnarl_amplitude = 0.10
@@ -261,7 +261,7 @@ expr = "ao = clamp(1.0 - 0.70 * @ao, 0.25, 1.0); sky = clamp(1.0 - @sky_occlusio
 [nodes.textured]
 op = "uv_project"
 inputs = ["tree_colored"]
-mode = "box"
+mode = "triplanar"
 scale = 1.0
 
 [output]
@@ -271,4 +271,5 @@ assertions = [
     "bbox.max.y > ${crown_height}",
     "has_nan == false",
     "degenerate_faces == 0",
+    "floating_components == 0",
 ]

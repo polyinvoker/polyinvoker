@@ -84,7 +84,7 @@ Subgraphs enable modular parameterized kits and utility channels without touchin
 - Each subgraph defines optional `input_ports = ["geo", ...]` (referenced inside internal node `inputs` as `"$geo"`, positional `"$0"`, or default `"$in"` for port `0`), optional `[params]` / `params = { ... }` defaults overridden by caller `args = { ... }`, internal `nodes`, and `output = { target = "<node>" }` (or `[output]` with `target = "<node>"`).
 - Inline subgraphs live under `[subgraphs.<name>]` and are invoked with `op = "subgraph"`, `subgraph = "<name>"`, `inputs = [...]`, `args = { ... }`.
 - External `.toml`/`.json` subgraphs are invoked with `op = "subgraph"`, `path = "relative/module.toml"`, `inputs = [...]`, `args = { ... }`.
-- Inside `polyinvoker mcp --root <DIR>`, all external `subgraph.path` and `import_glb.path` references are canonicalized and confined inside `<DIR>`.
+- Inside `polyinvoker mcp --root <DIR>`, all external `subgraph.path`, `for_each.path`, `import_glb.path`, and `import_obj.path` references are canonicalized and confined inside `<DIR>`.
 - Expansion is capped at `20,000` expanded nodes cleanly to prevent recursive expansion DoS.
 
 ### 4. `[output]` & Verification Assertions
@@ -113,8 +113,8 @@ detect_intersections = true # optional BVH inter-component penetration check
 
 `polyinvoker-io` stays strictly engine-agnostic while preserving explicit structural, shading, and custom metadata across `.glb` / `.gltf` and `.usda`:
 
-- `Point` `@P`, `@N`, `@Cd`, `@pscale`, `@orient`, `@marker` (exported as glTF empty nodes / OpenUSD `Xform` anchors).
+- `Point` `@P`, `@N`, `@Cd`, `@pscale`, `@orient`, `@marker` (exported as glTF empty nodes / OpenUSD `Xform` anchors), plus `orient_frame` curve attributes `@tangent`, `@bitangent`, `@turn_angle`, `@run_id`, `@run_length` and `surface_sample` `@closest_*`.
 - `Vertex` `@uv` (exported to glTF `TEXCOORD_0` and OpenUSD `texCoord2f[] primvars:st`), `@uv2` (exported to glTF `TEXCOORD_1` and OpenUSD `texCoord2f[] primvars:st1`, round-tripped cleanly via `import_glb` with seam splits preserved), `@N`.
-- `Primitive` `@material`, `@node_name`, `@piece_id`, `@uv_island`.
+- `Primitive` `@material`, `@node_name`, `@piece_id`, `@uv_island`, `segment_regions` (`@region_id`, `@region_area`, `@region_u_len`, `@region_v_len`, `@region_normal`, `@region_centroid`, `@region_orient`), and semantic inspection waivers `@allow_float` / `@allow_intersect`.
 - Physics colliders: `convex_decomposition` tags `@collider` and `@collider_part`, exported to glTF `node.extras` and OpenUSD `PhysicsCollisionAPI` + `PhysicsMeshCollisionAPI`.
 - Generic custom metadata: any Primitive attribute prefixed with `extra_`, `extras_`, `extra:`, or `extras:` passes through generically as `<key>` in glTF `node.extras` and `custom ... polyinvoker:<key>` in OpenUSD `.usda` (round-tripped cleanly via `import_glb`).

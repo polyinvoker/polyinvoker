@@ -2,7 +2,7 @@
 # Run with defaults:
 #   polyi eval examples/kits/stone_archway.toml --out out/archway.glb --render out/archway.png
 # Override opening width/height cleanly from CLI or MCP:
-#   polyi eval examples/kits/stone_archway.toml -p opening_width=2.2 -p opening_height=2.4 --out out/wide_arch.glb
+#   polyi eval examples/kits/stone_archway.toml -p opening_width=2.2 -p opening_height=2.1 --out out/wide_arch.glb
 
 [meta]
 name = "Stone Archway"
@@ -86,25 +86,37 @@ op = "transform"
 inputs = ["unit_wall"]
 scale = ["$wall_width", "$wall_height", "$wall_thickness"]
 
-# Cutout void = rectangular passage + semi-circular arch top
+# Cutout void = rectangular passage + semi-circular arch top (clamped to preserve pier & keystone margins)
 [nodes.rect_void]
 op = "transform"
 inputs = ["unit_wall"]
-scale = ["$opening_width", "$opening_height", 3.0]
+scale = [
+  "$eval(min(opening_width, wall_width - 0.50))",
+  "$eval(min(opening_height, wall_height - min(opening_width, wall_width - 0.50) * 0.5 - 0.35))",
+  "$eval(wall_thickness + 1.0)",
+]
 translate = [0.0, -0.05, 0.0]
 
 [nodes.arch_cyl_raw]
 op = "cylinder"
 radius = 0.5
-height = 3.0
+height = "$eval(wall_thickness + 1.0)"
 segments = 28
 
 [nodes.arch_void]
 op = "transform"
 inputs = ["arch_cyl_raw"]
 rotate_deg = [90.0, 0.0, 0.0]
-scale = ["$opening_width", 1.0, "$opening_width"]
-translate = [0.0, "$opening_height", 0.0]
+scale = [
+  "$eval(min(opening_width, wall_width - 0.50))",
+  1.0,
+  "$eval(min(opening_width, wall_width - 0.50))",
+]
+translate = [
+  0.0,
+  "$eval(min(opening_height, wall_height - min(opening_width, wall_width - 0.50) * 0.5 - 0.35))",
+  0.0,
+]
 
 [nodes.opening_void]
 op = "boolean"

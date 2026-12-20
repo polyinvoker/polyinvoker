@@ -160,6 +160,8 @@ class PolyInvoker:
         graph_or_path: Graph | str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         assertions: str | Sequence[Any] | None = None,
         out: str | Path | Sequence[str | Path] | None = None,
@@ -190,6 +192,10 @@ class PolyInvoker:
             src_arg = str(graph_or_path)
 
         cmd = ["eval", src_arg]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -243,6 +249,8 @@ class PolyInvoker:
         graph_or_path: Graph | str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         all_nodes: bool = False,
         find_regression: bool = False,
@@ -267,6 +275,10 @@ class PolyInvoker:
             src_arg = str(graph_or_path)
 
         cmd = ["inspect", src_arg]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -306,6 +318,8 @@ class PolyInvoker:
         after: NodeRef | str,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         auto_focus: str | Path | None = None,
         profile: str | None = None,
         level: str | None = None,
@@ -324,6 +338,10 @@ class PolyInvoker:
         before_name = before.name if isinstance(before, NodeRef) else str(before)
         after_name = after.name if isinstance(after, NodeRef) else str(after)
         cmd = ["diff", src_arg, "--before", before_name, "--after", after_name]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -415,6 +433,8 @@ class PolyInvoker:
         graph_or_path: Graph | str | Path | Sequence[str | Path],
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         strict: bool = False,
         blind_clay: bool = False,
@@ -446,6 +466,10 @@ class PolyInvoker:
                 raise ValueError("validate requires at least one graph, file, or directory path")
 
         cmd = ["validate"]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -488,6 +512,8 @@ class PolyInvoker:
         output_path: str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         color_mode: str | None = None,
         views: str | None = None,
@@ -506,6 +532,10 @@ class PolyInvoker:
             input_arg = str(graph_or_path)
 
         cmd = ["render", input_arg, f"--out={out_path}"]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -854,6 +884,9 @@ class McpClient:
         after: NodeRef | str,
         *,
         graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
+        auto_focus_path: str | Path | None = None,
         compact_report: bool = True,
         raise_on_error: bool = True,
         **kwargs: Any,
@@ -864,7 +897,20 @@ class McpClient:
             "after": after.name if isinstance(after, NodeRef) else str(after),
             "compact_report": compact_report,
         }
-        args.update({k: v for k, v in kwargs.items() if v is not None})
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dumps_graph_toml(graph)
+            else:
+                args["graph"] = str(graph)
+        if path is not None:
+            args["path"] = str(path)
+        if auto_focus_path is not None:
+            args["auto_focus_path"] = str(auto_focus_path)
+        for k, v in kwargs.items():
+            if v is not None:
+                args[k] = str(v) if isinstance(v, Path) else v
         return self.call_tool("compare_nodes", args, raise_on_error=raise_on_error)
 
     def find_first_regression(
@@ -872,8 +918,11 @@ class McpClient:
         node: NodeRef | str | None = None,
         *,
         graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
         watch_groups: Sequence[str] | None = None,
         strict: bool = False,
+        auto_focus_path: str | Path | None = None,
         compact_report: bool = True,
         raise_on_error: bool = True,
         **kwargs: Any,
@@ -885,9 +934,22 @@ class McpClient:
         }
         if node is not None:
             args["node"] = node.name if isinstance(node, NodeRef) else str(node)
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dumps_graph_toml(graph)
+            else:
+                args["graph"] = str(graph)
+        if path is not None:
+            args["path"] = str(path)
         if watch_groups is not None:
             args["watch_groups"] = [str(g) for g in watch_groups]
-        args.update({k: v for k, v in kwargs.items() if v is not None})
+        if auto_focus_path is not None:
+            args["auto_focus_path"] = str(auto_focus_path)
+        for k, v in kwargs.items():
+            if v is not None:
+                args[k] = str(v) if isinstance(v, Path) else v
         return self.call_tool("find_first_regression", args, raise_on_error=raise_on_error)
 
     def validate_asset(

@@ -100,19 +100,30 @@ tread_thickness = 0.075
 stringer_depth = 0.40
 seed = 23
 
+[inspection]
+detect_intersections = true
+
 # ------------------------------------------------------------------------------
 # 1. Oak treads (one beveled board, arrayed up the flight)
 # ------------------------------------------------------------------------------
 [nodes.tread_raw]
 op = "box"
-size = ["$width", "$tread_thickness", "$eval(total_run / steps + tread_overhang)"]
-center = [0.0, "$eval(total_rise / steps - tread_thickness * 0.5)", "$eval(total_run / steps * 0.5 - tread_overhang * 0.5)"]
+size = [
+  "$width",
+  "$eval(min(tread_thickness, total_rise / steps - 0.012))",
+  "$eval(total_run / steps + tread_overhang)",
+]
+center = [
+  0.0,
+  "$eval(total_rise / steps - min(tread_thickness, total_rise / steps - 0.012) * 0.5)",
+  "$eval(total_run / steps * 0.5 - tread_overhang * 0.5)",
+]
 divisions = [6, 1, 2]
 
 [nodes.tread_bevel]
 op = "bevel"
 inputs = ["tread_raw"]
-width = 0.012
+width = "$eval(min(0.012, min(tread_thickness, total_rise / steps - 0.012) * 0.25))"
 segments = 2
 
 [nodes.treads]
@@ -139,7 +150,11 @@ value = "oak_wood"
 # ------------------------------------------------------------------------------
 [nodes.stringer_raw]
 op = "box"
-size = ["$stringer_thickness", "$stringer_depth", "$eval(sqrt(total_rise * total_rise + total_run * total_run) + 0.6)"]
+size = [
+  "$stringer_thickness",
+  "$stringer_depth",
+  "$eval(sqrt(total_rise * total_rise + total_run * total_run) * (1.0 + 2.0 / steps) + (stringer_depth + 0.6) * sqrt(total_rise * total_rise + total_run * total_run) / total_rise)",
+]
 center = [0.0, 0.0, 0.0]
 divisions = [1, 1, 8]
 
@@ -178,7 +193,11 @@ total_translate = ["$eval(-(width + stringer_thickness))", 0.0, 0.0]
 # ------------------------------------------------------------------------------
 [nodes.post_raw]
 op = "box"
-size = [0.036, "$railing_height", 0.036]
+size = [
+  "$eval(min(0.036, stringer_thickness - 0.002))",
+  "$railing_height",
+  "$eval(min(0.036, stringer_thickness - 0.002))",
+]
 center = [
   "$eval(width * 0.5 + stringer_thickness * 0.5)",
   "$eval(total_rise / steps * 1.5 + 0.05 + railing_height * 0.5)",
@@ -258,10 +277,12 @@ scale = 1.0
 [output]
 target = "textured"
 assertions = [
-    "bbox.min.y >= -0.001",
+    "abs(bbox.min.y) <= 0.002",
     "bbox.max.y >= ${total_rise}",
     "has_nan == false",
     "is_manifold == true",
     "is_watertight == true",
     "degenerate_faces == 0",
+    "floating_components == 0",
+    "intersecting_pairs == 0",
 ]

@@ -102,7 +102,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CLI, `$eval`, Schema, Inspect & Preview Ergonomics**: Added interchangeable `--size`/`--render-size` aliases across `polyi eval` and `polyi render`; added `int(x)` to `$eval(...)` and attribute expressions; documented `grid` vertex-count and `curve`/`revolve`/`sweep` orientation rules in schemas and operator references; excluded ground-flush rubble from `floating_components`, added `collapsed_instance_prototype` detection, and always-serialized `craft_hints`; added deterministic Blinn-Phong + Fresnel metallic/roughness specular shading in 4-view `Material` previews; and gated Three.js `leafAlphaTex` strictly on explicit `alphaTest > 0` (`alphaMode: "MASK"`).
 - **Pure-Rust `uv_unwrap` (#43), Dual-UV `TEXCOORD_1` (`@uv2`) Lightmaps & `uv-checker` Inspection**: Added pure-Rust `uv_unwrap` (`unwrap_uv` / `auto_uv` / `uv_atlas` / `lightmap_uv`) with `smart_project` & `conformal` clamped-cotangent relaxation and MaxRects-BSSF packing (`@uv_island`, `@uv` or `@uv2`), extended `uv_project` with `cylindrical` & `spherical` modes, added glTF `TEXCOORD_1` & OpenUSD `primvars:st1` round-trip I/O, added `GeoReport.uv_stats` & `uv.*` assertions (`uv.has_uv`, `uv.has_uv2`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.island_count`, `uv.texel_density_cv`), added `--color-mode uv-checker` 4-view preview and `polyi serve` **UV Checker** toolbar mode, fixed `copy_to_points` empty point clouds and `clip` grazing degenerate triangles, and hardened slider-extreme assertions & geometry on `weathered_shrine_lantern.toml` and `overgrown_astrolabe.toml` (`821 KiB` gzip-9 `wasm32`).
 
-[Unreleased]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/polyinvoker/polyinvoker/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/polyinvoker/polyinvoker/compare/v0.4.1...v0.5.0
+[0.4.1]: https://github.com/polyinvoker/polyinvoker/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/polyinvoker/polyinvoker/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/polyinvoker/polyinvoker/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/polyinvoker/polyinvoker/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/polyinvoker/polyinvoker/releases/tag/v0.1.0

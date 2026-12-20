@@ -2,9 +2,10 @@
 """Deterministic fixture generator for the PolyInvoker v0.5.0 Geometry-Driven Adaptability Benchmark.
 
 Generates:
-  1. `fixtures/hull_01_beveled_pod.glb`    — Asymmetric sloped industrial equipment pod (tilted trapezoidal walls + crowned roof)
-  2. `fixtures/hull_02_hex_turret.glb`     — Tapered hexagonal armored turret housing with dual-tier glacis facets
-  3. `fixtures/hull_03_nacelle_chassis.glb` — Elongated industrial nacelle chassis (long side bays + sloped fore/aft cowlings)
+  1. `fixtures/hull_01_beveled_pod.glb`       — Asymmetric sloped industrial equipment pod (tilted trapezoidal walls + crowned roof)
+  2. `fixtures/hull_02_hex_turret.glb`        — Tapered hexagonal armored turret housing with dual-tier glacis facets
+  3. `fixtures/hull_03_nacelle_chassis.glb`   — Elongated industrial nacelle chassis (long side bays + sloped fore/aft cowlings)
+  4. `fixtures/hull_04_offorigin_l_bunker.glb`— Off-origin, Y-rotated concave L-footprint bunker with shallow 10° shoulder break and glTF node transform
 
 All three external binary `.glb` hulls are built purely via standard glTF 2.0 binary serialization
 from clean watertight manifold polyhedra (zero dependency on the outfitter generator) and validated
@@ -43,6 +44,8 @@ def write_glb_from_indexed_mesh(
     triangles: list[tuple[int, int, int]],
     name: str,
     base_color: tuple[float, float, float, float] = (0.36, 0.40, 0.44, 1.0),
+    node_translation: tuple[float, float, float] | None = None,
+    node_rotation_xyzw: tuple[float, float, float, float] | None = None,
 ) -> None:
     """Writes a strictly valid binary glTF 2.0 (.glb) mesh with flat per-face normals."""
     # Expand per-triangle vertices so sharp faceted hulls preserve crisp outward normals on import
@@ -87,11 +90,17 @@ def write_glb_from_indexed_mesh(
     idx_off = nrm_off + len(nrm_bytes)
     bin_chunk = pad4(pos_bytes + nrm_bytes + idx_bytes)
 
+    node_entry: dict[str, object] = {"mesh": 0, "name": name}
+    if node_translation is not None:
+        node_entry["translation"] = list(node_translation)
+    if node_rotation_xyzw is not None:
+        node_entry["rotation"] = list(node_rotation_xyzw)
+
     gltf = {
         "asset": {"version": "2.0", "generator": "polyinvoker-v05-benchmark-fixtures"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
-        "nodes": [{"mesh": 0, "name": name}],
+        "nodes": [node_entry],
         "materials": [
             {
                 "name": "hull_armor",
@@ -262,19 +271,86 @@ def build_hull_03_nacelle_chassis() -> tuple[list[tuple[float, float, float]], l
     return loft_closed_rings(rings)
 
 
+def build_hull_04_offorigin_l_bunker() -> tuple[list[tuple[float, float, float]], list[tuple[int, int, int]]]:
+    """Hull 4: Concave L-footprint armored bunker with shallow 10° shoulder transition (exported with glTF translation+rotation)."""
+    # CCW concave L-polygon in XZ viewed from +Y:
+    #   0: ( 1.05, -0.78), 1: (-1.05, -0.78), 2: (-1.05,  0.86),
+    #   3: ( 0.05,  0.86), 4: ( 0.05,  0.06), 5: ( 1.05,  0.06)
+    # Inset cleanly by `d` along perpendicular normals so every side quad stays strictly planar!
+    def l_ring(d: float, y: float) -> list[tuple[float, float, float]]:
+        return [
+            (1.05 - d, y, -0.78 + d),
+            (-1.05 + d, y, -0.78 + d),
+            (-1.05 + d, y, 0.86 - d),
+            (0.05 - d, y, 0.86 - d),
+            (0.05 - d, y, 0.06 - d),
+            (1.05 - d, y, 0.06 - d),
+        ]
+
+    # Ring 0 -> Ring 1: side tilt = atan2(0.14, 0.78) = 10.18°
+    # Ring 1 -> Ring 2: shoulder tilt = atan2(0.09, 0.24) = 20.56° (dihedral = 10.38° — stresses angle_threshold_deg!)
+    rings = [
+        l_ring(0.00, 0.00),
+        l_ring(0.14, 0.78),
+        l_ring(0.23, 1.02),
+    ]
+    n = 6
+    pts: list[tuple[float, float, float]] = []
+    for ring in rings:
+        pts.extend(ring)
+    tris: list[tuple[int, int, int]] = []
+
+    # Exact non-overlapping triangulation of the concave L-shape (4 triangles: [0,1,4],[1,2,3],[1,3,4],[0,4,5])
+    l_tris_ccw = [(0, 1, 4), (1, 2, 3), (1, 3, 4), (0, 4, 5)]
+    # Bottom cap (outward normal -Y -> reversed winding)
+    for a, b, c in l_tris_ccw:
+        tris.append((a, c, b))
+    # Side quads between consecutive rings (outward normals)
+    for r in range(len(rings) - 1):
+        off0 = r * n
+        off1 = (r + 1) * n
+        for i in range(n):
+            j = (i + 1) % n
+            a, b = off0 + i, off0 + j
+            c, d = off1 + j, off1 + i
+            tris.append((a, b, c))
+            tris.append((a, c, d))
+    # Top cap (outward normal +Y -> CCW winding)
+    top_off = (len(rings) - 1) * n
+    for a, b, c in l_tris_ccw:
+        tris.append((top_off + a, top_off + b, top_off + c))
+    return pts, tris
+
+
 def main() -> int:
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     polyi = find_polyi_bin()
 
+    yaw_rad = math.radians(22.0)
     hulls = [
-        ("hull_01_beveled_pod", build_hull_01_beveled_pod(), (0.30, 0.35, 0.38, 1.0)),
-        ("hull_02_hex_turret", build_hull_02_hex_turret(), (0.34, 0.36, 0.33, 1.0)),
-        ("hull_03_nacelle_chassis", build_hull_03_nacelle_chassis(), (0.28, 0.32, 0.37, 1.0)),
+        ("hull_01_beveled_pod", build_hull_01_beveled_pod(), (0.30, 0.35, 0.38, 1.0), None, None),
+        ("hull_02_hex_turret", build_hull_02_hex_turret(), (0.34, 0.36, 0.33, 1.0), None, None),
+        ("hull_03_nacelle_chassis", build_hull_03_nacelle_chassis(), (0.28, 0.32, 0.37, 1.0), None, None),
+        (
+            "hull_04_offorigin_l_bunker",
+            build_hull_04_offorigin_l_bunker(),
+            (0.32, 0.34, 0.30, 1.0),
+            (1.65, 0.0, -1.15),
+            (0.0, math.sin(yaw_rad * 0.5), 0.0, math.cos(yaw_rad * 0.5)),
+        ),
     ]
 
-    for name, (pts, tris), color in hulls:
+    for name, (pts, tris), color, n_trans, n_rot in hulls:
         out_path = FIXTURES_DIR / f"{name}.glb"
-        write_glb_from_indexed_mesh(out_path, pts, tris, name=name, base_color=color)
+        write_glb_from_indexed_mesh(
+            out_path,
+            pts,
+            tris,
+            name=name,
+            base_color=color,
+            node_translation=n_trans,
+            node_rotation_xyzw=n_rot,
+        )
         proc = subprocess.run(
             [polyi, "validate", str(out_path), "--strict", "--detect-intersections", "--compact"],
             capture_output=True,

@@ -119,6 +119,26 @@ def assert_clean_uv(min_coverage: float | None = None) -> list[str]:
     return rules
 
 
+def assert_group_contacts(group_a: str, group_b: str, *, expected: bool = True) -> str:
+    """Assertion verifying whether two named geometry groups contact within `contact_tolerance`."""
+    ga = json.dumps(str(group_a))
+    gb = json.dumps(str(group_b))
+    val = "true" if expected else "false"
+    return f"group_contacts({ga}, {gb}) == {val}"
+
+
+def assert_group_distance(
+    group_a: str,
+    group_b: str,
+    op: str = "<=",
+    value: float = 0.001,
+) -> str:
+    """Assertion comparing the exact 3D distance (m) between two named geometry groups."""
+    ga = json.dumps(str(group_a))
+    gb = json.dumps(str(group_b))
+    return f"group_distance({ga}, {gb}) {op} {value}"
+
+
 def default_solid_assertions() -> list[str]:
     return [
         assert_no_nan(),
@@ -129,8 +149,59 @@ def default_solid_assertions() -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Config dataclasses
+# Config & HDA metadata dataclasses
 # ---------------------------------------------------------------------------
+
+
+@dataclass
+class KitMeta:
+    """Declarative HDA `[meta]` header describing an asset generator kit."""
+
+    name: str | None = None
+    version: str | None = None
+    description: str | None = None
+    tags: list[str] = field(default_factory=list)
+    author: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if self.name is not None:
+            out["name"] = self.name
+        if self.version is not None:
+            out["version"] = self.version
+        if self.description is not None:
+            out["description"] = self.description
+        if self.tags:
+            out["tags"] = list(self.tags)
+        if self.author is not None:
+            out["author"] = self.author
+        return out
+
+
+@dataclass
+class ParamSpec:
+    """Rich declarative `[params.<name>]` specification with bounds, step, choices, and description."""
+
+    default: Any
+    min: float | int | None = None
+    max: float | int | None = None
+    step: float | int | None = None
+    choices: list[Any] | None = None
+    description: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"default": resolve_ir_value(self.default)}
+        if self.min is not None:
+            out["min"] = resolve_ir_value(self.min)
+        if self.max is not None:
+            out["max"] = resolve_ir_value(self.max)
+        if self.step is not None:
+            out["step"] = resolve_ir_value(self.step)
+        if self.choices is not None:
+            out["choices"] = [resolve_ir_value(c) for c in self.choices]
+        if self.description is not None:
+            out["description"] = str(self.description)
+        return out
 
 
 @dataclass
@@ -296,6 +367,40 @@ class NodeRef:
             domain="primitive",
             attr_name=f"extra_{key}",
             value=value,
+            group=group,
+            name=name,
+        )
+
+    def allow_float(
+        self,
+        value: bool = True,
+        *,
+        domain: str = "primitive",
+        group: str | None = None,
+        name: str | None = None,
+    ) -> "NodeRef":
+        """Marks geometry with semantic `@allow_float` waiver for intentional floating parts."""
+        return self.attrib_create(
+            domain=domain,
+            attr_name="allow_float",
+            value=bool(value),
+            group=group,
+            name=name,
+        )
+
+    def allow_intersect(
+        self,
+        value: bool = True,
+        *,
+        domain: str = "primitive",
+        group: str | None = None,
+        name: str | None = None,
+    ) -> "NodeRef":
+        """Marks geometry with semantic `@allow_intersect` waiver for intentional weld/overlap joints."""
+        return self.attrib_create(
+            domain=domain,
+            attr_name="allow_intersect",
+            value=bool(value),
             group=group,
             name=name,
         )
@@ -554,8 +659,22 @@ class _GraphBuilder:
             raise TypeError(f"Expected Inspection or dict, got {type(inspection).__name__}")
         return self
 
-    def param(self, name: str, default: Any) -> ParamRef:
-        """Declares a top-level (or subgraph) parameter and returns its typed `ParamRef`."""
+    def param(
+        self,
+        name: str,
+        default: Any,
+        *,
+        min: float | int | None = None,
+        max: float | int | None = None,
+        step: float | int | None = None,
+        choices: Sequence[Any] | None = None,
+        description: str | None = None,
+    ) -> ParamRef:
+        """Declares a top-level (or subgraph) parameter and returns its typed `ParamRef`.
+
+        Accepts either a plain default value, a `ParamSpec`, or rich keyword bounds/choices/description
+        emitted as `[params.<name>]` in HDA TOML.
+        """
         if not name or not _IDENT_RE.fullmatch(name):
             raise ValueError(
                 f"Invalid parameter name {name!r}; must match [A-Za-z_][A-Za-z0-9_]*"
@@ -564,7 +683,30 @@ class _GraphBuilder:
             raise ValueError(f"Parameter name {name!r} collides with a reserved expression literal")
         if name in self._params:
             raise ValueError(f"Duplicate parameter name: {name!r}")
-        self._params[name] = resolve_ir_value(default)
+        if isinstance(default, ParamSpec):
+            spec = ParamSpec(
+                default=default.default,
+                min=default.min if min is None else min,
+                max=default.max if max is None else max,
+                step=default.step if step is None else step,
+                choices=default.choices if choices is None else list(choices),
+                description=default.description if description is None else description,
+            )
+            self._params[name] = spec.to_dict()
+        elif isinstance(default, Mapping) and "default" in default:
+            self._params[name] = resolve_ir_value(dict(default))
+        elif any(v is not None for v in (min, max, step, choices, description)):
+            spec = ParamSpec(
+                default=default,
+                min=min,
+                max=max,
+                step=step,
+                choices=list(choices) if choices is not None else None,
+                description=description,
+            )
+            self._params[name] = spec.to_dict()
+        else:
+            self._params[name] = resolve_ir_value(default)
         return ParamRef(name)
 
     def get_param(self, name: str) -> ParamRef:
@@ -1516,6 +1658,13 @@ class _GraphBuilder:
     ) -> NodeRef:
         if external or isinstance(subgraph_or_path, Path):
             return self.subgraph_file(subgraph_or_path, *inputs, args=args, name=name)
+        if isinstance(subgraph_or_path, str) and (
+            subgraph_or_path.endswith(".toml")
+            or subgraph_or_path.endswith(".json")
+            or "/" in subgraph_or_path
+            or "\\" in subgraph_or_path
+        ):
+            return self.subgraph_file(subgraph_or_path, *inputs, args=args, name=name)
         return self.call(subgraph_or_path, *inputs, args=args, name=name)
 
 
@@ -1595,15 +1744,82 @@ class Subgraph(_GraphBuilder):
 
 
 class Graph(_GraphBuilder):
-    """Top-level PolyInvoker Graph IR builder compiling to TOML/JSON."""
+    """Top-level PolyInvoker Graph IR / HDA Kit builder compiling to TOML/JSON."""
 
     def __init__(
         self,
         *,
+        meta: KitMeta | Mapping[str, Any] | None = None,
         params: Mapping[str, Any] | None = None,
+        presets: Mapping[str, Mapping[str, Any]] | None = None,
         inspection: Inspection | Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__(params=params, inspection=inspection)
+        self._meta: KitMeta | None = None
+        self._presets: dict[str, dict[str, Any]] = {}
+        if meta is not None:
+            self.set_meta(meta)
+        if presets:
+            for pname, pvals in presets.items():
+                self.preset(pname, pvals)
+
+    def set_meta(
+        self,
+        meta: KitMeta | Mapping[str, Any] | None = None,
+        *,
+        name: str | None = None,
+        version: str | None = None,
+        description: str | None = None,
+        tags: Sequence[str] | None = None,
+        author: str | None = None,
+    ) -> "Graph":
+        """Sets declarative HDA `[meta]` metadata on this graph."""
+        if isinstance(meta, KitMeta):
+            base = KitMeta(
+                name=meta.name if name is None else name,
+                version=meta.version if version is None else version,
+                description=meta.description if description is None else description,
+                tags=list(meta.tags) if tags is None else list(tags),
+                author=meta.author if author is None else author,
+            )
+        elif isinstance(meta, Mapping):
+            base = KitMeta(
+                name=meta.get("name") if name is None else name,
+                version=meta.get("version") if version is None else version,
+                description=meta.get("description") if description is None else description,
+                tags=list(meta.get("tags", [])) if tags is None else list(tags),
+                author=meta.get("author") if author is None else author,
+            )
+        elif meta is None:
+            base = KitMeta(
+                name=name,
+                version=version,
+                description=description,
+                tags=list(tags) if tags is not None else [],
+                author=author,
+            )
+        else:
+            raise TypeError(f"Expected KitMeta or dict, got {type(meta).__name__}")
+        self._meta = base
+        return self
+
+    def preset(
+        self,
+        preset_name: str,
+        overrides: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> "Graph":
+        """Declares a named `[presets.<preset_name>]` parameter preset."""
+        if not preset_name or not _IDENT_RE.fullmatch(preset_name):
+            raise ValueError(
+                f"Invalid preset name {preset_name!r}; must match [A-Za-z_][A-Za-z0-9_]*"
+            )
+        merged: dict[str, Any] = {}
+        if overrides:
+            merged.update(overrides)
+        merged.update(kwargs)
+        self._presets[preset_name] = {k: resolve_ir_value(v) for k, v in merged.items() if v is not None}
+        return self
 
     @property
     def node_names(self) -> list[str]:
@@ -1619,8 +1835,14 @@ class Graph(_GraphBuilder):
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {}
+        if self._meta is not None:
+            meta_d = self._meta.to_dict()
+            if meta_d:
+                doc["meta"] = meta_d
         if self._params:
             doc["params"] = dict(self._params)
+        if self._presets:
+            doc["presets"] = {k: dict(v) for k, v in self._presets.items()}
         if self._subgraphs:
             doc["subgraphs"] = {k: sg.to_dict() for k, sg in self._subgraphs.items()}
         doc["nodes"] = dict(self._nodes)
