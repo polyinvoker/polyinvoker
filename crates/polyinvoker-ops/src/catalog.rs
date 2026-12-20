@@ -65,8 +65,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         // ---- modeling ----
         entry!(
             "transform", [], "modeling", "1", ["geometry"],
-            "Translate, rotate, scale, or pivot-transform whole geometry or a target group.",
-            { "op": "transform", "translate": [0.0, 1.0, 0.0], "rotate_deg": [0.0, 45.0, 0.0], "scale": [1.0, 1.0, 1.0] }
+            "Translate, rotate, scale, pivot-transform, or post-TRS auto-align (`ground`, `center`, `center_xz`, `ground_center`) geometry or a target group.",
+            { "op": "transform", "translate": [1.0, 0.0, 0.0], "rotate_deg": [0.0, 45.0, 0.0], "scale": [1.0, 1.0, 1.0], "align": "ground" }
         ),
         entry!(
             "merge", [], "modeling", "1+", ["geo_0", "geo_1", "..."],
@@ -94,8 +94,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             { "op": "blast", "group": "top", "keep_selected": false }
         ),
         entry!(
-            "extrude", [], "modeling", "1", ["geometry_or_closed_curves"],
-            "Extrude polygon faces or cap+extrude closed polyline curves into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
+            "extrude", [], "modeling", "1+", ["geometry_or_outer_curve", "optional_hole_curves..."],
+            "Extrude polygon faces or cap+extrude closed polyline curves (with optional 2nd..Nth coplanar inner hole curves!) into watertight 3D solids, with optional multi-step molding `steps = [[inset, distance], ...]`, `individual_faces`, `distance_attrib`, and `inset_attrib`.",
             { "op": "extrude", "group": "top", "steps": [[0.0, 0.25], [0.04, 0.03], [0.05, -0.04]] }
         ),
         entry!(
@@ -105,8 +105,8 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "normals", ["autosmooth", "facet", "cusp_normals"], "modeling", "1", ["geometry"],
-            "Recompute Face-Weighted (FWN), angle-weighted, smooth, or flat `@N` with dihedral `crease_angle_deg`, `hard_group` seams, and optional `reverse`.",
-            { "op": "normals", "mode": "face_weighted", "crease_angle_deg": 42.0, "weight_power": 2.0 }
+            "Recompute Face-Weighted (FWN), angle-weighted, smooth, or flat `@N` with dihedral `crease_angle_deg`, `hard_group` seams, optional `fix_winding` consistent outward orientation, and `reverse`.",
+            { "op": "normals", "mode": "face_weighted", "crease_angle_deg": 42.0, "weight_power": 2.0, "fix_winding": false }
         ),
         entry!(
             "deform", ["spatial_deform", "curve_deform", "spline_deform"], "modeling", "1 or 2", ["geometry", "optional_backbone_curve"],

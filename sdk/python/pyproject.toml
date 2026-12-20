@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "polyinvoker"
-version = "0.3.0"
+version = "0.4.0"
 description = "Zero-dependency pure-Python Graph Builder SDK, CLI wrapper, and persistent MCP client for PolyInvoker."
 readme = "README.md"
 requires-python = ">=3.10"

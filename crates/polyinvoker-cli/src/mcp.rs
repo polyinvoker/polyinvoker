@@ -1465,6 +1465,7 @@ impl McpServer {
                         &eval_out.geometry,
                         &eval_out.report,
                         &insp_opts,
+                        opts.quantize_mesh,
                     )?;
                     roundtrip_regressed = rt.regressed;
                     roundtrip_ver = Some(rt);

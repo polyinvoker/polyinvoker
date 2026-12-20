@@ -43,8 +43,8 @@ pub use crate::colonize_markers::{
 pub use crate::curves_modeling::{
     CurveMode, CurveParams, ExtrudeNormalMode, ExtrudeParams, ResampleParams, RevolveParams,
     ShortestPathParams, SweepParams, build_polyline_geometry, build_polylines_geometry, eval_curve,
-    eval_curve_with_input, eval_extrude, eval_resample, eval_revolve, eval_shortest_path,
-    eval_sweep,
+    eval_curve_with_input, eval_extrude, eval_extrude_with_holes, eval_resample, eval_revolve,
+    eval_shortest_path, eval_sweep,
 };
 pub use crate::deform_mirror::{
     DeformMode, DeformParams, MirrorAxis, MirrorParams, TaperProfile, eval_deform, eval_mirror,
@@ -66,8 +66,8 @@ pub use crate::loft_thicken::{
 };
 pub use crate::modeling::{
     BlastParams, DuplicateParams, FuseParams, GroupByBoundsParams, GroupCombineMode,
-    GroupCombineParams, MergeParams, TransformParams, TriangulateParams, eval_blast,
-    eval_duplicate, eval_fuse, eval_group_by_bounds, eval_group_combine, eval_merge,
+    GroupCombineParams, MergeParams, TransformAlign, TransformParams, TriangulateParams,
+    eval_blast, eval_duplicate, eval_fuse, eval_group_by_bounds, eval_group_combine, eval_merge,
     eval_transform, eval_triangulate,
 };
 pub use crate::noise_measure::{
@@ -412,10 +412,7 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             let input = require_one("resample")?;
             eval_resample(input, p)
         }
-        OperatorParams::Extrude(p) => {
-            let input = require_one("extrude")?;
-            eval_extrude(input, p)
-        }
+        OperatorParams::Extrude(p) => eval_extrude_with_holes(inputs, p),
         OperatorParams::Sweep(p) => {
             if inputs.is_empty() || inputs.len() > 2 {
                 return Err(OpError::InputCountMismatch {

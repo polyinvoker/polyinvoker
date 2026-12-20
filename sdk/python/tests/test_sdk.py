@@ -456,6 +456,192 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 self.assertEqual(rs_inline.get("mime_type"), "image/png")
                 mcp.close_session()
 
+    def test_v04_align_fix_winding_and_session_helpers(self) -> None:
+        g = Graph(inspection=Inspection(profile="mechanical"))
+        raw = g.box([0.10, 0.08, 0.06], center=[0.30, 0.25, -0.40], name="raw")
+        seated = raw.align_ground(center_xz=True, name="seated")
+        # Intentionally invert winding, then repair via fluent `.fix_winding()`
+        inverted = seated.normals(reverse=True, name="inverted")
+        repaired = inverted.fix_winding(name="repaired")
+        g.set_output(repaired, assertions=[*default_solid_assertions(), assert_grounded(0.0002)])
+
+        # Unit check on emitted IR fields
+        nodes = g.to_dict()["nodes"]
+        self.assertEqual(nodes["seated"]["align"], "ground_center")
+        self.assertTrue(nodes["repaired"]["fix_winding"])
+        g_only = raw.align_ground(name="g_only")
+        centered = raw.center_origin(name="centered")
+        centered_xz = raw.center_origin(xz_only=True, name="centered_xz")
+        repaired_override = inverted.fix_winding(fix_winding=False, name="rep_override")
+        nodes2 = g.to_dict()["nodes"]
+        self.assertEqual(nodes2["g_only"]["align"], "ground")
+        self.assertEqual(nodes2["centered"]["align"], "center")
+        self.assertEqual(nodes2["centered_xz"]["align"], "center_xz")
+        self.assertTrue(nodes2["rep_override"]["fix_winding"])
+        self.assertIsNotNone(g_only)
+        self.assertIsNotNone(centered)
+        self.assertIsNotNone(centered_xz)
+        self.assertIsNotNone(repaired_override)
+
+        # End-to-end via `PolyInvoker.session(root=...)` + batch `PolyInvoker.validate(...)`
+        with tempfile.TemporaryDirectory(prefix="polyi_sdk_v04_") as tmp:
+            tmp_dir = Path(tmp)
+            with self.polyi.session(root=tmp_dir) as mcp:
+                res = mcp.eval_graph(g, compact_report=True)
+                rep = res["report"]
+                self.assertTrue(rep["assertions_passed"], json.dumps(rep, indent=2))
+                self.assertTrue(rep["topology_health"]["is_manifold"])
+                self.assertTrue(rep["topology_health"]["is_watertight"])
+                self.assertAlmostEqual(rep["bounds"]["min"][1], 0.0, places=4)
+                cx = 0.5 * (rep["bounds"]["min"][0] + rep["bounds"]["max"][0])
+                cz = 0.5 * (rep["bounds"]["min"][2] + rep["bounds"]["max"][2])
+                self.assertAlmostEqual(cx, 0.0, places=4)
+                self.assertAlmostEqual(cz, 0.0, places=4)
+                val = mcp.validate_asset(inspection_profile="mechanical", strict=True)
+                self.assertTrue(val["strict_passed"], json.dumps(val, indent=2))
+                mcp.export_asset("ok.glb", verify_roundtrip=True, overwrite=True)
+                mcp.close_session()
+
+            # Batch validate directory via Python SDK with `glob`, `summary_md`, `max_files`
+            md_out = tmp_dir / "qa.md"
+            batch = self.polyi.validate(
+                tmp_dir,
+                glob="*.glb",
+                profile="mechanical",
+                detect_intersections=True,
+                strict=True,
+                max_files=10,
+                summary_md=md_out,
+            )
+            self.assertEqual(batch["total_files"], 1)
+            self.assertTrue(batch["strict_passed"])
+            self.assertFalse(batch["truncated"])
+            self.assertTrue(md_out.is_file())
+
+    def test_v05_cad_builders_and_parametric_linkages(self) -> None:
+        from polyinvoker import expr_acos, expr_atan2, expr_degrees
+
+        g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+        reach = g.param("arm_reach", 0.40)
+        lift = g.param("lift_y", 0.34)
+        tilt = g.param("tilt_deg", 0.0)
+
+        # Base + axis-oriented cylinders + stadium flange
+        base = g.stadium(0.14, 0.08, 0.02, grounded=True, chamfer=0.002, name="base")
+        pin_x = g.cylinder(radius=0.008, height=0.05, axis="x", center=[0.0, 0.06, 0.0], name="pin_x")
+        pin_z = g.cylinder(radius=0.006, height=0.04, axis="z", grounded=True, name="pin_z")
+        riser = g.cylinder(radius=0.018, height=0.22, grounded=True, name="riser")
+
+        # Parametric 2-link arm connecting riser top -> elbow -> VESA hub with zero Euler math!
+        p_sh = [0.0, 0.20, 0.0]
+        p_el = [0.0, lift + 0.06, reach * 0.5]
+        p_wr = [0.0, lift, reach]
+        lower_boom = g.beam_between(p_sh, p_el, width=0.028, height=0.020, corner_radius=0.004, name="lower")
+        upper_rod = g.link_between(p_el, p_wr, radius=0.012, sides=16, name="upper")
+
+        # VESA 100x100 perforated plate with 4 M4 corner holes + center hole in ONE hole-punched extrude!
+        vesa = g.perforated_plate(
+            0.10,
+            0.10,
+            0.006,
+            corner_radius=0.01,
+            holes=[
+                (-0.0375, -0.0375, 0.0025),
+                (0.0375, -0.0375, 0.0025),
+                (0.0375, 0.0375, 0.0025),
+                (-0.0375, 0.0375, 0.0025),
+                (0.0, 0.0, 0.012),
+            ],
+            axis="z",
+            center=[0.0, lift, reach + 0.015],
+            chamfer=0.001,
+            name="vesa",
+        ).rotate(tilt, 0.0, 0.0, pivot=[0.0, lift, reach + 0.015], name="vesa_tilted")
+
+        # Verify standalone `beam_between` and `link_between` pass STRICT validation (outward winding + crisp cap normals!)
+        g_beam = Graph(inspection=Inspection(profile="mechanical"))
+        g_beam.set_output(
+            g_beam.beam_between([0.0, 0.02, 0.0], [0.0, 0.14, 0.20], width=0.028, height=0.020, name="bm")
+        )
+        val_beam = self.polyi.validate(g_beam, profile="mechanical", strict=True)
+        self.assertTrue(val_beam["strict_passed"], json.dumps(val_beam, indent=2))
+
+        g_link = Graph(inspection=Inspection(profile="mechanical"))
+        g_link.set_output(
+            g_link.link_between([0.0, 0.02, 0.0], [0.0, 0.14, 0.20], radius=0.012, name="lk")
+        )
+        val_link = self.polyi.validate(g_link, profile="mechanical", strict=True)
+        self.assertTrue(val_link["strict_passed"], json.dumps(val_link, indent=2))
+
+        # Verify string "$param" / None chamfer / sequence vector literal in expr_distance
+        from polyinvoker import expr_distance
+
+        g_str = Graph()
+        g_str.param("t", 0.01)
+        g_str.param("ch", 0.0)
+        p_str = g_str.perforated_plate(0.10, 0.10, "$t", chamfer="$ch", center=[0.0, "$t", 0.0], name="p_str")
+        p_none = g_str.perforated_plate(0.10, 0.10, 0.01, chamfer=None, name="p_none")
+        dist_e = expr_distance([0.0, 0.2, 0.0], [0.0, lift, reach])
+        self.assertEqual(str(dist_e), "$eval(distance(vec3(0.0, 0.2, 0.0), vec3(0.0, lift_y, arm_reach)))")
+        g_str.set_output(p_str)
+        val_str = self.polyi.validate(g_str, profile="mechanical", strict=True)
+        self.assertTrue(val_str["strict_passed"], json.dumps(val_str, indent=2))
+        self.assertIsNotNone(p_none)
+
+        # Verify new trig expression helpers serialize & evaluate in Rust VM
+        ang = expr_degrees(expr_atan2(lift, reach)) + expr_degrees(expr_acos(0.5))
+        asm = g.merge(base, riser, pin_x, pin_z, lower_boom, upper_rod, vesa, name="asm")
+        asm = asm.attrib_create(domain="detail", attr_name="test_ang", value=ang, name="tagged")
+        g.set_output(asm, assertions=[*default_solid_assertions(), assert_grounded(0.0005)])
+
+        with tempfile.TemporaryDirectory(prefix="polyi_sdk_v05_") as tmp:
+            with self.polyi.session(root=tmp) as mcp:
+                res = mcp.eval_graph(g, compact_report=True)
+                rep = res["report"]
+                self.assertTrue(rep["assertions_passed"], json.dumps(rep, indent=2))
+                self.assertTrue(rep["topology_health"]["is_manifold"])
+                self.assertTrue(rep["topology_health"]["is_watertight"])
+                self.assertAlmostEqual(rep["bounds"]["min"][1], 0.0, places=4)
+                # Sweep across retracted/extended poses to confirm `link_between`/`beam_between` & `perforated_plate` stay watertight!
+                sweeps = mcp.verify_sweeps(
+                    [
+                        {"arm_reach": 0.34, "lift_y": 0.28, "tilt_deg": -8.0},
+                        {"arm_reach": 0.52, "lift_y": 0.44, "tilt_deg": 12.0},
+                    ],
+                    inspection_profile="mechanical",
+                    strict=False,
+                )
+                self.assertEqual(len(sweeps), 2)
+                self.assertTrue(all(item["validation"]["passed"] for item in sweeps), json.dumps(sweeps, indent=2))
+
+                # Iteration 3 ergonomics regressions:
+                # 1. `g.output` and `g.assertions` properties expose OutputSpec cleanly.
+                self.assertIsNotNone(g.output)
+                self.assertEqual(g.output.target, "tagged")
+                self.assertEqual(g.assertions, g.output.assertions)
+
+                # 2. `mcp.inspect_node(...)` accepts positional `NodeRef` or `str`.
+                ir_ref = mcp.inspect_node(base, compact_report=True)
+                self.assertEqual(ir_ref["report"]["node"], "base")
+                ir_str = mcp.inspect_node("riser", compact_report=True)
+                self.assertEqual(ir_str["report"]["node"], "riser")
+
+                # 3. `eval_graph(..., allow_failed_assertions=True)` returns failed-assertion payload
+                #    cleanly, while `raise_on_error=True` formats failed assertions in McpToolError!
+                g_fail = Graph(inspection=Inspection(profile="mechanical"))
+                b_fail = g_fail.box([0.1, 0.1, 0.1], center=[0.0, 0.5, 0.0], name="floating_box")
+                g_fail.set_output(b_fail, assertions=[assert_grounded(0.001)])
+                rep_fail = mcp.eval_graph(
+                    g_fail, graph_id="fail_check", allow_failed_assertions=True
+                )
+                self.assertFalse(rep_fail["report"]["assertions_passed"])
+                with self.assertRaises(McpToolError) as err_ctx:
+                    mcp.eval_graph(g_fail, graph_id="fail_check_raise")
+                self.assertIn("assertions failed:", str(err_ctx.exception))
+                self.assertIn("bounds.min.y", str(err_ctx.exception))
+
+                mcp.close_session()
+
 
 if __name__ == "__main__":
     unittest.main()

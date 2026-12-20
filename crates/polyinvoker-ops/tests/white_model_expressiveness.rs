@@ -688,3 +688,1347 @@ fn parametric_curve_profiles_and_multistep_solid_extrude_are_watertight() {
         9 * 4 * 4
     );
 }
+
+#[test]
+fn transform_align_modes_seat_and_center_geometry_and_groups() {
+    let b = eval_box(&BoxParams {
+        size: [2.0, 1.0, 4.0],
+        center: [3.0, 2.5, -5.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+
+    // 1. `ground`: shifts only Y so min.y == 0, preserving X/Z center.
+    let grounded = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gb = grounded.compute_bounds().unwrap();
+    assert!((gb.min[1] - 0.0).abs() < 1e-5);
+    assert!((gb.max[1] - 1.0).abs() < 1e-5);
+    assert!((gb.centroid_vec().x - 3.0).abs() < 1e-5);
+    assert!((gb.centroid_vec().z - (-5.0)).abs() < 1e-5);
+
+    // 2. `center`: centers full AABB at (0, 0, 0).
+    let centered = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::Center),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cb = centered.compute_bounds().unwrap();
+    assert!(cb.centroid_vec().length() < 1e-5);
+
+    // 3. `center_xz`: centers X/Z while preserving Y bounds.
+    let cxz = eval_transform(
+        &b,
+        &TransformParams {
+            align: Some(TransformAlign::CenterXz),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let xzb = cxz.compute_bounds().unwrap();
+    assert!(xzb.centroid_vec().x.abs() < 1e-5);
+    assert!(xzb.centroid_vec().z.abs() < 1e-5);
+    assert!((xzb.min[1] - 2.0).abs() < 1e-5);
+
+    // 4. `ground_center`: runs after rotate_deg, seating rotated box at Y=0 and centered in XZ.
+    let gc = eval_transform(
+        &b,
+        &TransformParams {
+            rotate_deg: [0.0, 0.0, 45.0],
+            align: Some(TransformAlign::GroundCenter),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gcb = gc.compute_bounds().unwrap();
+    assert!(gcb.min[1].abs() < 1e-5);
+    assert!(gcb.centroid_vec().x.abs() < 1e-5);
+    assert!(gcb.centroid_vec().z.abs() < 1e-5);
+
+    // 5. Group-scoped align only moves selected group points.
+    let b1 = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let b2 = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [4.0, 3.0, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let merged = eval_merge(&[&b1, &b2]).unwrap();
+    let grouped = eval_group_by_bounds(
+        &merged,
+        &GroupByBoundsParams {
+            group_name: "floating".to_string(),
+            domain: AttributeDomain::Point,
+            min: [3.0, 2.0, -1.0],
+            max: [5.0, 4.0, 1.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let aligned_grp = eval_transform(
+        &grouped,
+        &TransformParams {
+            group: Some("floating".to_string()),
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let agb = aligned_grp.compute_bounds().unwrap();
+    assert!(agb.min[1].abs() < 1e-5);
+    assert!((agb.max[1] - 1.0).abs() < 1e-5);
+
+    // 6. Empty geometry does not error or panic.
+    let empty = Geometry::new();
+    let empty_out = eval_transform(
+        &empty,
+        &TransformParams {
+            align: Some(TransformAlign::GroundCenter),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty_out.point_count(), 0);
+}
+
+#[test]
+fn normals_fix_winding_repairs_flipped_faces_inside_out_solids_sheets_and_nonmanifold() {
+    use polyinvoker_geo::Topology;
+    use std::sync::Arc;
+
+    // 1. Closed box with 1 flipped face -> consistent outward 2-manifold!
+    let mut one_flipped = eval_box(&BoxParams {
+        size: [1.0, 1.0, 1.0],
+        center: [0.0, 0.5, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let s = one_flipped.topology.prim_offsets[0] as usize;
+    let e = one_flipped.topology.prim_offsets[1] as usize;
+    Arc::make_mut(&mut one_flipped.topology.vertex_to_point)[s..e].reverse();
+    let fixed = eval_normals(
+        &one_flipped,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&fixed, "single_flipped_box");
+    // Verify outward normals on top face (+Y).
+    let pos = fixed.positions();
+    let n_col = fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..fixed.prim_count() {
+        let pts = fixed.topology.prim_points(pi);
+        let centroid: Vec3 = pts.iter().map(|&p| pos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = fixed.topology.prim_offsets[pi] as usize;
+        assert!(
+            n_col[vs].dot(expected_out) > 0.0,
+            "face {pi} normal {:?} points inward relative to {:?}",
+            n_col[vs],
+            expected_out
+        );
+    }
+
+    // 2. Completely inside-out box -> flipped outward by signed volume test!
+    let inside_out = eval_normals(
+        &fixed,
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let repaired = eval_normals(
+        &inside_out,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&repaired, "inside_out_box_repaired");
+    let rpos = repaired.positions();
+    let rn = repaired
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..repaired.prim_count() {
+        let pts = repaired.topology.prim_points(pi);
+        let centroid: Vec3 = pts.iter().map(|&p| rpos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = repaired.topology.prim_offsets[pi] as usize;
+        assert!(rn[vs].dot(expected_out) > 0.0);
+    }
+
+    // 3. Open 2x2 quad grid with 1 flipped quad -> unified to majority (+Y) without flipping the whole sheet!
+    let mut sheet = eval_grid(&GridParams {
+        size: [2.0, 2.0],
+        rows: 3,
+        cols: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let s0 = sheet.topology.prim_offsets[0] as usize;
+    let e0 = sheet.topology.prim_offsets[1] as usize;
+    Arc::make_mut(&mut sheet.topology.vertex_to_point)[s0..e0].reverse();
+    let fixed_sheet = eval_normals(
+        &sheet,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sn = fixed_sheet
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for n in sn {
+        assert!(n.y > 0.99, "expected all sheet normals +Y, got {n:?}");
+    }
+
+    // 4. Non-manifold T-junction (3 triangles sharing edge (0, 1)) does not panic and preserves vertex count.
+    let nm = Geometry::from_raw(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.5, 1.0, 0.0),
+            Vec3::new(0.5, -1.0, 0.0),
+            Vec3::new(0.5, 0.0, 1.0),
+        ],
+        Topology::from_polygons(&[[0u32, 1, 2], [1, 0, 3], [0, 1, 4]]),
+    )
+    .unwrap();
+    let nm_fixed = eval_normals(
+        &nm,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(nm_fixed.prim_count(), 3);
+    nm_fixed.validate().unwrap();
+
+    // 5. M3 Review Regression: `transform(group=..., align="ground")` on packed `PrimKind::Instance`
+    // must match ungrouped `align="ground"` (respecting prototype AABB, not just anchor origin).
+    let proto = eval_box(&BoxParams {
+        size: [1.0, 2.0, 1.0],
+        center: [0.0, 0.0, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let pts = Geometry::with_points(vec![Vec3::new(0.0, 0.0, 0.0)]);
+    let inst = eval_copy_to_points(
+        &[&proto, &pts],
+        &CopyToPointsParams {
+            pack_instances: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst_grp = eval_group_by_bounds(
+        &inst,
+        &GroupByBoundsParams {
+            group_name: "all_inst".to_string(),
+            domain: AttributeDomain::Point,
+            min: [-1.0, -1.0, -1.0],
+            max: [1.0, 1.0, 1.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let inst_aligned = eval_transform(
+        &inst_grp,
+        &TransformParams {
+            group: Some("all_inst".to_string()),
+            align: Some(TransformAlign::Ground),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ib = inst_aligned.compute_bounds().unwrap();
+    assert!(
+        ib.min[1].abs() < 1e-5 && (ib.max[1] - 2.0).abs() < 1e-5,
+        "grouped instance align=ground failed: bounds={ib:?}"
+    );
+
+    // 6. M3 Review Regression: `NormalsMode::Smooth` with `group` + `fix_winding` updates existing
+    // `Vertex @N` on selected polygons rather than leaving stale inverted vertex normals.
+    let inv_box = eval_normals(
+        &eval_box(&BoxParams {
+            size: [1.0, 1.0, 1.0],
+            center: [0.0, 0.5, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inv_grp = eval_group_by_bounds(
+        &inv_box,
+        &GroupByBoundsParams {
+            group_name: "whole".to_string(),
+            domain: AttributeDomain::Primitive,
+            min: [-2.0, -2.0, -2.0],
+            max: [2.0, 2.0, 2.0],
+            invert: false,
+        },
+    )
+    .unwrap();
+    let smooth_fixed = eval_normals(
+        &inv_grp,
+        &NormalsParams {
+            mode: NormalsMode::Smooth,
+            group: Some("whole".to_string()),
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sf_pos = smooth_fixed.positions();
+    let sf_vn = smooth_fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..smooth_fixed.prim_count() {
+        let range = smooth_fixed.topology.prim_vertex_range(pi);
+        for vi in range {
+            let pt = smooth_fixed.topology.vertex_to_point[vi] as usize;
+            let expected_out = sf_pos[pt] - Vec3::new(0.0, 0.5, 0.0);
+            assert!(
+                sf_vn[vi].dot(expected_out) > 0.0,
+                "Smooth+group+fix_winding left stale inward Vertex @N: {:?}",
+                sf_vn[vi]
+            );
+        }
+    }
+
+    // 7. M3 Review Regression: degenerate `[a, b, a]` sliver attached to an inside-out box must not
+    // prevent the closed box component from flipping outward.
+    let mut box_with_sliver = eval_normals(
+        &eval_box(&BoxParams {
+            size: [1.0, 1.0, 1.0],
+            center: [0.0, 0.5, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &NormalsParams {
+            reverse: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut polys: Vec<Vec<u32>> = (0..box_with_sliver.prim_count())
+        .map(|pi| box_with_sliver.topology.prim_points(pi).to_vec())
+        .collect();
+    let e_a = polys[0][0];
+    let e_b = polys[0][1];
+    polys.push(vec![e_a, e_b, e_a]);
+    box_with_sliver = Geometry::from_raw(
+        box_with_sliver.positions().to_vec(),
+        Topology::from_polygons(&polys),
+    )
+    .unwrap();
+    let sliver_fixed = eval_normals(
+        &box_with_sliver,
+        &NormalsParams {
+            fix_winding: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sl_pos = sliver_fixed.positions();
+    let sl_vn = sliver_fixed
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for pi in 0..6 {
+        let pts = sliver_fixed.topology.prim_points(pi);
+        let centroid: Vec3 =
+            pts.iter().map(|&p| sl_pos[p as usize]).sum::<Vec3>() / pts.len() as f32;
+        let expected_out = centroid - Vec3::new(0.0, 0.5, 0.0);
+        let vs = sliver_fixed.topology.prim_offsets[pi] as usize;
+        assert!(
+            sl_vn[vs].dot(expected_out) > 0.0,
+            "sliver prevented outward flip on face {pi}"
+        );
+    }
+}
+
+#[test]
+fn v05_coplanar_fwn_merge_normals_and_hole_punched_extrude() {
+    use polyinvoker_geo::Topology;
+
+    // 1. Coplanar-patch FWN: beveled box minus off-center bore via `boolean` must keep top planar
+    // triangles razor-flat (`N.y > 0.999`) even on sliver triangles touching the bevel/bore!
+    let plate = eval_bevel(
+        &eval_box(&BoxParams {
+            size: [0.10, 0.01, 0.10],
+            center: [0.0, 0.005, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap(),
+        &BevelParams {
+            width: 0.001,
+            segments: 2,
+            angle_threshold_deg: 35.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bore = eval_cylinder(&CylinderParams {
+        radius: 0.012,
+        height: 0.03,
+        center: [0.015, 0.005, 0.015],
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let bored = eval_boolean(
+        &[&plate, &bore],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            crease_angle_deg: 40.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&bored, "v05_bored_beveled_plate");
+    let bpos = bored.positions();
+    let bvn = bored
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    let mut top_vtx_checked = 0usize;
+    for pi in 0..bored.prim_count() {
+        let pts = bored.topology.prim_points(pi);
+        let max_y = pts
+            .iter()
+            .map(|&p| bpos[p as usize].y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = pts
+            .iter()
+            .map(|&p| bpos[p as usize].y)
+            .fold(f32::INFINITY, f32::min);
+        if (max_y - 0.01).abs() < 1e-4 && (min_y - 0.01).abs() < 1e-4 {
+            for vi in bored.topology.prim_vertex_range(pi) {
+                assert!(
+                    bvn[vi].y > 0.995,
+                    "top planar boolean vertex normal bent off-plane: {:?}",
+                    bvn[vi]
+                );
+                top_vtx_checked += 1;
+            }
+        }
+    }
+    assert!(
+        top_vtx_checked >= 12,
+        "expected top planar boolean vertices"
+    );
+
+    // 2. `eval_merge` mixing Vertex-@N box + Point-@N sweep + no-@N mesh must NEVER emit zero Vertex @N!
+    let bx = eval_box(&BoxParams {
+        size: [0.05, 0.05, 0.05],
+        center: [0.0, 0.025, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let path = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![[0.05, 0.025, 0.0], [0.15, 0.025, 0.0]],
+        samples: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let rod = eval_sweep(
+        &path,
+        None,
+        &SweepParams {
+            radius: 0.008,
+            sides: 12,
+            caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw_tri = Geometry::from_raw(
+        vec![
+            Vec3::new(0.2, 0.0, 0.0),
+            Vec3::new(0.25, 0.0, 0.0),
+            Vec3::new(0.2, 0.0, 0.05),
+        ],
+        Topology::from_polygons(&[[0u32, 1, 2]]),
+    )
+    .unwrap();
+    let merged = eval_merge(&[&bx, &rod, &raw_tri]).unwrap();
+    let mvn = merged
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    for (vi, &n) in mvn.iter().enumerate() {
+        assert!(
+            n.length_squared() > 0.9,
+            "merge produced zero/corrupted Vertex @N at vertex {vi}: {n:?}"
+        );
+    }
+
+    // 3. Multi-input hole-punched `extrude`: 100x100mm VESA plate with 4 M4 corner holes + center hole
+    // in ONE node -> watertight genus-5 2-manifold with zero booleans!
+    let outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.10,
+        depth: 0.10,
+        corner_radius: 0.01,
+        samples: 32,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut holes = Vec::new();
+    for &(hx, hz) in &[
+        (-0.0375f32, -0.0375f32),
+        (0.0375, -0.0375),
+        (0.0375, 0.0375),
+        (-0.0375, 0.0375),
+    ] {
+        holes.push(
+            eval_curve(&CurveParams {
+                mode: CurveMode::Ngon,
+                center: [hx, 0.0, hz],
+                radius: 0.0025,
+                sides: 12,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
+    holes.push(
+        eval_curve(&CurveParams {
+            mode: CurveMode::Ngon,
+            center: [0.0, 0.0, 0.0],
+            radius: 0.012,
+            sides: 20,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut extrude_inputs: Vec<&Geometry> = vec![&outer];
+    extrude_inputs.extend(holes.iter());
+    let vesa = eval_extrude_with_holes(
+        &extrude_inputs,
+        &ExtrudeParams {
+            distance: 0.006,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&vesa, "v05_vesa_5hole_extrude");
+    let vb = vesa.compute_bounds().unwrap();
+    assert!((vb.size()[0] - 0.10).abs() < 1e-4);
+    assert!((vb.size()[1] - 0.006).abs() < 1e-4);
+    assert!((vb.size()[2] - 0.10).abs() < 1e-4);
+    let vvn = vesa
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    assert!(vvn.iter().all(|n| n.length_squared() > 0.9));
+
+    // 4. Multi-step chamfered hole-punched plate (`steps = [[0.0, 0.005], [0.0008, 0.0008]]`) is also watertight!
+    let vesa_chamf = eval_extrude_with_holes(
+        &extrude_inputs,
+        &ExtrudeParams {
+            steps: vec![[0.0, 0.005], [0.0008, 0.0008]],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&vesa_chamf, "v05_vesa_5hole_chamfered_extrude");
+
+    // 5. v0.5 Review Regressions on Eberly hole elimination:
+    // (a) Sloped-edge trapezoid with 2 staggered holes (repro for downward bridge backside hit)
+    let trap_outer = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.2, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let h1 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.5, 0.0, -0.4],
+        radius: 0.1,
+        sides: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let h2 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.3, 0.0, 0.4],
+        radius: 0.1,
+        sides: 12,
+        ..Default::default()
+    })
+    .unwrap();
+    let trap_solid = eval_extrude_with_holes(
+        &[&trap_outer, &h1, &h2],
+        &ExtrudeParams {
+            distance: 0.2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&trap_solid, "v05_trapezoid_staggered_holes");
+
+    // (b) Diamond outer with 2 holes sharing the same bridge vertex `(1, 0, 0)` (vertex cone test)
+    let dia_outer = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        points: vec![
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0],
+        ],
+        closed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let dh1 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.2, 0.0, -0.3],
+        radius: 0.05,
+        sides: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let dh2 = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [-0.1, 0.0, 0.0],
+        radius: 0.05,
+        sides: 10,
+        ..Default::default()
+    })
+    .unwrap();
+    let dia_solid = eval_extrude_with_holes(
+        &[&dia_outer, &dh1, &dh2],
+        &ExtrudeParams {
+            distance: 0.1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&dia_solid, "v05_diamond_shared_bridge_vertex");
+
+    // (c) Reject outside hole, overlapping holes, and off-plane hole cleanly!
+    let outside_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [-2.0, 0.0, 0.0],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &outside_h], &ExtrudeParams::default()).is_err(),
+        "hole outside outer loop must error"
+    );
+    let overlap_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.55, 0.0, -0.4],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &h1, &overlap_h], &ExtrudeParams::default())
+            .is_err(),
+        "overlapping holes must error"
+    );
+    let offplane_h = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        center: [0.0, 0.5, 0.0],
+        radius: 0.1,
+        sides: 8,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        eval_extrude_with_holes(&[&trap_outer, &offplane_h], &ExtrudeParams::default()).is_err(),
+        "off-plane hole must error"
+    );
+
+    // 6. v0.5 Review Regressions on Coplanar-Patch FWN:
+    // (a) 256-segment cylinder must NOT chain around into a single flat patch!
+    let fine_cyl = eval_cylinder(&CylinderParams {
+        radius: 0.5,
+        height: 1.0,
+        segments: 256,
+        ..Default::default()
+    })
+    .unwrap();
+    let fine_n = eval_normals(
+        &fine_cyl,
+        &NormalsParams {
+            mode: NormalsMode::FaceWeighted,
+            crease_angle_deg: 42.0,
+            weight_power: 8.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fvn = fine_n
+        .get_attrib(AttributeDomain::Vertex, "N")
+        .unwrap()
+        .as_vec3()
+        .unwrap();
+    assert!(
+        fvn.iter()
+            .all(|n| n.is_finite() && n.length_squared() > 0.9)
+    );
+    // Opposite sides of the cylinder (+X and -X) must have opposite X normals!
+    let has_pos_x = fvn.iter().any(|n| n.x > 0.95);
+    let has_neg_x = fvn.iter().any(|n| n.x < -0.95);
+    assert!(
+        has_pos_x && has_neg_x,
+        "256-seg cylinder normals chained/collapsed!"
+    );
+
+    // (b) Extreme scales (`300m` site slab & `1mm` watch part) with `weight_power = 8.0` never overflow/underflow!
+    for sz in [300.0f32, 0.001f32] {
+        let bx = eval_box(&BoxParams {
+            size: [sz, sz * 0.2, sz],
+            center: [0.0, 0.0, 0.0],
+            divisions: [1, 1, 1],
+        })
+        .unwrap();
+        let bn = eval_normals(
+            &bx,
+            &NormalsParams {
+                mode: NormalsMode::FaceWeighted,
+                crease_angle_deg: 42.0,
+                weight_power: 8.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let bvn = bn
+            .get_attrib(AttributeDomain::Vertex, "N")
+            .unwrap()
+            .as_vec3()
+            .unwrap();
+        assert!(
+            bvn.iter()
+                .all(|n| n.is_finite() && n.length_squared() > 0.9)
+        );
+    }
+}
+
+#[test]
+fn v05_iter2_bevel_coplanar_and_scale_bounded_boolean_preservation() {
+    // 1. Extruded triangular gusset -> bevel(segments=1 & 3):
+    //    Triangulated flat caps have `run.len() >= 2` coplanar faces meeting corner vertices.
+    //    All hypotenuse bevel quads must stay strictly planar (zero diagonal bow-tie twist)
+    //    and watertight 2-manifold.
+    let gusset_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: true,
+        points: vec![[0.0, 0.0, 0.0], [0.08, 0.0, 0.0], [0.0, 0.08, 0.0]],
+        ..Default::default()
+    })
+    .unwrap();
+    let gusset_ext = eval_extrude(
+        &gusset_curve,
+        &ExtrudeParams {
+            direction: [0.0, 0.0, 1.0],
+            distance: 0.012,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let gusset_ch = eval_bevel(
+        &gusset_ext,
+        &BevelParams {
+            width: 0.002,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gusset_ch, "v05_iter2_gusset_chamfer");
+    // Every hypotenuse bevel polygon (centroid x>0.01, y>0.01, normal x>0.2, y>0.2, |z|>0.2)
+    // must have symmetric nx ≈ ny (tolerance < 0.01), proving zero bow-tie diagonal twisting!
+    let gp = gusset_ch.positions();
+    let mut hyp_count = 0usize;
+    for pi in 0..gusset_ch.prim_count() {
+        let pts = gusset_ch.topology.prim_points(pi);
+        if pts.len() < 3 {
+            continue;
+        }
+        let a = gp[pts[0] as usize];
+        let b = gp[pts[1] as usize];
+        let c = gp[pts[2] as usize];
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n.x > 0.2 && n.y > 0.2 && n.z.abs() > 0.2 {
+            hyp_count += 1;
+            assert!(
+                (n.x - n.y).abs() < 0.01,
+                "gusset hypotenuse bevel face twisted: normal={n:?}"
+            );
+            // Also verify quad planarity when 4 vertices!
+            if pts.len() == 4 {
+                let d = gp[pts[3] as usize];
+                let n2 = (c - a).cross(d - a).normalize_or_zero();
+                assert!(
+                    n.dot(n2) > 0.999,
+                    "gusset hypotenuse bevel quad non-planar: n1={n:?}, n2={n2:?}"
+                );
+            }
+        }
+    }
+    assert!(
+        hyp_count >= 2,
+        "expected >=2 hypotenuse bevel faces, got {hyp_count}"
+    );
+
+    let gusset_fillet = eval_bevel(
+        &gusset_ext,
+        &BevelParams {
+            width: 0.002,
+            segments: 3,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&gusset_fillet, "v05_iter2_gusset_fillet");
+
+    // 2. Concave L-bracket (polyline -> extrude -> bevel segments=1 & 2):
+    //    Exact inward miter at the concave 90-deg inner corner, watertight 2-manifold,
+    //    zero flipped or zero-area faces.
+    let l_curve = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: true,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [0.08, 0.0, 0.0],
+            [0.08, 0.0, 0.025],
+            [0.025, 0.0, 0.025],
+            [0.025, 0.0, 0.08],
+            [0.0, 0.0, 0.08],
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let l_ext = eval_extrude(
+        &l_curve,
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.02,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for segs in [1u32, 2] {
+        let l_bev = eval_bevel(
+            &l_ext,
+            &BevelParams {
+                width: 0.002,
+                segments: segs,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&l_bev, &format!("v05_iter2_concave_l_seg{segs}"));
+        let lp = l_bev.positions();
+        // Verify exact inward concave miter vertex exists on top cap `(0.023, 0.02, 0.023)` and zero degenerate faces.
+        let has_concave_miter = lp.iter().any(|p| {
+            (p.x - 0.023).abs() < 1e-4 && (p.y - 0.02).abs() < 1e-4 && (p.z - 0.023).abs() < 1e-4
+        });
+        assert!(
+            has_concave_miter,
+            "concave L-bracket seg={segs} missing exact inward miter vertex at (0.023, 0.02, 0.023)"
+        );
+        for pi in 0..l_bev.prim_count() {
+            let pts = l_bev.topology.prim_points(pi);
+            let a = lp[pts[0] as usize];
+            let b = lp[pts[1] as usize];
+            let c = lp[pts[2] as usize];
+            let area = 0.5 * (b - a).cross(c - a).length();
+            assert!(area > 1e-12, "concave L seg={segs} degenerate face {pi}");
+        }
+    }
+
+    // 3. Perforated mounting ear (outer rounded_rect + inner rounded_rect slot -> extrude -> bevel):
+    //    Curved arc rims must retain uniform bevel width without chord-length waving.
+    let ear_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.08,
+        depth: 0.04,
+        corner_radius: 0.008,
+        samples: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_slot = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.03,
+        depth: 0.01,
+        corner_radius: 0.0049,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_ext = eval_extrude_with_holes(
+        &[&ear_outer, &ear_slot],
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.01,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for segs in [1u32, 2] {
+        let ear_bev = eval_bevel(
+            &ear_ext,
+            &BevelParams {
+                width: 0.0015,
+                segments: segs,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_watertight_2manifold(&ear_bev, &format!("v05_iter2_perforated_ear_bevel_s{segs}"));
+        // Outer top cap vertices (`y ≈ 0.01`) must be uniformly inset by ~0.0015 from `x = ±0.04, z = ±0.02`.
+        let ep = ear_bev.positions();
+        let top_max_x = ep
+            .iter()
+            .filter(|p| (p.y - 0.01).abs() < 1e-4)
+            .map(|p| p.x.abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            (top_max_x - (0.04 - 0.0015)).abs() < 2e-4,
+            "perforated ear seg={segs} outer bevel width non-uniform: top_max_x={top_max_x}"
+        );
+    }
+
+    // 4. Subdivided 180-deg collinear beveled box (`divisions = [2, 1, 2]`):
+    //    Mid-edge collinear vertices must offset straight inward instead of pinching at 0.
+    let sbox = eval_box(&BoxParams {
+        size: [0.08, 0.04, 0.06],
+        center: [0.0, 0.02, 0.0],
+        divisions: [2, 1, 2],
+    })
+    .unwrap();
+    let sbox_bev = eval_bevel(
+        &sbox,
+        &BevelParams {
+            width: 0.003,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&sbox_bev, "v05_iter2_subdiv_box_bevel");
+    // Top face vertices (y == 0.04) must ALL be inset from x = ±0.04 and z = ±0.03!
+    let sp = sbox_bev.positions();
+    for &p in sp {
+        if (p.y - 0.04).abs() < 1e-4 {
+            assert!(
+                p.x.abs() <= 0.04 - 0.0025 && p.z.abs() <= 0.03 - 0.0025,
+                "collinear mid-edge vertex failed to offset inward: {p:?}"
+            );
+        }
+    }
+
+    // 5. Scale-bounded boolean simplify preserves mm-scale M3 hex socket cap screw:
+    //    Revolved 5mm-diameter bolt head minus 2.9mm-diameter × 1.1mm-deep hex cutter must NOT
+    //    collapse the socket floor onto the cap rim (old blind `simplify(2e-3)` destroyed it!).
+    let r_head = 0.00250f32;
+    let r_shank = 0.00140f32;
+    let head_len = 0.00280f32;
+    let shank_len = 0.01200f32;
+    let bolt_prof = eval_curve(&CurveParams {
+        mode: CurveMode::Polyline,
+        closed: false,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [r_head - 0.0004, 0.0, 0.0],
+            [r_head, 0.0004, 0.0],
+            [r_head, head_len - 0.0002, 0.0],
+            [r_shank, head_len, 0.0],
+            [r_shank, head_len + shank_len - 0.0003, 0.0],
+            [r_shank - 0.0003, head_len + shank_len, 0.0],
+            [0.0, head_len + shank_len, 0.0],
+        ],
+        ..Default::default()
+    })
+    .unwrap();
+    let bolt_rev = eval_revolve(
+        &bolt_prof,
+        &RevolveParams {
+            segments: 24,
+            caps: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let bolt_body = eval_transform(
+        &eval_normals(
+            &bolt_rev,
+            &NormalsParams {
+                fix_winding: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            rotate_deg: [-90.0, 0.0, 0.0],
+            translate: [0.0, 0.0, head_len],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hex_c = eval_curve(&CurveParams {
+        mode: CurveMode::Ngon,
+        sides: 6,
+        radius: 0.00145,
+        ..Default::default()
+    })
+    .unwrap();
+    let hex_ext = eval_extrude(
+        &hex_c,
+        &ExtrudeParams {
+            direction: [0.0, 1.0, 0.0],
+            distance: 0.0026,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hex_cut = eval_transform(
+        &eval_normals(
+            &hex_ext,
+            &NormalsParams {
+                fix_winding: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            rotate_deg: [90.0, 0.0, 0.0],
+            translate: [0.0, 0.0, 0.0017],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let shcs = eval_boolean(
+        &[&bolt_body, &hex_cut],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&shcs, "v05_iter2_m3_shcs_socket");
+    // Socket floor at z = 0.0017 must exist as flat +Z triangles (`n.z > 0.99`) with total area
+    // matching a regular hexagon of radius 0.00145 (`3*sqrt(3)/2 * r^2 ≈ 5.46e-6 m²`)!
+    let bp = shcs.positions();
+    let mut socket_floor_area = 0.0f32;
+    let mut interior_tent_tris = 0usize;
+    for pi in 0..shcs.prim_count() {
+        let pts = shcs.topology.prim_points(pi);
+        let a = bp[pts[0] as usize];
+        let b = bp[pts[1] as usize];
+        let c = bp[pts[2] as usize];
+        let cross = (b - a).cross(c - a);
+        let area = 0.5 * cross.length();
+        assert!(
+            area > 1e-12,
+            "SHCS boolean emitted degenerate triangle area={area:.3e}"
+        );
+        let n = cross.normalize_or_zero();
+        let ctr = (a + b + c) / 3.0;
+        let r = ctr.x.hypot(ctr.y);
+        if (ctr.z - 0.0017).abs() < 1e-4 && r < 0.0015 && n.z > 0.99 {
+            socket_floor_area += area;
+        }
+        // Any tilted non-wall/non-floor triangle spanning inside the socket cavity (`0.0017 < z < 0.0028`)
+        // indicates destructive `simplify` collapse!
+        if ctr.z > 0.00175 && ctr.z < 0.00275 && r < 0.0013 && n.z.abs() > 0.2 && n.z.abs() < 0.9 {
+            interior_tent_tris += 1;
+        }
+    }
+    let expected_hex_area = 1.5 * 3.0f32.sqrt() * 0.00145 * 0.00145;
+    assert!(
+        (socket_floor_area - expected_hex_area).abs() < expected_hex_area * 0.08,
+        "M3 hex socket floor collapsed or missing: got area={socket_floor_area:.3e}, expected≈{expected_hex_area:.3e}"
+    );
+    assert_eq!(
+        interior_tent_tris, 0,
+        "M3 hex socket has {interior_tent_tris} collapsed interior tent triangles!"
+    );
+
+    // 6. Micro-chamfered stepped ear union: must yield 0 degenerate faces (`area > 1e-12`).
+    let pad_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.0086,
+        depth: 0.0180,
+        corner_radius: 0.0034,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let micro_outer = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.014,
+        depth: 0.025,
+        corner_radius: 0.0042,
+        samples: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let micro_slot = eval_curve(&CurveParams {
+        mode: CurveMode::RoundedRect,
+        width: 0.0046,
+        depth: 0.0135,
+        corner_radius: 0.0023,
+        samples: 20,
+        ..Default::default()
+    })
+    .unwrap();
+    let ear_base = eval_bevel(
+        &eval_extrude_with_holes(
+            &[&micro_outer, &micro_slot],
+            &ExtrudeParams {
+                direction: [0.0, 1.0, 0.0],
+                distance: 0.0076,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &BevelParams {
+            width: 0.0005,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ear_pad = eval_transform(
+        &eval_bevel(
+            &eval_extrude_with_holes(
+                &[&pad_outer, &micro_slot],
+                &ExtrudeParams {
+                    direction: [0.0, 1.0, 0.0],
+                    distance: 0.0014,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            &BevelParams {
+                width: 0.0003,
+                segments: 1,
+                clamp_overlap: true,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        &TransformParams {
+            translate: [0.0, 0.0072, 0.0],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ear_union = eval_boolean(
+        &[&ear_base, &ear_pad],
+        &BooleanParams {
+            mode: BooleanMode::Union,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&ear_union, "v05_iter2_micro_ear_union");
+    let ep = ear_union.positions();
+    for pi in 0..ear_union.prim_count() {
+        let pts = ear_union.topology.prim_points(pi);
+        let area = 0.5
+            * (ep[pts[1] as usize] - ep[pts[0] as usize])
+                .cross(ep[pts[2] as usize] - ep[pts[0] as usize])
+                .length();
+        assert!(
+            area > 1e-12,
+            "micro ear boolean union emitted degenerate sliver face {pi} with area={area:.3e}"
+        );
+    }
+
+    // 7. Review P1 #1 Regression: Cylinder `eval_bevel(width > radius, clamp_overlap = true)`
+    //    must clamp to `< radius` via discrete rim curvature diameter and NEVER invert caps!
+    let slender_cyl = eval_cylinder(&CylinderParams {
+        radius: 0.005,
+        height: 0.05,
+        segments: 24,
+        ..Default::default()
+    })
+    .unwrap();
+    let cyl_bev = eval_bevel(
+        &slender_cyl,
+        &BevelParams {
+            width: 0.008,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&cyl_bev, "v05_iter2_cylinder_oversized_bevel");
+    let cp = cyl_bev.positions();
+    let mut found_top_cap = false;
+    let mut found_bot_cap = false;
+    for pi in 0..cyl_bev.prim_count() {
+        let pts = cyl_bev.topology.prim_points(pi);
+        if pts.len() >= 12 {
+            // Compute outward Newell normal of cap N-gon centered at pts[0].
+            let o = cp[pts[0] as usize];
+            let mut n = Vec3::ZERO;
+            let mut avg_y = 0.0f32;
+            for i in 0..pts.len() {
+                let p0 = cp[pts[i] as usize] - o;
+                let p1 = cp[pts[(i + 1) % pts.len()] as usize] - o;
+                n += p0.cross(p1);
+                avg_y += cp[pts[i] as usize].y;
+            }
+            avg_y /= pts.len() as f32;
+            let nn = n.normalize_or_zero();
+            if avg_y > 0.0 {
+                found_top_cap = true;
+                assert!(nn.y > 0.99, "cylinder top cap inverted! normal={nn:?}");
+            } else {
+                found_bot_cap = true;
+                assert!(nn.y < -0.99, "cylinder bottom cap inverted! normal={nn:?}");
+            }
+        }
+    }
+    assert!(
+        found_top_cap && found_bot_cap,
+        "expected both cylinder caps intact after clamped bevel"
+    );
+
+    // 8. Review P1 #2 Regression: Overhanging dovetail boss rising from flat base (concave saddle)
+    //    beveled must stay strictly 2-manifold (corner patches never reverse twin orientation!).
+    let base_slab = eval_box(&BoxParams {
+        size: [0.08, 0.015, 0.08],
+        center: [0.0, 0.0075, 0.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    // Inverted 4-sided frustum flared outward (`radius_top > radius_bottom`) creates 4 overhanging
+    // concave saddle corners where the flared walls meet the flat base slab.
+    let dovetail_flared = eval_cylinder(&CylinderParams {
+        radius: 0.014,
+        radius_top: Some(0.032),
+        height: 0.020,
+        segments: 4,
+        center: [0.0, 0.022, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    let overhang_union = eval_boolean(
+        &[&base_slab, &dovetail_flared],
+        &BooleanParams {
+            mode: BooleanMode::Union,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let overhang_bev = eval_bevel(
+        &overhang_union,
+        &BevelParams {
+            width: 0.001,
+            segments: 1,
+            clamp_overlap: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&overhang_bev, "v05_iter2_overhanging_dovetail_bevel");
+
+    // 9. Review P1 #3/#4 & P2 #4 Regression: 1mm micro-part boolean far from origin (10, 10, 10)
+    //    must preserve its 0.25mm recess without `eval_fuse(2e-5)` collapse or Newell cancellation.
+    let micro_outer = eval_box(&BoxParams {
+        size: [0.001, 0.001, 0.001],
+        center: [10.0, 10.0, 10.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let micro_cut = eval_box(&BoxParams {
+        size: [0.0005, 0.0005, 0.0005],
+        center: [10.0, 10.00035, 10.0],
+        divisions: [1, 1, 1],
+    })
+    .unwrap();
+    let micro_res = eval_boolean(
+        &[&micro_outer, &micro_cut],
+        &BooleanParams {
+            mode: BooleanMode::Subtract,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_watertight_2manifold(&micro_res, "v05_iter2_1mm_far_from_origin_boolean");
+    let mp = micro_res.positions();
+    let mut vol6 = 0.0f64;
+    let o = mp[0];
+    for pi in 0..micro_res.prim_count() {
+        let pts = micro_res.topology.prim_points(pi);
+        let a = mp[pts[0] as usize] - o;
+        let b = mp[pts[1] as usize] - o;
+        let c = mp[pts[2] as usize] - o;
+        vol6 += (a.x as f64) * ((b.y as f64) * (c.z as f64) - (b.z as f64) * (c.y as f64))
+            + (a.y as f64) * ((b.z as f64) * (c.x as f64) - (b.x as f64) * (c.z as f64))
+            + (a.z as f64) * ((b.x as f64) * (c.y as f64) - (b.y as f64) * (c.x as f64));
+    }
+    let vol = vol6 / 6.0;
+    // Expected volume = 1e-9 - (0.0005 * 0.0005 * 0.0004) = 9.0e-10 m³
+    assert!(
+        (vol - 9.0e-10).abs() < 5e-11,
+        "1mm boolean far from origin lost volume precision: got {vol:.3e}, expected ~9.0e-10"
+    );
+}

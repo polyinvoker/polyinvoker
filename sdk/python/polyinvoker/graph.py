@@ -37,11 +37,16 @@ def _vec_or_expr(value: Any) -> Any:
     return value
 
 
-def _half_scalar(value: Any) -> Any:
+def _as_scalar_expr(value: Any) -> Any:
     if isinstance(value, str) and value.startswith("$"):
-        inner = value[6:-1].strip() if value.startswith("$eval(") and value.endswith(")") else value[1:]
-        return EvalExpr(f"({inner}) * 0.5")
-    return value * 0.5
+        if value.startswith("$eval(") and value.endswith(")"):
+            return EvalExpr(value[6:-1].strip())
+        return ParamRef(value[1:])
+    return value
+
+
+def _half_scalar(value: Any) -> Any:
+    return _as_scalar_expr(value) * 0.5
 
 
 def _flatten_inputs(items: Sequence[Any]) -> list[Any]:
@@ -246,6 +251,28 @@ class NodeRef:
             name=name,
         )
 
+    def align_ground(self, *, center_xz: bool = False, group: str | None = None, name: str | None = None) -> "NodeRef":
+        """Seat geometry on `Y = 0` (`align="ground"` or `"ground_center"`)."""
+        return self.transform(
+            align="ground_center" if center_xz else "ground",
+            group=group,
+            name=name,
+        )
+
+    def center_origin(self, *, xz_only: bool = False, group: str | None = None, name: str | None = None) -> "NodeRef":
+        """Center geometry around the origin (`align="center"` or `"center_xz"`)."""
+        return self.transform(
+            align="center_xz" if xz_only else "center",
+            group=group,
+            name=name,
+        )
+
+    def fix_winding(self, *, name: str | None = None, **params: Any) -> "NodeRef":
+        """Unify manifold winding outward and recompute normals (`normals(fix_winding=True)`)."""
+        params = dict(params)
+        params["fix_winding"] = True
+        return self.normals(name=name, **params)
+
     def tag_material(self, material: Any, *, group: str | None = None, name: str | None = None) -> "NodeRef":
         return self.attrib_create(
             domain="primitive",
@@ -282,6 +309,7 @@ class NodeRef:
         scale: Sequence[Any] | None = None,
         uniform_scale: Any = None,
         pivot: Sequence[Any] | None = None,
+        align: str | None = None,
         group: str | None = None,
         name: str | None = None,
     ) -> "NodeRef":
@@ -292,6 +320,7 @@ class NodeRef:
             scale=scale,
             uniform_scale=uniform_scale,
             pivot=pivot,
+            align=align,
             group=group,
             name=name,
         )
@@ -308,8 +337,8 @@ class NodeRef:
     def blast(self, *, name: str | None = None, **params: Any) -> "NodeRef":
         return self._owner.blast(self, name=name, **params)
 
-    def extrude(self, *, name: str | None = None, **params: Any) -> "NodeRef":
-        return self._owner.extrude(self, name=name, **params)
+    def extrude(self, *holes: Any, name: str | None = None, **params: Any) -> "NodeRef":
+        return self._owner.extrude(self, *holes, name=name, **params)
 
     def subdivide(self, *, name: str | None = None, **params: Any) -> "NodeRef":
         return self._owner.subdivide(self, name=name, **params)
@@ -681,23 +710,282 @@ class _GraphBuilder:
         height_segments: Any = None,
         caps: bool | None = None,
         center: Any = None,
+        axis: str = "y",
         grounded: bool = False,
         name: str | None = None,
     ) -> NodeRef:
-        if grounded and center is None:
-            h = 1.0 if height is None else height
-            center = [0.0, _half_scalar(h), 0.0]
-        return self.node(
+        ax = axis.strip().lower()
+        if ax not in ("x", "y", "z"):
+            raise ValueError(f"cylinder axis must be 'x', 'y', or 'z', got {axis!r}")
+        if ax == "y":
+            if grounded and center is None:
+                h = 1.0 if height is None else height
+                center = [0.0, _half_scalar(h), 0.0]
+            return self.node(
+                "cylinder",
+                name=name,
+                radius=radius,
+                radius_top=radius_top,
+                height=height,
+                segments=segments,
+                height_segments=height_segments,
+                caps=caps,
+                center=_vec_or_expr(center),
+            )
+        # Axis-oriented cylinder along X or Z: emit origin-centered Y cylinder then rotate + translate.
+        raw_name = f"{name}__raw" if name else None
+        cyl = self.node(
             "cylinder",
-            name=name,
+            name=raw_name,
             radius=radius,
             radius_top=radius_top,
             height=height,
             segments=segments,
             height_segments=height_segments,
             caps=caps,
-            center=_vec_or_expr(center),
+            center=[0.0, 0.0, 0.0],
         )
+        rot = [0.0, 0.0, -90.0] if ax == "x" else [90.0, 0.0, 0.0]
+        if grounded and center is None:
+            return cyl.transform(rotate_deg=rot, align="ground", name=name)
+        return cyl.transform(
+            rotate_deg=rot,
+            translate=_vec_or_expr(center) if center is not None else None,
+            name=name,
+        )
+
+    def stadium(
+        self,
+        length: Any,
+        width: Any,
+        thickness: Any,
+        *,
+        axis: str = "y",
+        center: Any = None,
+        grounded: bool = False,
+        chamfer: Any = 0.0,
+        samples: Any = 32,
+        name: str | None = None,
+    ) -> NodeRef:
+        """Create a watertight rounded-slot / obround solid (zero 3D booleans)."""
+        return self.perforated_plate(
+            length,
+            width,
+            thickness,
+            corner_radius=_half_scalar(width),
+            holes=(),
+            axis=axis,
+            center=center,
+            grounded=grounded,
+            chamfer=chamfer,
+            samples=samples,
+            name=name,
+        )
+
+    def perforated_plate(
+        self,
+        width: Any,
+        depth: Any,
+        thickness: Any,
+        *,
+        corner_radius: Any = 0.0,
+        holes: Sequence[Any] = (),
+        axis: str = "y",
+        center: Any = None,
+        grounded: bool = False,
+        chamfer: Any = 0.0,
+        samples: Any = 32,
+        hole_sides: Any = 16,
+        name: str | None = None,
+    ) -> NodeRef:
+        """Create a watertight plate with optional rounded corners, chamfers, and 0+ through-holes
+        using a single multi-input hole-punched `extrude` (zero 3D CSG booleans!).
+
+        Each item in `holes` may be:
+        - `(u, v, radius)` or `(u, v, radius, sides)` in the plate's local 2D plane (`XZ` before axis rotation),
+        - a dict `{"u": ..., "v": ..., "radius": ..., "sides": ...}`, or
+        - an existing closed `NodeRef` curve lying in the `Y = 0` plane.
+        """
+        ax = axis.strip().lower()
+        if ax not in ("x", "y", "z"):
+            raise ValueError(f"perforated_plate axis must be 'x', 'y', or 'z', got {axis!r}")
+        prefix = _sanitize_name(name) if name else None
+        outer_curve = self.curve(
+            mode="rounded_rect",
+            width=width,
+            depth=depth,
+            corner_radius=corner_radius,
+            center=[0.0, 0.0, 0.0],
+            samples=samples,
+            name=f"{prefix}__outer" if prefix else None,
+        )
+        hole_nodes: list[NodeRef] = []
+        for idx, h in enumerate(holes):
+            if isinstance(h, NodeRef):
+                hole_nodes.append(h)
+            elif isinstance(h, Mapping):
+                u = h.get("u", h.get("x", 0.0))
+                v = h.get("v", h.get("z", 0.0))
+                r = h["radius"]
+                s = h.get("sides", hole_sides)
+                hole_nodes.append(
+                    self.curve(
+                        mode="ngon",
+                        center=[u, 0.0, v],
+                        radius=r,
+                        sides=s,
+                        name=f"{prefix}__hole_{idx}" if prefix else None,
+                    )
+                )
+            elif isinstance(h, Sequence) and not isinstance(h, (str, bytes, bytearray)) and len(h) in (3, 4):
+                u, v, r = h[0], h[1], h[2]
+                s = h[3] if len(h) == 4 else hole_sides
+                hole_nodes.append(
+                    self.curve(
+                        mode="ngon",
+                        center=[u, 0.0, v],
+                        radius=r,
+                        sides=s,
+                        name=f"{prefix}__hole_{idx}" if prefix else None,
+                    )
+                )
+            else:
+                raise TypeError(
+                    "perforated_plate holes items must be (u, v, radius[, sides]), dict, or NodeRef"
+                )
+
+        t_expr = _as_scalar_expr(thickness)
+        ch_expr = 0.0 if chamfer is None else _as_scalar_expr(chamfer)
+        if isinstance(ch_expr, (int, float)):
+            if ch_expr < 0.0:
+                raise ValueError(f"perforated_plate chamfer must be >= 0, got {ch_expr!r}")
+            if ch_expr > 0.0:
+                if isinstance(t_expr, (int, float)) and ch_expr >= t_expr:
+                    raise ValueError(
+                        f"perforated_plate chamfer ({ch_expr}) must be < thickness ({t_expr})"
+                    )
+                extr_kwargs: dict[str, Any] = {
+                    "steps": [[0.0, t_expr - ch_expr], [ch_expr, ch_expr]]
+                }
+            else:
+                extr_kwargs = {"distance": t_expr}
+        else:
+            # Guard parametric chamfer so runtime 0 or >= thickness never produces degenerate steps.
+            from .expr import expr_clamp, expr_max
+
+            safe_ch = expr_clamp(ch_expr, 1e-5, t_expr * 0.49)
+            extr_kwargs = {
+                "steps": [[0.0, expr_max(t_expr - safe_ch, 1e-5)], [safe_ch, safe_ch]]
+            }
+
+        need_xform = ax != "y" or center is not None or not grounded
+        solid = self.extrude(
+            outer_curve,
+            *hole_nodes,
+            name=f"{prefix}__extr" if (prefix and need_xform) else name,
+            **extr_kwargs,
+        )
+        if not need_xform:
+            return solid
+
+        # Center thickness around local Y=0 consistently across all axes (`x`, `y`, `z`).
+        half_t = _half_scalar(t_expr)
+        if ax == "y":
+            if grounded and center is None:
+                return solid.transform(align="ground", name=name)
+            if center is None:
+                return solid.transform(translate=[0.0, -half_t, 0.0], name=name)
+            if isinstance(center, Sequence) and not isinstance(center, (str, _ExprBase)):
+                cy = _as_scalar_expr(center[1]) - half_t
+                return solid.transform(
+                    translate=[_as_scalar_expr(center[0]), cy, _as_scalar_expr(center[2])],
+                    name=name,
+                )
+            centered = solid.transform(
+                translate=[0.0, -half_t, 0.0],
+                name=f"{prefix}__ctr" if prefix else None,
+            )
+            return centered.transform(translate=_vec_or_expr(center), name=name)
+
+        rot = [0.0, 0.0, -90.0] if ax == "x" else [90.0, 0.0, 0.0]
+        centered = solid.transform(
+            translate=[0.0, -half_t, 0.0],
+            name=f"{prefix}__ctr" if prefix else None,
+        )
+        if grounded and center is None:
+            return centered.transform(rotate_deg=rot, align="ground", name=name)
+        return centered.transform(
+            rotate_deg=rot,
+            translate=_vec_or_expr(center) if center is not None else None,
+            name=name,
+        )
+
+    def link_between(
+        self,
+        p0: Sequence[Any],
+        p1: Sequence[Any],
+        *,
+        radius: Any = 0.01,
+        sides: Any = 16,
+        caps: bool = True,
+        name: str | None = None,
+    ) -> NodeRef:
+        """Connect any two 3D points `p0 -> p1` (static or `$eval` parametric!) with a watertight
+        cylindrical rod/strut using native `curve` + `sweep` + crisp FWN end-cap normals."""
+        prefix = _sanitize_name(name) if name else None
+        backbone = self.curve(
+            mode="polyline",
+            points=[_vec_or_expr(p0), _vec_or_expr(p1)],
+            samples=2,
+            name=f"{prefix}__path" if prefix else None,
+        )
+        swept = self.sweep(
+            backbone,
+            radius=radius,
+            sides=sides,
+            caps=caps,
+            name=f"{prefix}__sweep" if prefix else None,
+        )
+        return swept.normals(mode="face_weighted", crease_angle_deg=42.0, name=name)
+
+    def beam_between(
+        self,
+        p0: Sequence[Any],
+        p1: Sequence[Any],
+        *,
+        width: Any = 0.03,
+        height: Any = 0.02,
+        corner_radius: Any = 0.004,
+        samples: Any = 16,
+        caps: bool = True,
+        name: str | None = None,
+    ) -> NodeRef:
+        """Connect any two 3D points `p0 -> p1` (static or `$eval` parametric!) with a watertight
+        outward-oriented rounded rectangular boom using native 2-input `sweep` + crisp FWN normals."""
+        prefix = _sanitize_name(name) if name else None
+        backbone = self.curve(
+            mode="polyline",
+            points=[_vec_or_expr(p0), _vec_or_expr(p1)],
+            samples=2,
+            name=f"{prefix}__path" if prefix else None,
+        )
+        # `rounded_rect` emits a CCW loop in XZ, which `eval_sweep` reads directly as CCW 2D `(x, z)`
+        # preserving outward winding (rotating +90 around X would flip it CW/inside-out!).
+        profile_xz = self.curve(
+            mode="rounded_rect",
+            width=width,
+            depth=height,
+            corner_radius=corner_radius,
+            samples=samples,
+            name=f"{prefix}__prof" if prefix else None,
+        )
+        swept = self.sweep(
+            backbone,
+            profile_xz,
+            caps=caps,
+            name=f"{prefix}__sweep" if prefix else None,
+        )
+        return swept.normals(mode="face_weighted", crease_angle_deg=42.0, name=name)
 
     def import_glb(self, path: str | Path, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("import_glb", name=name, path=str(path), **params)
@@ -715,6 +1003,7 @@ class _GraphBuilder:
         scale: Any = None,
         uniform_scale: Any = None,
         pivot: Any = None,
+        align: str | None = None,
         group: str | None = None,
         name: str | None = None,
     ) -> NodeRef:
@@ -727,6 +1016,7 @@ class _GraphBuilder:
             scale=_vec_or_expr(scale),
             uniform_scale=uniform_scale,
             pivot=_vec_or_expr(pivot),
+            align=align,
             group=group,
         )
 
@@ -751,8 +1041,10 @@ class _GraphBuilder:
     def blast(self, inp: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("blast", inp, name=name, **params)
 
-    def extrude(self, inp: Any, *, name: str | None = None, **params: Any) -> NodeRef:
-        return self.node("extrude", inp, name=name, **params)
+    def extrude(self, inp: Any, *holes: Any, name: str | None = None, **params: Any) -> NodeRef:
+        flat_holes = _flatten_inputs(holes)
+        ins: Any = [inp, *flat_holes] if flat_holes else inp
+        return self.node("extrude", ins, name=name, **params)
 
     def subdivide(self, inp: Any, *, name: str | None = None, **params: Any) -> NodeRef:
         return self.node("subdivide", inp, name=name, **params)
@@ -1191,6 +1483,14 @@ class Graph(_GraphBuilder):
     @property
     def node_names(self) -> list[str]:
         return list(self._nodes.keys())
+
+    @property
+    def output(self) -> OutputSpec | None:
+        return self._output
+
+    @property
+    def assertions(self) -> list[str]:
+        return list(self._output.assertions) if self._output is not None else []
 
     def to_dict(self) -> dict[str, Any]:
         doc: dict[str, Any] = {}

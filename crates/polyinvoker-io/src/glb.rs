@@ -1393,7 +1393,7 @@ impl GltfBuilder {
         let root = GltfRoot {
             asset: GltfAsset {
                 version: "2.0",
-                generator: "PolyInvoker v0.3.0",
+                generator: concat!("PolyInvoker v", env!("CARGO_PKG_VERSION")),
             },
             extensions_used,
             extensions_required,

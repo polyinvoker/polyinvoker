@@ -1393,6 +1393,229 @@ fn cap_closed_polylines_for_extrude(
     Ok(Some((sheet, override_group)))
 }
 
+fn extract_closed_polyline_loops(geo: &Geometry) -> Vec<Vec<Vec3>> {
+    let positions = geo.positions();
+    let mut loops = Vec::new();
+    for p_idx in 0..geo.prim_count() {
+        let PrimKind::Polyline { closed } = geo.topology.prim_kind(p_idx) else {
+            continue;
+        };
+        let pts = geo.topology.prim_points(p_idx);
+        if pts.len() < 3 {
+            continue;
+        }
+        let is_loop = closed
+            || positions[pts[0] as usize]
+                .distance_squared(positions[*pts.last().unwrap() as usize])
+                <= 1e-10;
+        if !is_loop {
+            continue;
+        }
+        let mut ring: Vec<Vec3> = Vec::with_capacity(pts.len());
+        for &idx in pts {
+            let p = positions[idx as usize];
+            if ring
+                .last()
+                .is_none_or(|prev| prev.distance_squared(p) > 1e-10)
+            {
+                ring.push(p);
+            }
+        }
+        while ring.len() >= 2 && ring[0].distance_squared(*ring.last().unwrap()) <= 1e-10 {
+            ring.pop();
+        }
+        if ring.len() >= 3 {
+            loops.push(ring);
+        }
+    }
+    loops
+}
+
+/// Multi-input `extrude`: with 1 input behaves identically to [`eval_extrude`]; with 2+ inputs
+/// treats `inputs[0]` as a closed outer profile curve and `inputs[1..]` as coplanar inner hole
+/// curves, capping the perforated planar face with Eberly hole elimination and extruding into a
+/// single watertight 2-manifold solid (with zero 3D CSG booleans!).
+pub fn eval_extrude_with_holes(
+    inputs: &[&Geometry],
+    params: &ExtrudeParams,
+) -> Result<Geometry, OpError> {
+    if inputs.is_empty() {
+        return Err(OpError::InputCountMismatch {
+            op: "extrude",
+            expected: "at least 1",
+            actual: 0,
+        });
+    }
+    if inputs.len() == 1 {
+        return eval_extrude(inputs[0], params);
+    }
+    if params.group.is_some() {
+        return Err(OpError::InvalidParam {
+            op: "extrude",
+            param: "group",
+            reason: "group selection is not supported on multi-input hole-punched curve extrude"
+                .to_string(),
+        });
+    }
+
+    crate::limits::EvalLimits::require_finite_vec3("extrude", "direction", params.direction)?;
+    let fixed_dir = {
+        let d = Vec3::from_array(params.direction);
+        if d.length_squared() > 1e-12 {
+            d.normalize()
+        } else {
+            Vec3::Y
+        }
+    };
+
+    let outer_loops = extract_closed_polyline_loops(inputs[0]);
+    if outer_loops.len() != 1 {
+        return Err(OpError::InvalidParam {
+            op: "extrude",
+            param: "inputs",
+            reason: format!(
+                "multi-input extrude with holes expects input 0 to contain exactly 1 closed outer profile curve (found {})",
+                outer_loops.len()
+            ),
+        });
+    }
+
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut outer_ring: Vec<u32> = Vec::with_capacity(outer_loops[0].len());
+    for &p in &outer_loops[0] {
+        outer_ring.push(positions.len() as u32);
+        positions.push(p);
+    }
+
+    let n_raw =
+        crate::normals::polygon_newell_twice_area_vec(&positions, &outer_ring).normalize_or_zero();
+    if n_raw == Vec3::ZERO {
+        return Err(OpError::InvalidParam {
+            op: "extrude",
+            param: "inputs",
+            reason: "outer profile curve is degenerate/collinear".to_string(),
+        });
+    }
+    let pref = if fixed_dir.dot(n_raw).abs() > 1e-4 {
+        fixed_dir
+    } else if n_raw.z.abs() > 1e-4 {
+        Vec3::Z
+    } else if n_raw.y.abs() > 1e-4 {
+        Vec3::Y
+    } else {
+        Vec3::X
+    };
+    let plane_n = if n_raw.dot(pref) < 0.0 {
+        outer_ring.reverse();
+        -n_raw
+    } else {
+        n_raw
+    };
+    let plane_origin = positions[outer_ring[0] as usize];
+    let outer_diag = {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &idx in &outer_ring {
+            let p = positions[idx as usize];
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        (hi - lo).length().max(1e-4)
+    };
+    let plane_tol = (outer_diag * 1e-2).max(1e-3);
+    for &idx in &outer_ring {
+        let d = (positions[idx as usize] - plane_origin).dot(plane_n).abs();
+        if d > plane_tol {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: format!(
+                    "outer profile curve is non-planar (deviation {d:.4}m exceeds tolerance {plane_tol:.4}m)"
+                ),
+            });
+        }
+    }
+
+    let mut hole_rings: Vec<Vec<u32>> = Vec::new();
+    for hole_geo in &inputs[1..] {
+        let loops = extract_closed_polyline_loops(hole_geo);
+        if loops.is_empty() {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole input contains no closed polyline curves".to_string(),
+            });
+        }
+        for loop_pts in loops {
+            let mut ring = Vec::with_capacity(loop_pts.len());
+            for p in loop_pts {
+                let signed_d = (p - plane_origin).dot(plane_n);
+                if signed_d.abs() > plane_tol {
+                    return Err(OpError::InvalidParam {
+                        op: "extrude",
+                        param: "inputs",
+                        reason: format!(
+                            "hole profile curve must be coplanar with outer curve (off-plane distance {:.4}m > tolerance {:.4}m)",
+                            signed_d.abs(),
+                            plane_tol
+                        ),
+                    });
+                }
+                let projected = p - plane_n * signed_d;
+                ring.push(positions.len() as u32);
+                positions.push(projected);
+            }
+            hole_rings.push(ring);
+        }
+    }
+
+    let tris = crate::loft_thicken::triangulate_planar_loop_with_holes_3d(
+        &positions,
+        &outer_ring,
+        &hole_rings,
+        plane_n,
+    )?;
+    if tris.is_empty() {
+        return Err(OpError::InvalidParam {
+            op: "extrude",
+            param: "inputs",
+            reason: "failed to triangulate perforated planar profile".to_string(),
+        });
+    }
+
+    crate::limits::EvalLimits::check_output_budget(
+        "extrude",
+        "inputs",
+        positions.len(),
+        tris.len(),
+    )?;
+    let mut sheet = Geometry::from_points_and_polygons(positions, &tris)?;
+    // Propagate any constant detail/prim material from outer curve if present.
+    if let Some(mat_col) = inputs[0].get_attrib(AttributeDomain::Primitive, "material")
+        && let Some(strs) = mat_col.as_strings()
+        && let Some(first_mat) = strs.first()
+    {
+        sheet.insert_attrib(
+            AttributeDomain::Primitive,
+            "material",
+            AttributeColumn::from_strings(vec![first_mat.clone(); sheet.prim_count()]),
+        )?;
+    }
+
+    let mut out = eval_extrude(&sheet, params)?;
+    out = crate::normals::eval_normals(
+        &out,
+        &crate::normals::NormalsParams {
+            mode: crate::normals::NormalsMode::FaceWeighted,
+            crease_angle_deg: 42.0,
+            weight_power: 2.0,
+            ..Default::default()
+        },
+    )?;
+    out.validate()?;
+    Ok(out)
+}
+
 pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry, OpError> {
     crate::limits::EvalLimits::require_finite_vec3("extrude", "direction", params.direction)?;
     let fixed_dir = {
@@ -1415,7 +1638,7 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
     let mut out = if params.steps.is_empty() {
         let mut step_params = params.clone();
         step_params.group = first_group;
-        eval_extrude_single(working_input, &step_params, !from_closed_curve)?
+        eval_extrude_single(working_input, &step_params, false)?
     } else {
         if params.steps.len() > crate::limits::EvalLimits::MAX_EXTRUDE_DIVISIONS as usize {
             return Err(OpError::InvalidParam {
@@ -1480,19 +1703,14 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
         }
         let mut finished = cur.unwrap();
         finished.insert_group("extrude_side", AttributeDomain::Primitive, acc_side)?;
-        if !from_closed_curve
-            && (finished.get_attrib(AttributeDomain::Point, "N").is_some()
-                || finished
-                    .get_attrib(AttributeDomain::Primitive, "N")
-                    .is_some())
-        {
-            crate::normals::refresh_deformed_normals(&mut finished, 42.0, 1.5)?;
-        }
         finished
     };
 
     out.groups.remove("__extrude_capped");
-    if from_closed_curve {
+    let had_vtx_n = input.get_attrib(AttributeDomain::Vertex, "N").is_some();
+    let had_pt_or_prim_n = out.get_attrib(AttributeDomain::Point, "N").is_some()
+        || out.get_attrib(AttributeDomain::Primitive, "N").is_some();
+    if from_closed_curve || had_vtx_n {
         out = crate::normals::eval_normals(
             &out,
             &crate::normals::NormalsParams {
@@ -1502,6 +1720,8 @@ pub fn eval_extrude(input: &Geometry, params: &ExtrudeParams) -> Result<Geometry
                 ..Default::default()
             },
         )?;
+    } else if had_pt_or_prim_n {
+        crate::normals::refresh_deformed_normals(&mut out, 42.0, 2.0)?;
     }
     out.validate()?;
     Ok(out)
@@ -1972,11 +2192,28 @@ fn eval_extrude_single(
         groups,
         prototypes: input.prototypes.clone(),
     };
-    if refresh_normals
-        && (out.get_attrib(AttributeDomain::Point, "N").is_some()
-            || out.get_attrib(AttributeDomain::Primitive, "N").is_some())
-    {
-        crate::normals::refresh_deformed_normals(&mut out, 42.0, 1.5)?;
+    let had_any_normals = input.get_attrib(AttributeDomain::Vertex, "N").is_some()
+        || input.get_attrib(AttributeDomain::Point, "N").is_some()
+        || input.get_attrib(AttributeDomain::Primitive, "N").is_some();
+    if refresh_normals && had_any_normals {
+        let empty_hard = HashSet::new();
+        let vtx_n = crate::normals::compute_polygon_vertex_normals(
+            &out,
+            crate::normals::NormalsMode::FaceWeighted,
+            42.0,
+            2.0,
+            &empty_hard,
+        );
+        out.insert_attrib(
+            AttributeDomain::Vertex,
+            "N",
+            AttributeColumn::from_vec3(vtx_n),
+        )?;
+        if out.get_attrib(AttributeDomain::Point, "N").is_some()
+            || out.get_attrib(AttributeDomain::Primitive, "N").is_some()
+        {
+            crate::normals::refresh_deformed_normals(&mut out, 42.0, 2.0)?;
+        }
     }
     out.validate()?;
     Ok(out)
@@ -2424,11 +2661,21 @@ pub fn eval_sweep(
         }
 
         if params.caps && profile_closed && !path_closed {
+            // Compute 2D signed area of `profile_2d` so both start and end cap UVs always have
+            // positive (+CCW) winding and never trigger `uv_flipped_faces` under `--strict`.
+            let mut prof_area2 = 0.0f32;
+            for i in 0..profile_2d.len() {
+                let p0 = profile_2d[i];
+                let p1 = profile_2d[(i + 1) % profile_2d.len()];
+                prof_area2 += p0.x * p1.y - p1.x * p0.y;
+            }
+            let uv_scale = params.radius.max(1e-5) * 2.0;
             let first_ring = &station_rings[0];
             if first_ring.len() >= 3 && first_ring[0] != first_ring[1] {
                 let cap: Vec<u32> = first_ring.iter().rev().copied().collect();
+                let mirror_x = if prof_area2 >= 0.0 { -1.0 } else { 1.0 };
                 for &p2 in profile_2d.iter().rev() {
-                    let uv = (p2 / (params.radius.max(1e-5) * 2.0)) + Vec2::splat(0.5);
+                    let uv = Vec2::new(p2.x * mirror_x, p2.y) / uv_scale + Vec2::splat(0.5);
                     out_vtx_uvs.push(uv);
                 }
                 out_polys.push(cap);
@@ -2436,8 +2683,9 @@ pub fn eval_sweep(
             let last_ring = &station_rings[m - 1];
             if last_ring.len() >= 3 && last_ring[0] != last_ring[1] {
                 let cap = last_ring.clone();
+                let mirror_x = if prof_area2 >= 0.0 { 1.0 } else { -1.0 };
                 for &p2 in &profile_2d {
-                    let uv = (p2 / (params.radius.max(1e-5) * 2.0)) + Vec2::splat(0.5);
+                    let uv = Vec2::new(p2.x * mirror_x, p2.y) / uv_scale + Vec2::splat(0.5);
                     out_vtx_uvs.push(uv);
                 }
                 out_polys.push(cap);

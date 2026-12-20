@@ -281,19 +281,47 @@ jobs:
           node /tmp/npm-smoke/node_modules/polyinvoker/bin/polyi.js schema list --category primitives >/dev/null
       - name: Publish packages to npm (Trusted Publishing OIDC)
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == true || github.event.inputs.publish_npm == 'true'
+        env:
+          VER: ${{ needs.verify.outputs.version }}
         run: |
-          VER="${{ needs.verify.outputs.version }}"
+          set -euo pipefail
           echo "Using npm $(npm --version) with GitHub Actions OIDC Trusted Publishing"
+          npm_version_exists() {
+            local spec="$1"
+            local resolved
+            resolved="$(npm view "$spec" version 2>/dev/null | tr -d '\r\n' || true)"
+            [ "$resolved" = "$VER" ]
+          }
           for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
             pkg="@polyinvoker/cli-${plat}"
-            if npm view "${pkg}@${VER}" version >/dev/null 2>&1; then
+            if npm_version_exists "${pkg}@${VER}"; then
               echo "Skipping ${pkg}@${VER} (already published)"
               continue
             fi
             echo "Publishing ${pkg}@${VER}..."
             (cd "dist/npm/platforms/${plat}" && npm publish --access public --provenance)
           done
-          if npm view "polyinvoker@${VER}" version >/dev/null 2>&1; then
+          echo "Waiting for all 5 platform packages to become visible on npm before publishing wrapper..."
+          for attempt in $(seq 1 24); do
+            missing_pkgs=()
+            for plat in darwin-arm64 darwin-x64 linux-x64 linux-arm64 win32-x64; do
+              pkg="@polyinvoker/cli-${plat}"
+              if ! npm_version_exists "${pkg}@${VER}"; then
+                missing_pkgs+=("$pkg")
+              fi
+            done
+            if [ "${#missing_pkgs[@]}" -eq 0 ]; then
+              echo "All 5 platform packages visible on npm (attempt ${attempt})."
+              break
+            fi
+            if [ "$attempt" -eq 24 ]; then
+              echo "::error::Timed out waiting for npm visibility of: ${missing_pkgs[*]} (rerun publish job once indexed)." >&2
+              exit 1
+            fi
+            echo "Waiting 10s for ${#missing_pkgs[@]} platform package(s) to index (${missing_pkgs[*]}) (attempt ${attempt}/24)..."
+            sleep 10
+          done
+          if npm_version_exists "polyinvoker@${VER}"; then
             echo "Skipping polyinvoker@${VER} (already published)"
           else
             echo "Publishing polyinvoker@${VER}..."
