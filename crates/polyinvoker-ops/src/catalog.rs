@@ -315,6 +315,11 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
             "Invoke an external `.toml`/`.json` kit or inline `[subgraphs.<name>]` with `$param` args.",
             { "op": "subgraph", "path": "examples/modules/weathering_vertex_channels.toml", "args": {} }
         ),
+        entry!(
+            "for_each", ["for_each_piece", "map_pieces", "apply_per_region"], "composition", "1+", ["partitioned_geometry", "optional_context_inputs..."],
+            "Partition input 0 by `piece_attrib` (`@region_id`, `@part_id`, or `\"__prim\"`), run a subgraph per piece (with optional `align_to_local_frame` OBB normalization and Detail metadata injection), and merge outputs deterministically.",
+            { "op": "for_each", "piece_attrib": "region_id", "subgraph": "panel_detail", "align_to_local_frame": true }
+        ),
     ]
 }
 

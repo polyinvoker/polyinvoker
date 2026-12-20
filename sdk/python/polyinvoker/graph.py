@@ -487,6 +487,37 @@ class NodeRef:
     def subgraph(self, subgraph_or_path: "Subgraph | str | Path", *extra_inputs: Any, args: Mapping[str, Any] | None = None, name: str | None = None, external: bool = False) -> "NodeRef":
         return self._owner.subgraph(subgraph_or_path, self, *extra_inputs, args=args, name=name, external=external)
 
+    def for_each(
+        self,
+        subgraph_or_path: "Subgraph | str | Path",
+        *extra_inputs: Any,
+        piece_attrib: str | None = None,
+        group: str | None = None,
+        align_to_local_frame: bool | None = None,
+        keep_unselected: bool | None = None,
+        max_pieces: int | None = None,
+        tag_piece_index: bool | None = None,
+        args: Mapping[str, Any] | None = None,
+        name: str | None = None,
+        external: bool = False,
+        register: bool = True,
+    ) -> "NodeRef":
+        return self._owner.for_each(
+            subgraph_or_path,
+            self,
+            *extra_inputs,
+            piece_attrib=piece_attrib,
+            group=group,
+            align_to_local_frame=align_to_local_frame,
+            keep_unselected=keep_unselected,
+            max_pieces=max_pieces,
+            tag_piece_index=tag_piece_index,
+            args=args,
+            name=name,
+            external=external,
+            register=register,
+        )
+
 
 # ---------------------------------------------------------------------------
 # Shared DAG builder base
@@ -1419,6 +1450,59 @@ class _GraphBuilder:
             name=name,
             path=str(path),
             args=dict(args) if args else None,
+        )
+
+    def for_each(
+        self,
+        subgraph_or_path: "Subgraph | str | Path",
+        *inputs: Any,
+        piece_attrib: str | None = None,
+        group: str | None = None,
+        align_to_local_frame: bool | None = None,
+        keep_unselected: bool | None = None,
+        max_pieces: int | None = None,
+        tag_piece_index: bool | None = None,
+        args: Mapping[str, Any] | None = None,
+        name: str | None = None,
+        external: bool = False,
+        register: bool = True,
+    ) -> NodeRef:
+        """Partitions input 0 by `piece_attrib` and runs `subgraph_or_path` independently per piece."""
+        flat = _flatten_inputs(inputs)
+        if not flat:
+            raise ValueError("for_each requires at least 1 input node")
+        extra_kw: dict[str, Any] = {}
+        if isinstance(subgraph_or_path, Subgraph):
+            if subgraph_or_path is self:
+                raise ValueError(f"Recursive for_each call to {subgraph_or_path.name!r} is not allowed")
+            sg_name = subgraph_or_path.name
+            if sg_name in self._subgraphs and self._subgraphs[sg_name] is not subgraph_or_path:
+                raise ValueError(
+                    f"Conflicting Subgraph objects share name {sg_name!r}; rename or register explicitly"
+                )
+            if register and sg_name not in self._subgraphs:
+                self.add_subgraph(subgraph_or_path)
+            extra_kw["subgraph"] = sg_name
+        elif isinstance(subgraph_or_path, Path) or external:
+            extra_kw["path"] = str(subgraph_or_path)
+        else:
+            s = str(subgraph_or_path)
+            if s.endswith(".toml") or s.endswith(".json") or "/" in s or "\\" in s:
+                extra_kw["path"] = s
+            else:
+                extra_kw["subgraph"] = s
+        return self.node(
+            "for_each",
+            flat,
+            name=name,
+            piece_attrib=piece_attrib,
+            group=group,
+            align_to_local_frame=align_to_local_frame,
+            keep_unselected=keep_unselected,
+            max_pieces=max_pieces,
+            tag_piece_index=tag_piece_index,
+            args=dict(args) if args else None,
+            **extra_kw,
         )
 
     # Compatibility alias

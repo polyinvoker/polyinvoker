@@ -1,6 +1,7 @@
 //! Declarative Graph IR parser, topological evaluator, and deterministic SHA-256 content-addressed cache.
 
 pub mod error;
+pub mod for_each;
 pub mod ir;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -649,26 +650,33 @@ impl DagEngine {
                 (hit, true)
             } else {
                 let mut input_geos: Vec<&Geometry> = Vec::with_capacity(def.inputs.len());
+                let mut input_arcs: Vec<Arc<Geometry>> = Vec::with_capacity(def.inputs.len());
                 let mut input_hashes: Vec<ContentHash> = Vec::with_capacity(def.inputs.len());
                 for inp in &def.inputs {
                     let g = evaluated
                         .get(inp)
                         .ok_or_else(|| DagError::UnknownTargetNode(inp.clone()))?;
                     input_geos.push(g.as_ref());
+                    input_arcs.push(Arc::clone(g));
                     input_hashes.push(self.content_hash_of(g));
                 }
 
-                let exec_key = compute_exec_key(&def.params, &input_hashes);
+                let exec_key = compute_exec_key(graph, &def.params, &input_hashes);
                 if let Some(semantic_hit) = self.cache_get(&exec_key) {
                     self.cache_insert(&[recipe_key], &semantic_hit);
                     (semantic_hit, true)
                 } else {
-                    let computed = execute_op(&def.params, &input_geos).map_err(|source| {
-                        DagError::NodeEval {
-                            node: node_name.clone(),
-                            source,
+                    let computed = match &def.params {
+                        OperatorParams::ForEach(fe) => {
+                            self.eval_for_each_node(graph, node_name, fe, &input_arcs, 0)?
                         }
-                    })?;
+                        _ => execute_op(&def.params, &input_geos).map_err(|source| {
+                            DagError::NodeEval {
+                                node: node_name.clone(),
+                                source,
+                            }
+                        })?,
+                    };
                     let arc_geo = Arc::new(computed);
                     self.cache_insert(&[recipe_key, exec_key], &arc_geo);
                     (arc_geo, false)
@@ -1025,6 +1033,96 @@ impl DagEngine {
             None,
         ))
     }
+
+    /// Evaluates an already-expanded subgraph using preloaded input geometries (for `for_each` iterations),
+    /// reusing the shared Tier-2 content-addressed geometry cache across identical pieces.
+    pub(crate) fn eval_expanded_with_preloaded(
+        &self,
+        graph: &GraphIr,
+        target: &str,
+        preloaded: &HashMap<String, Arc<Geometry>>,
+        for_each_depth: usize,
+    ) -> Result<Arc<Geometry>, DagError> {
+        // Topological sort of nodes in `graph`, treating `preloaded` names as already-available external inputs.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut active: HashSet<String> = HashSet::new();
+        let mut order: Vec<String> = Vec::new();
+        fn dfs(
+            node: &str,
+            graph: &GraphIr,
+            preloaded: &HashMap<String, Arc<Geometry>>,
+            visited: &mut HashSet<String>,
+            active: &mut HashSet<String>,
+            order: &mut Vec<String>,
+        ) -> Result<(), DagError> {
+            if preloaded.contains_key(node) || visited.contains(node) {
+                return Ok(());
+            }
+            if !active.insert(node.to_string()) {
+                return Err(DagError::CycleDetected(node.to_string()));
+            }
+            let def = graph
+                .nodes
+                .get(node)
+                .ok_or_else(|| DagError::UnknownTargetNode(node.to_string()))?;
+            for inp in &def.inputs {
+                dfs(inp, graph, preloaded, visited, active, order)?;
+            }
+            active.remove(node);
+            visited.insert(node.to_string());
+            order.push(node.to_string());
+            Ok(())
+        }
+        dfs(
+            target,
+            graph,
+            preloaded,
+            &mut visited,
+            &mut active,
+            &mut order,
+        )?;
+
+        let mut evaluated: HashMap<String, Arc<Geometry>> = preloaded.clone();
+        for node_name in &order {
+            let def = &graph.nodes[node_name];
+            let mut input_geos: Vec<&Geometry> = Vec::with_capacity(def.inputs.len());
+            let mut input_arcs: Vec<Arc<Geometry>> = Vec::with_capacity(def.inputs.len());
+            let mut input_hashes: Vec<ContentHash> = Vec::with_capacity(def.inputs.len());
+            for inp in &def.inputs {
+                let g = evaluated
+                    .get(inp)
+                    .ok_or_else(|| DagError::UnknownTargetNode(inp.clone()))?;
+                input_geos.push(g.as_ref());
+                input_arcs.push(Arc::clone(g));
+                input_hashes.push(self.content_hash_of(g));
+            }
+            let exec_key = compute_exec_key(graph, &def.params, &input_hashes);
+            let arc_geo = if let Some(hit) = self.cache_get(&exec_key) {
+                hit
+            } else {
+                let computed = match &def.params {
+                    OperatorParams::ForEach(fe) => {
+                        self.eval_for_each_node(graph, node_name, fe, &input_arcs, for_each_depth)?
+                    }
+                    _ => execute_op(&def.params, &input_geos).map_err(|source| {
+                        DagError::NodeEval {
+                            node: node_name.clone(),
+                            source,
+                        }
+                    })?,
+                };
+                let arc = Arc::new(computed);
+                self.cache_insert(&[exec_key], &arc);
+                arc
+            };
+            evaluated.insert(node_name.clone(), arc_geo);
+        }
+
+        evaluated
+            .get(target)
+            .cloned()
+            .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1091,17 +1189,31 @@ fn hash_external_asset_stamp(hasher: &mut ContentHasher, path: &std::path::Path)
     }
 }
 
-fn hash_operator_params(hasher: &mut ContentHasher, params: &OperatorParams) {
+fn hash_operator_params(hasher: &mut ContentHasher, graph: &GraphIr, params: &OperatorParams) {
     let param_bytes = params.canonical_json_bytes();
     hasher.update(&(param_bytes.len() as u64).to_le_bytes());
     hasher.update(&param_bytes);
-    #[cfg(not(target_arch = "wasm32"))]
     match params {
+        #[cfg(not(target_arch = "wasm32"))]
         OperatorParams::ImportGlb(glb) => {
             hash_external_asset_stamp(hasher, std::path::Path::new(&glb.path));
         }
+        #[cfg(not(target_arch = "wasm32"))]
         OperatorParams::ImportObj(obj) => {
             hash_external_asset_stamp(hasher, std::path::Path::new(&obj.path));
+        }
+        OperatorParams::ForEach(fe) => {
+            if let Some(sub_name) = &fe.subgraph
+                && let Some(sub_def) = graph.subgraphs.get(sub_name)
+                && let Ok(sub_bytes) = serde_json::to_vec(sub_def)
+            {
+                hasher.update(&(sub_bytes.len() as u64).to_le_bytes());
+                hasher.update(&sub_bytes);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(p) = &fe.path {
+                hash_single_file_stamp(hasher, std::path::Path::new(p));
+            }
         }
         _ => {}
     }
@@ -1113,7 +1225,7 @@ fn compute_recipe_keys(graph: &GraphIr, topo_order: &[String]) -> HashMap<String
         let def = &graph.nodes[node_name];
         let mut hasher = ContentHasher::new();
         hasher.update(b"POLYINVOKER_DAG_RECIPE_V1");
-        hash_operator_params(&mut hasher, &def.params);
+        hash_operator_params(&mut hasher, graph, &def.params);
         hasher.update(&(def.inputs.len() as u64).to_le_bytes());
         for inp in &def.inputs {
             let inp_key: &ContentHash = &keys[inp];
@@ -1124,10 +1236,14 @@ fn compute_recipe_keys(graph: &GraphIr, topo_order: &[String]) -> HashMap<String
     keys
 }
 
-fn compute_exec_key(params: &OperatorParams, input_hashes: &[ContentHash]) -> ContentHash {
+fn compute_exec_key(
+    graph: &GraphIr,
+    params: &OperatorParams,
+    input_hashes: &[ContentHash],
+) -> ContentHash {
     let mut hasher = ContentHasher::new();
     hasher.update(b"POLYINVOKER_DAG_EXEC_V1");
-    hash_operator_params(&mut hasher, params);
+    hash_operator_params(&mut hasher, graph, params);
     hasher.update(&(input_hashes.len() as u64).to_le_bytes());
     for h in input_hashes {
         hasher.update(h.as_bytes());

@@ -620,9 +620,11 @@ dependencies = [
 name = "polyinvoker-dag"
 version = "0.4.1"
 dependencies = [
+ "glam 0.29.3",
  "polyinvoker-geo",
  "polyinvoker-inspect",
  "polyinvoker-ops",
+ "rayon",
  "schemars",
  "serde",
  "serde_json",

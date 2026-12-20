@@ -108,6 +108,67 @@ pub struct SubgraphParams {
     pub args: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+fn default_for_each_piece_attrib() -> String {
+    "region_id".to_string()
+}
+
+fn default_for_each_max_pieces() -> u32 {
+    256
+}
+
+fn default_for_each_true() -> bool {
+    true
+}
+
+/// Parameters for per-piece / per-region subgraph iteration (`op = "for_each"`, aliases: `for_each_piece`, `map_pieces`, `apply_per_region`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForEachParams {
+    /// Relative or absolute path to an external `.toml` or `.json` `SubgraphDef` module file.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Name of an inline subgraph defined under `[subgraphs.<name>]` in the same `GraphIr`.
+    #[serde(default)]
+    pub subgraph: Option<String>,
+    /// Named parameter overrides passed to the subgraph on each piece iteration.
+    #[serde(default)]
+    pub args: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Primitive attribute name partitioning input 0 into independent pieces (`default = "region_id"`; supports `I32`, `String`, or `"__prim"` for 1 piece per primitive; negative `I32` values are skipped).
+    #[serde(default = "default_for_each_piece_attrib")]
+    pub piece_attrib: String,
+    /// Optional `Primitive` group restricting which elements participate in iteration.
+    #[serde(default)]
+    pub group: Option<String>,
+    /// When `true`, automatically aligns each planar piece into canonical local OBB space (`+X = u`, `+Y = normal`, `+Z = v`, centered at origin) before invoking the subgraph and transforms the output back into the piece's world pose.
+    #[serde(default)]
+    pub align_to_local_frame: bool,
+    /// When `true`, merges unmodified/unselected primitives from input 0 alongside the iterated outputs.
+    #[serde(default)]
+    pub keep_unselected: bool,
+    /// Safety cap on the number of pieces processed (`default = 256`, hard limit `1024`).
+    #[serde(default = "default_for_each_max_pieces")]
+    pub max_pieces: u32,
+    /// Stamp `@for_each_index` (`I32`) onto each iterated output piece's primitives (`default = true`).
+    #[serde(default = "default_for_each_true")]
+    pub tag_piece_index: bool,
+}
+
+impl Default for ForEachParams {
+    fn default() -> Self {
+        Self {
+            path: None,
+            subgraph: None,
+            args: std::collections::BTreeMap::new(),
+            piece_attrib: default_for_each_piece_attrib(),
+            group: None,
+            align_to_local_frame: false,
+            keep_unselected: false,
+            max_pieces: default_for_each_max_pieces(),
+            tag_piece_index: true,
+        }
+    }
+}
+
 /// Single-source-of-truth operator tagged union (drives TOML/JSON Graph IR and MCP JSON Schema).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -265,6 +326,13 @@ pub enum OperatorParams {
     /// Invoke a reusable parameterized `.toml`/`.json` kit or inline subgraph with `$param` overrides (`aliases: kit, macro`).
     #[serde(alias = "kit", alias = "macro")]
     Subgraph(SubgraphParams),
+    /// Partition input 0 by `piece_attrib` (`@region_id`, `@part_id`, `@piece_id`, or `"__prim"`), execute a subgraph independently per piece (with optional local OBB frame alignment & cached parallel evaluation), and merge the results (`aliases: for_each_piece, map_pieces, apply_per_region`).
+    #[serde(
+        alias = "for_each_piece",
+        alias = "map_pieces",
+        alias = "apply_per_region"
+    )]
+    ForEach(ForEachParams),
 }
 
 impl OperatorParams {
@@ -324,6 +392,7 @@ impl OperatorParams {
             Self::SpaceColonization(_) => "space_colonization",
             Self::PointsToMarkers(_) => "points_to_markers",
             Self::Subgraph(_) => "subgraph",
+            Self::ForEach(_) => "for_each",
         }
     }
 
@@ -561,6 +630,11 @@ pub fn execute_op(params: &OperatorParams, inputs: &[&Geometry]) -> Result<Geome
             op: "subgraph",
             param: "subgraph",
             reason: "subgraph macro nodes must be expanded via GraphIr::expand_subgraphs / DagEngine prior to execution".to_string(),
+        }),
+        OperatorParams::ForEach(_) => Err(OpError::InvalidParam {
+            op: "for_each",
+            param: "subgraph",
+            reason: "for_each nodes must be evaluated via polyinvoker_dag::DagEngine".to_string(),
         }),
     }
 }

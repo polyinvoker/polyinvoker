@@ -1,0 +1,604 @@
+//! Per-piece / per-region DAG subgraph iteration (`op = "for_each"`, #55).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use glam::{Quat, Vec3};
+use polyinvoker_geo::{
+    AttributeColumn, AttributeDomain, ElementGroup, Geometry, PrimKind, Topology,
+    normalize_quat_safe,
+};
+use polyinvoker_ops::{
+    ForEachParams, PlanarObbFrame, eval_merge, fit_planar_frame_obb, limits::EvalLimits,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use rayon::prelude::*;
+use serde_json::Value;
+
+use crate::DagEngine;
+use crate::error::DagError;
+use crate::ir::GraphIr;
+
+pub(crate) const MAX_FOR_EACH_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PieceKey {
+    Int(i32),
+    Str(String),
+}
+
+/// Extracts a compacted sub-geometry containing strictly the listed `prim_indices`, preserving
+/// all attributes across all 4 domains, all groups, and referenced prototypes.
+fn extract_prim_subset(geo: &Geometry, prim_indices: &[usize]) -> Result<Geometry, DagError> {
+    if prim_indices.is_empty() {
+        let mut empty = Geometry::new();
+        empty.detail_attribs = geo.detail_attribs.clone();
+        return Ok(empty);
+    }
+
+    let mut pt_remap: HashMap<u32, u32> = HashMap::new();
+    let mut kept_points: Vec<usize> = Vec::new();
+    let mut kept_vertices: Vec<usize> = Vec::new();
+    let mut vertex_to_point: Vec<u32> = Vec::new();
+    let mut prim_offsets: Vec<u32> = Vec::with_capacity(prim_indices.len() + 1);
+    prim_offsets.push(0);
+    let mut prim_kinds: Vec<PrimKind> = Vec::with_capacity(prim_indices.len());
+
+    for &p in prim_indices {
+        let range = geo.topology.prim_vertex_range(p);
+        for vi in range {
+            kept_vertices.push(vi);
+            let old_pt = geo.topology.vertex_to_point[vi];
+            let new_pt = *pt_remap.entry(old_pt).or_insert_with(|| {
+                let id = kept_points.len() as u32;
+                kept_points.push(old_pt as usize);
+                id
+            });
+            vertex_to_point.push(new_pt);
+        }
+        prim_offsets.push(vertex_to_point.len() as u32);
+        prim_kinds.push(geo.topology.prim_kind(p));
+    }
+
+    let mut point_attribs = BTreeMap::new();
+    for (k, col) in &geo.point_attribs {
+        point_attribs.insert(k.clone(), col.gather(&kept_points));
+    }
+    let mut vertex_attribs = BTreeMap::new();
+    for (k, col) in &geo.vertex_attribs {
+        vertex_attribs.insert(k.clone(), col.gather(&kept_vertices));
+    }
+    let mut prim_attribs = BTreeMap::new();
+    for (k, col) in &geo.prim_attribs {
+        prim_attribs.insert(k.clone(), col.gather(prim_indices));
+    }
+
+    let mut groups = BTreeMap::new();
+    for (gname, grp) in &geo.groups {
+        let mapped = match grp.domain {
+            AttributeDomain::Point => {
+                let m: Vec<bool> = kept_points.iter().map(|&op| grp.contains(op)).collect();
+                ElementGroup::new(AttributeDomain::Point, m)
+            }
+            AttributeDomain::Vertex => {
+                let m: Vec<bool> = kept_vertices.iter().map(|&ov| grp.contains(ov)).collect();
+                ElementGroup::new(AttributeDomain::Vertex, m)
+            }
+            AttributeDomain::Primitive => {
+                let m: Vec<bool> = prim_indices.iter().map(|&op| grp.contains(op)).collect();
+                ElementGroup::new(AttributeDomain::Primitive, m)
+            }
+            AttributeDomain::Detail => grp.clone(),
+        };
+        groups.insert(gname.clone(), mapped);
+    }
+
+    let out = Geometry {
+        point_count: kept_points.len(),
+        topology: Topology {
+            vertex_to_point: Arc::new(vertex_to_point),
+            prim_offsets: Arc::new(prim_offsets),
+            prim_kinds: Arc::new(prim_kinds),
+        },
+        point_attribs,
+        vertex_attribs,
+        prim_attribs,
+        detail_attribs: geo.detail_attribs.clone(),
+        groups,
+        prototypes: geo.prototypes.clone(),
+    };
+    out.validate().map_err(|e| DagError::NodeEval {
+        node: "for_each".to_string(),
+        source: polyinvoker_ops::OpError::Geo(e),
+    })?;
+    Ok(out)
+}
+
+/// Computes or reads the canonical planar OBB frame + surface area for a piece.
+fn resolve_piece_frame_and_area(piece: &Geometry) -> (PlanarObbFrame, f32) {
+    // Compute actual polygon area sum
+    let positions = piece.positions();
+    let mut total_area = 0.0f32;
+    let mut weighted_n = Vec3::ZERO;
+    for p in 0..piece.prim_count() {
+        if piece.topology.prim_kind(p) != PrimKind::Polygon {
+            continue;
+        }
+        let pts = piece.topology.prim_points(p);
+        if pts.len() < 3 {
+            continue;
+        }
+        let o = positions[pts[0] as usize];
+        let mut n = Vec3::ZERO;
+        for i in 1..(pts.len() - 1) {
+            n += (positions[pts[i] as usize] - o).cross(positions[pts[i + 1] as usize] - o);
+        }
+        let l = n.length();
+        if l > 1e-12 {
+            total_area += 0.5 * l;
+            weighted_n += n;
+        }
+    }
+
+    // Reuse exact `segment_regions` planar frame attributes if present on the piece!
+    if piece.prim_count() > 0
+        && let (Some(orients), Some(centroids), Some(normals), Some(u_lens), Some(v_lens)) = (
+            piece
+                .get_attrib(AttributeDomain::Primitive, "region_orient")
+                .and_then(AttributeColumn::as_quat),
+            piece
+                .get_attrib(AttributeDomain::Primitive, "region_centroid")
+                .and_then(AttributeColumn::as_vec3),
+            piece
+                .get_attrib(AttributeDomain::Primitive, "region_normal")
+                .and_then(AttributeColumn::as_vec3),
+            piece
+                .get_attrib(AttributeDomain::Primitive, "region_u_len")
+                .and_then(AttributeColumn::as_f32),
+            piece
+                .get_attrib(AttributeDomain::Primitive, "region_v_len")
+                .and_then(AttributeColumn::as_f32),
+        )
+    {
+        let q = normalize_quat_safe(orients[0]);
+        let n = normals[0].normalize_or_zero();
+        let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+        let u_axis = (q * Vec3::X).normalize_or_zero();
+        let v_axis = (q * Vec3::Z).normalize_or_zero();
+        let area = piece
+            .get_attrib(AttributeDomain::Primitive, "region_area")
+            .and_then(AttributeColumn::as_f32)
+            .and_then(|a| a.first().copied())
+            .filter(|&a| a > 0.0)
+            .unwrap_or(total_area);
+        let thickness = piece
+            .get_attrib(AttributeDomain::Primitive, "region_size")
+            .and_then(AttributeColumn::as_vec3)
+            .and_then(|s| s.first().map(|v| v.y))
+            .unwrap_or(0.0);
+        return (
+            PlanarObbFrame {
+                centroid: centroids[0],
+                normal: n,
+                u_axis,
+                v_axis,
+                u_len: u_lens[0],
+                v_len: v_lens[0],
+                thickness,
+                orient: q,
+            },
+            area,
+        );
+    }
+
+    let n_hint = if weighted_n.length_squared() > 1e-12 {
+        weighted_n.normalize()
+    } else if let Some(pn) = piece
+        .get_attrib(AttributeDomain::Primitive, "N")
+        .or_else(|| piece.get_attrib(AttributeDomain::Point, "N"))
+        .and_then(AttributeColumn::as_vec3)
+        && let Some(&first_n) = pn.first()
+        && first_n.length_squared() > 1e-8
+    {
+        first_n.normalize()
+    } else {
+        Vec3::Y
+    };
+    let frame = fit_planar_frame_obb(positions, n_hint);
+    (frame, total_area)
+}
+
+/// Applies a pure rigid transform (`p' = rot * (p + pre_offset) + post_offset`) to `geo`,
+/// transporting all positions, normals, tangents, bitangents, and `@orient` quaternions cleanly.
+fn apply_rigid_transform(geo: &mut Geometry, pre_offset: Vec3, rot: Quat, post_offset: Vec3) {
+    let q = normalize_quat_safe(rot);
+    for p in geo.positions_mut() {
+        *p = post_offset + q * (*p + pre_offset);
+    }
+    let dir_attrs = [
+        "N",
+        "tangent",
+        "bitangent",
+        "region_normal",
+        "region_u",
+        "region_v",
+    ];
+    for domain in [
+        AttributeDomain::Point,
+        AttributeDomain::Vertex,
+        AttributeDomain::Primitive,
+    ] {
+        for aname in dir_attrs {
+            if let Some(col) = geo.get_attrib_mut(domain, aname)
+                && let Some(vs) = col.make_mut_vec3()
+            {
+                for v in vs.iter_mut() {
+                    *v = (q * *v).normalize_or_zero();
+                }
+            }
+        }
+        for qname in ["orient", "region_orient"] {
+            if let Some(col) = geo.get_attrib_mut(domain, qname)
+                && let Some(qs) = col.make_mut_quat()
+            {
+                for o in qs.iter_mut() {
+                    *o = normalize_quat_safe(q * *o);
+                }
+            }
+        }
+        if let Some(col) = geo.get_attrib_mut(domain, "region_centroid")
+            && let Some(cs) = col.make_mut_vec3()
+        {
+            for c in cs.iter_mut() {
+                *c = post_offset + q * (*c + pre_offset);
+            }
+        }
+    }
+}
+
+fn inject_piece_detail_metadata(
+    piece: &mut Geometry,
+    key: &PieceKey,
+    piece_idx: usize,
+    piece_count: usize,
+    frame: &PlanarObbFrame,
+    area: f32,
+) {
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_index",
+        AttributeColumn::from_i32(vec![piece_idx as i32]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_count",
+        AttributeColumn::from_i32(vec![piece_count as i32]),
+    );
+    match key {
+        PieceKey::Int(v) => {
+            let _ = piece.insert_attrib(
+                AttributeDomain::Detail,
+                "piece_id",
+                AttributeColumn::from_i32(vec![*v]),
+            );
+        }
+        PieceKey::Str(s) => {
+            let _ = piece.insert_attrib(
+                AttributeDomain::Detail,
+                "piece_id",
+                AttributeColumn::from_strings(vec![s.clone()]),
+            );
+        }
+    }
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_area",
+        AttributeColumn::from_f32(vec![area]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_u_len",
+        AttributeColumn::from_f32(vec![frame.u_len]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_v_len",
+        AttributeColumn::from_f32(vec![frame.v_len]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_size",
+        AttributeColumn::from_vec3(vec![Vec3::new(frame.u_len, frame.thickness, frame.v_len)]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_centroid",
+        AttributeColumn::from_vec3(vec![frame.centroid]),
+    );
+    let _ = piece.insert_attrib(
+        AttributeDomain::Detail,
+        "piece_normal",
+        AttributeColumn::from_vec3(vec![frame.normal]),
+    );
+}
+
+fn build_auto_piece_params(
+    key: &PieceKey,
+    piece_idx: usize,
+    piece_count: usize,
+    frame: &PlanarObbFrame,
+    area: f32,
+) -> BTreeMap<String, Value> {
+    let mut m = BTreeMap::new();
+    m.insert("piece_index".to_string(), Value::from(piece_idx as i64));
+    m.insert("piece_count".to_string(), Value::from(piece_count as i64));
+    match key {
+        PieceKey::Int(v) => {
+            m.insert("piece_id".to_string(), Value::from(*v));
+        }
+        PieceKey::Str(s) => {
+            m.insert("piece_id".to_string(), Value::String(s.clone()));
+        }
+    }
+    if let Some(n) = serde_json::Number::from_f64(f64::from(frame.u_len)) {
+        m.insert("piece_u_len".to_string(), Value::Number(n));
+    }
+    if let Some(n) = serde_json::Number::from_f64(f64::from(frame.v_len)) {
+        m.insert("piece_v_len".to_string(), Value::Number(n));
+    }
+    if let Some(n) = serde_json::Number::from_f64(f64::from(area)) {
+        m.insert("piece_area".to_string(), Value::Number(n));
+    }
+    m
+}
+
+impl DagEngine {
+    pub(crate) fn eval_for_each_node(
+        &self,
+        parent_graph: &GraphIr,
+        node_name: &str,
+        params: &ForEachParams,
+        input_geos: &[Arc<Geometry>],
+        depth: usize,
+    ) -> Result<Geometry, DagError> {
+        if depth >= MAX_FOR_EACH_DEPTH {
+            return Err(DagError::Subgraph {
+                node: node_name.to_string(),
+                message: format!("for_each exceeded maximum nesting depth ({MAX_FOR_EACH_DEPTH})"),
+            });
+        }
+        if input_geos.is_empty() {
+            return Err(DagError::NodeEval {
+                node: node_name.to_string(),
+                source: polyinvoker_ops::OpError::InputCountMismatch {
+                    op: "for_each",
+                    expected: "1+ (partitioned_geometry, optional_context_inputs...)",
+                    actual: 0,
+                },
+            });
+        }
+
+        let max_allowed = (params.max_pieces as usize).min(EvalLimits::MAX_FOR_EACH_PIECES);
+        if max_allowed == 0 {
+            return Err(DagError::NodeEval {
+                node: node_name.to_string(),
+                source: polyinvoker_ops::OpError::InvalidParam {
+                    op: "for_each",
+                    param: "max_pieces",
+                    reason: "max_pieces must be >= 1".to_string(),
+                },
+            });
+        }
+
+        let primary = input_geos[0].as_ref();
+        let prim_count = primary.prim_count();
+
+        let group_mask: Option<Vec<bool>> = match &params.group {
+            Some(gname) => {
+                let grp = primary.get_group(gname).ok_or_else(|| DagError::NodeEval {
+                    node: node_name.to_string(),
+                    source: polyinvoker_ops::OpError::group_not_found(primary, gname),
+                })?;
+                if grp.domain == AttributeDomain::Primitive {
+                    Some(grp.mask.as_ref().clone())
+                } else {
+                    let pt_mask =
+                        primary
+                            .resolve_point_mask(gname)
+                            .ok_or_else(|| DagError::NodeEval {
+                                node: node_name.to_string(),
+                                source: polyinvoker_ops::OpError::group_not_found(primary, gname),
+                            })?;
+                    Some(
+                        (0..prim_count)
+                            .map(|p| {
+                                let pts = primary.topology.prim_points(p);
+                                !pts.is_empty() && pts.iter().all(|&pt| pt_mask[pt as usize])
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            None => None,
+        };
+
+        let attr_name = params.piece_attrib.trim();
+        let mut buckets: BTreeMap<PieceKey, Vec<usize>> = BTreeMap::new();
+        let mut unselected_prims: Vec<usize> = Vec::new();
+
+        if attr_name == "__prim" {
+            for p in 0..prim_count {
+                if group_mask.as_ref().is_some_and(|m| !m[p]) {
+                    unselected_prims.push(p);
+                    continue;
+                }
+                buckets.insert(PieceKey::Int(p as i32), vec![p]);
+            }
+        } else {
+            let col = primary
+                .get_attrib(AttributeDomain::Primitive, attr_name)
+                .ok_or_else(|| DagError::NodeEval {
+                    node: node_name.to_string(),
+                    source: polyinvoker_ops::OpError::attrib_not_found(
+                        primary,
+                        "for_each",
+                        "piece_attrib",
+                        Some(AttributeDomain::Primitive),
+                        attr_name,
+                    ),
+                })?;
+            match col {
+                AttributeColumn::I32(vals) => {
+                    for (p, &v) in vals.iter().enumerate() {
+                        if v < 0 || group_mask.as_ref().is_some_and(|m| !m[p]) {
+                            unselected_prims.push(p);
+                            continue;
+                        }
+                        buckets.entry(PieceKey::Int(v)).or_default().push(p);
+                    }
+                }
+                AttributeColumn::String(vals) => {
+                    for (p, s) in vals.iter().enumerate() {
+                        if s.is_empty() || group_mask.as_ref().is_some_and(|m| !m[p]) {
+                            unselected_prims.push(p);
+                            continue;
+                        }
+                        buckets.entry(PieceKey::Str(s.clone())).or_default().push(p);
+                    }
+                }
+                other => {
+                    return Err(DagError::NodeEval {
+                        node: node_name.to_string(),
+                        source: polyinvoker_ops::OpError::InvalidParam {
+                            op: "for_each",
+                            param: "piece_attrib",
+                            reason: format!(
+                                "piece_attrib '{attr_name}' must be I32 or String on Primitive domain, got {:?}",
+                                other.data_type()
+                            ),
+                        },
+                    });
+                }
+            }
+        }
+
+        if buckets.len() > max_allowed {
+            return Err(DagError::NodeEval {
+                node: node_name.to_string(),
+                source: polyinvoker_ops::OpError::InvalidParam {
+                    op: "for_each",
+                    param: "max_pieces",
+                    reason: format!(
+                        "piece count ({}) exceeds max_pieces limit ({max_allowed})",
+                        buckets.len()
+                    ),
+                },
+            });
+        }
+
+        let pieces: Vec<(PieceKey, Vec<usize>)> = buckets.into_iter().collect();
+        let piece_count = pieces.len();
+
+        let eval_piece = |(piece_idx, (key, prim_indices)): (usize, &(PieceKey, Vec<usize>))| -> Result<Geometry, DagError> {
+            let mut piece_geo = extract_prim_subset(primary, prim_indices)?;
+            let (frame, area) = resolve_piece_frame_and_area(&piece_geo);
+            if params.align_to_local_frame {
+                apply_rigid_transform(
+                    &mut piece_geo,
+                    -frame.centroid,
+                    frame.orient.inverse(),
+                    Vec3::ZERO,
+                );
+            }
+            inject_piece_detail_metadata(&mut piece_geo, key, piece_idx, piece_count, &frame, area);
+
+            let auto_params = build_auto_piece_params(key, piece_idx, piece_count, &frame, area);
+            let mut placeholder_names = Vec::with_capacity(input_geos.len());
+            let mut preloaded: HashMap<String, Arc<Geometry>> =
+                HashMap::with_capacity(input_geos.len());
+            let in0_name = "__fe_in_0".to_string();
+            preloaded.insert(in0_name.clone(), Arc::new(piece_geo));
+            placeholder_names.push(in0_name);
+            for (k, extra) in input_geos.iter().enumerate().skip(1) {
+                let pname = format!("__fe_in_{k}");
+                preloaded.insert(pname.clone(), Arc::clone(extra));
+                placeholder_names.push(pname);
+            }
+
+            let iter_graph = parent_graph.instantiate_for_each_iteration(
+                node_name,
+                params,
+                &placeholder_names,
+                &auto_params,
+            )?;
+            let iter_target = iter_graph
+                .output
+                .as_ref()
+                .map(|o| o.target.as_str())
+                .ok_or(DagError::MissingOutputTarget)?;
+
+            let result_arc = self.eval_expanded_with_preloaded(
+                &iter_graph,
+                iter_target,
+                &preloaded,
+                depth + 1,
+            )?;
+
+            let mut piece_out = (*result_arc).clone();
+            if params.align_to_local_frame {
+                apply_rigid_transform(&mut piece_out, Vec3::ZERO, frame.orient, frame.centroid);
+            }
+            if params.tag_piece_index && piece_out.prim_count() > 0 {
+                let _ = piece_out.insert_attrib(
+                    AttributeDomain::Primitive,
+                    "for_each_index",
+                    AttributeColumn::from_i32(vec![piece_idx as i32; piece_out.prim_count()]),
+                );
+            }
+            Ok(piece_out)
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut results: Vec<Geometry> = if piece_count >= 2 {
+            pieces
+                .iter()
+                .enumerate()
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(eval_piece)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            pieces
+                .iter()
+                .enumerate()
+                .map(eval_piece)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        #[cfg(target_arch = "wasm32")]
+        let mut results: Vec<Geometry> = pieces
+            .iter()
+            .enumerate()
+            .map(eval_piece)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if params.keep_unselected && !unselected_prims.is_empty() {
+            let kept = extract_prim_subset(primary, &unselected_prims)?;
+            results.insert(0, kept);
+        }
+
+        let non_empty: Vec<&Geometry> = results
+            .iter()
+            .filter(|g| g.point_count() > 0 || g.prim_count() > 0)
+            .collect();
+        if non_empty.is_empty() {
+            let mut empty = Geometry::new();
+            empty.detail_attribs = primary.detail_attribs.clone();
+            return Ok(empty);
+        }
+
+        eval_merge(&non_empty).map_err(|source| DagError::NodeEval {
+            node: node_name.to_string(),
+            source,
+        })
+    }
+}

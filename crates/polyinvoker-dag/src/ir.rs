@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use polyinvoker_inspect::InspectionOptions;
-use polyinvoker_ops::{OperatorParams, SubgraphParams};
+use polyinvoker_ops::{ForEachParams, OperatorParams, SubgraphParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -632,7 +632,9 @@ impl GraphIr {
             && self.nodes.values().any(|n| {
                 matches!(
                     n.params,
-                    OperatorParams::ImportGlb(_) | OperatorParams::ImportObj(_)
+                    OperatorParams::ImportGlb(_)
+                        | OperatorParams::ImportObj(_)
+                        | OperatorParams::ForEach(_)
                 )
             });
         if !self.has_subgraph_calls() && !needs_import_resolve {
@@ -661,7 +663,7 @@ impl GraphIr {
 
         Ok(Cow::Owned(GraphIr {
             params: self.params.clone(),
-            subgraphs: BTreeMap::new(),
+            subgraphs: self.subgraphs.clone(),
             nodes: expanded_nodes,
             output: self.output.clone(),
             inspection: self.inspection.clone(),
@@ -670,6 +672,81 @@ impl GraphIr {
             raw_nodes: None,
             raw_output: None,
         }))
+    }
+
+    /// Instantiates a single concrete expanded `GraphIr` for one iteration of a `for_each` node,
+    /// binding `placeholder_inputs` (`__fe_in_0`, ...) to the subgraph's input ports and merging
+    /// `auto_piece_params` for any matching declared parameters not explicitly overridden in `params.args`.
+    pub(crate) fn instantiate_for_each_iteration(
+        &self,
+        call_node: &str,
+        params: &ForEachParams,
+        placeholder_inputs: &[String],
+        auto_piece_params: &BTreeMap<String, Value>,
+    ) -> Result<GraphIr, DagError> {
+        let base_call = SubgraphParams {
+            path: params.path.clone(),
+            subgraph: params.subgraph.clone(),
+            args: params.args.clone(),
+        };
+        let (sub_def, _sub_id, _next_dir) = resolve_subgraph_def(
+            call_node,
+            &base_call,
+            &self.subgraphs,
+            self.base_dir.as_deref(),
+            self.sandbox_root.as_deref(),
+        )?;
+
+        let mut merged_args = params.args.clone();
+        for (k, v) in auto_piece_params {
+            if sub_def.params.contains_key(k) && !merged_args.contains_key(k) {
+                merged_args.insert(k.clone(), v.clone());
+            }
+        }
+
+        let synth_call = SubgraphParams {
+            path: params.path.clone(),
+            subgraph: params.subgraph.clone(),
+            args: merged_args,
+        };
+        let synth_def = NodeDef {
+            inputs: placeholder_inputs.to_vec(),
+            params: OperatorParams::Subgraph(synth_call),
+        };
+        let target_name = "__fe_out";
+        let mut expanded_nodes = BTreeMap::new();
+        let mut expansion_steps = 0usize;
+        let ctx = ExpandCtx {
+            inline_subgraphs: &self.subgraphs,
+            base_dir: self.base_dir.as_deref(),
+            sandbox_root: self.sandbox_root.as_deref(),
+        };
+        expand_node_into(
+            target_name,
+            target_name,
+            &synth_def,
+            &ctx,
+            0,
+            &mut expansion_steps,
+            &mut Vec::new(),
+            &mut expanded_nodes,
+        )?;
+
+        Ok(GraphIr {
+            params: BTreeMap::new(),
+            subgraphs: self.subgraphs.clone(),
+            nodes: expanded_nodes,
+            output: Some(OutputSpec {
+                target: target_name.to_string(),
+                assertions: Vec::new(),
+                extras: None,
+            }),
+            inspection: None,
+            base_dir: self.base_dir.clone(),
+            sandbox_root: self.sandbox_root.clone(),
+            raw_nodes: None,
+            raw_output: None,
+        })
     }
 
     /// Validates all node references and returns a deterministic topological ordering of all nodes.
@@ -990,6 +1067,23 @@ fn expand_node_into(
                 && Path::new(&obj.path).is_relative()
             {
                 obj.path = dir.join(&obj.path).to_string_lossy().into_owned();
+            }
+        } else if let OperatorParams::ForEach(ref mut fe) = resolved_def.params
+            && let Some(ref raw_path) = fe.path
+        {
+            if sandbox_root.is_some() {
+                let safe_path = resolve_existing_file_with_sandbox(
+                    raw_path,
+                    base_dir,
+                    sandbox_root,
+                    output_name,
+                    &["toml", "json"],
+                )?;
+                fe.path = Some(safe_path.to_string_lossy().into_owned());
+            } else if let Some(dir) = base_dir
+                && Path::new(raw_path).is_relative()
+            {
+                fe.path = Some(dir.join(raw_path).to_string_lossy().into_owned());
             }
         }
         if out_nodes.contains_key(output_name) {
