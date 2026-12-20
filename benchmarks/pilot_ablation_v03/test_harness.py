@@ -197,6 +197,157 @@ class TestPhase3HarnessGuards(unittest.TestCase):
             self.assertTrue(checks["effective_param_verified"], checks)
             self.assertEqual(sw["strict_passed_count"], 3)
 
+    def test_coupled_cheat_ignoring_lift_and_tilt_fails_isolation_gate(self) -> None:
+        """A cheat model that ignores `lift_y` & `tilt_deg` and derives Y and pitch solely
+        from `arm_reach` (fooling collinear 3-preset sweeps!) MUST be rejected 0/3 via
+        automatic single-variable isolation probes."""
+        with tempfile.TemporaryDirectory(prefix="p3_sweep_cheat_") as tmp:
+            sdir = Path(tmp)
+            _write_exec(
+                sdir / "py3d",
+                f"#!/usr/bin/env bash\nexport PYTHONPATH={str(REPO_ROOT / 'sdk/python')!r}\n"
+                f"export POLYINVOKER_BIN={self.polyi.binary!r}\nexec {sys.executable} \"$@\"\n",
+            )
+            (sdir / "model_turn_3.py").write_text(
+                "import argparse\n"
+                "from polyinvoker import Graph, PolyInvoker\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--arm_reach', type=float, default=0.42)\n"
+                "ap.add_argument('--lift_y', type=float, default=0.36)\n"
+                "ap.add_argument('--tilt_deg', type=float, default=0.0)\n"
+                "ns = ap.parse_args()\n"
+                "# CHEAT: ignore ns.lift_y and ns.tilt_deg, derive them linearly from ns.arm_reach!\n"
+                "fake_y = 0.28 + (ns.arm_reach - 0.34) * (0.16 / 0.18)\n"
+                "fake_tilt = -8.0 + (ns.arm_reach - 0.34) * (20.0 / 0.18)\n"
+                "g = Graph()\n"
+                "base = g.box([0.12, 0.04, 0.12], grounded=True, name='base')\n"
+                "post = g.box([0.04, fake_y, 0.04], grounded=True, name='post')\n"
+                "boom = g.box([0.04, 0.04, ns.arm_reach + 0.02], center=[0.0, fake_y - 0.02, ns.arm_reach * 0.5], name='boom')\n"
+                "vesa = g.box([0.10, 0.10, 0.014], name='v').rotate(fake_tilt, 0.0, 0.0, name='vr').move(0.0, fake_y, ns.arm_reach, name='vp')\n"
+                "g.set_output(base | post | boom | vesa)\n"
+                "PolyInvoker().eval(g, out=ns.out)\n",
+                encoding="utf-8",
+            )
+            sw = run_parametric_sweeps(self.polyi.binary, sdir, "arm_b_py_trimesh", 3, self.a4_task)
+            assert sw is not None
+            checks = sw["parameter_effect_checks"]
+            self.assertFalse(checks["isolated_response_ok"], checks)
+            self.assertFalse(checks["effective_param_verified"], checks)
+            self.assertEqual(sw["strict_passed_count"], 0)
+
+    def test_fixed_distal_position_offset_fails_absolute_accuracy_gate(self) -> None:
+        """A model with a fixed +12cm distal Z/Y offset MUST fail absolute position error check."""
+        with tempfile.TemporaryDirectory(prefix="p3_sweep_offset_") as tmp:
+            sdir = Path(tmp)
+            _write_exec(
+                sdir / "py3d",
+                f"#!/usr/bin/env bash\nexport PYTHONPATH={str(REPO_ROOT / 'sdk/python')!r}\n"
+                f"export POLYINVOKER_BIN={self.polyi.binary!r}\nexec {sys.executable} \"$@\"\n",
+            )
+            (sdir / "model_turn_3.py").write_text(
+                "import argparse\n"
+                "from polyinvoker import Graph, PolyInvoker\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--arm_reach', type=float, default=0.42)\n"
+                "ap.add_argument('--lift_y', type=float, default=0.36)\n"
+                "ap.add_argument('--tilt_deg', type=float, default=0.0)\n"
+                "ns = ap.parse_args()\n"
+                "r = ns.arm_reach + 0.12\n"
+                "y = ns.lift_y + 0.10\n"
+                "g = Graph()\n"
+                "base = g.box([0.12, 0.04, 0.12], grounded=True, name='base')\n"
+                "post = g.box([0.04, y, 0.04], grounded=True, name='post')\n"
+                "boom = g.box([0.04, 0.04, r + 0.02], center=[0.0, y - 0.02, r * 0.5], name='boom')\n"
+                "vesa = g.box([0.10, 0.10, 0.014], name='v').rotate(ns.tilt_deg, 0.0, 0.0, name='vr').move(0.0, y, r, name='vp')\n"
+                "g.set_output(base | post | boom | vesa)\n"
+                "PolyInvoker().eval(g, out=ns.out)\n",
+                encoding="utf-8",
+            )
+            sw = run_parametric_sweeps(self.polyi.binary, sdir, "arm_b_py_trimesh", 3, self.a4_task)
+            assert sw is not None
+            checks = sw["parameter_effect_checks"]
+            self.assertFalse(checks["abs_position_ok"], checks)
+            self.assertFalse(checks["effective_param_verified"], checks)
+            self.assertEqual(sw["strict_passed_count"], 0)
+
+    def test_fixed_tilt_bias_fails_absolute_tilt_gate(self) -> None:
+        """A model with a fixed +10 deg tilt bias MUST fail absolute tilt error check."""
+        with tempfile.TemporaryDirectory(prefix="p3_sweep_tiltbias_") as tmp:
+            sdir = Path(tmp)
+            _write_exec(
+                sdir / "py3d",
+                f"#!/usr/bin/env bash\nexport PYTHONPATH={str(REPO_ROOT / 'sdk/python')!r}\n"
+                f"export POLYINVOKER_BIN={self.polyi.binary!r}\nexec {sys.executable} \"$@\"\n",
+            )
+            (sdir / "model_turn_3.py").write_text(
+                "import argparse\n"
+                "from polyinvoker import Graph, PolyInvoker\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--arm_reach', type=float, default=0.42)\n"
+                "ap.add_argument('--lift_y', type=float, default=0.36)\n"
+                "ap.add_argument('--tilt_deg', type=float, default=0.0)\n"
+                "ns = ap.parse_args()\n"
+                "g = Graph()\n"
+                "base = g.box([0.12, 0.04, 0.12], grounded=True, name='base')\n"
+                "post = g.box([0.04, ns.lift_y, 0.04], grounded=True, name='post')\n"
+                "boom = g.box([0.04, 0.04, ns.arm_reach + 0.02], center=[0.0, ns.lift_y - 0.02, ns.arm_reach * 0.5], name='boom')\n"
+                "vesa = g.box([0.10, 0.10, 0.014], name='v').rotate(ns.tilt_deg + 10.0, 0.0, 0.0, name='vr').move(0.0, ns.lift_y, ns.arm_reach, name='vp')\n"
+                "g.set_output(base | post | boom | vesa)\n"
+                "PolyInvoker().eval(g, out=ns.out)\n",
+                encoding="utf-8",
+            )
+            sw = run_parametric_sweeps(self.polyi.binary, sdir, "arm_b_py_trimesh", 3, self.a4_task)
+            assert sw is not None
+            checks = sw["parameter_effect_checks"]
+            self.assertFalse(checks["abs_tilt_ok"], checks)
+            self.assertFalse(checks["effective_param_verified"], checks)
+            self.assertEqual(sw["strict_passed_count"], 0)
+
+    def test_independent_four_preset_sweep_passes_without_extra_probes(self) -> None:
+        """A genuine model evaluated on 4 independent single-variable presets passes 4/4 cleanly."""
+        four_preset_task = dict(
+            self.a4_task,
+            sweep_sets=[
+                {"arm_reach": 0.42, "lift_y": 0.36, "tilt_deg": 0.0},
+                {"arm_reach": 0.52, "lift_y": 0.36, "tilt_deg": 0.0},
+                {"arm_reach": 0.42, "lift_y": 0.44, "tilt_deg": 0.0},
+                {"arm_reach": 0.42, "lift_y": 0.36, "tilt_deg": 12.0},
+            ],
+        )
+        with tempfile.TemporaryDirectory(prefix="p3_sweep_4ind_") as tmp:
+            sdir = Path(tmp)
+            _write_exec(
+                sdir / "py3d",
+                f"#!/usr/bin/env bash\nexport PYTHONPATH={str(REPO_ROOT / 'sdk/python')!r}\n"
+                f"export POLYINVOKER_BIN={self.polyi.binary!r}\nexec {sys.executable} \"$@\"\n",
+            )
+            (sdir / "model_turn_3.py").write_text(
+                "import argparse\n"
+                "from polyinvoker import Graph, PolyInvoker\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--out', required=True)\n"
+                "ap.add_argument('--arm_reach', type=float, default=0.42)\n"
+                "ap.add_argument('--lift_y', type=float, default=0.36)\n"
+                "ap.add_argument('--tilt_deg', type=float, default=0.0)\n"
+                "ns = ap.parse_args()\n"
+                "g = Graph()\n"
+                "base = g.box([0.12, 0.04, 0.12], grounded=True, name='base')\n"
+                "post = g.box([0.04, ns.lift_y, 0.04], grounded=True, name='post')\n"
+                "boom = g.box([0.04, 0.04, ns.arm_reach + 0.02], center=[0.0, ns.lift_y - 0.02, ns.arm_reach * 0.5], name='boom')\n"
+                "vesa = g.box([0.10, 0.10, 0.014], name='v').rotate(ns.tilt_deg, 0.0, 0.0, name='vr').move(0.0, ns.lift_y, ns.arm_reach, name='vp')\n"
+                "g.set_output(base | post | boom | vesa)\n"
+                "PolyInvoker().eval(g, out=ns.out)\n",
+                encoding="utf-8",
+            )
+            sw = run_parametric_sweeps(self.polyi.binary, sdir, "arm_b_py_trimesh", 3, four_preset_task)
+            assert sw is not None
+            self.assertEqual(sw["isolation_probes"], [])
+            self.assertEqual(sw["strict_passed_count"], 4)
+            self.assertTrue(sw["all_strict_passed"], sw["parameter_effect_checks"])
+
     def test_double_blind_manifests_leak_zero_arm_or_secret_info(self) -> None:
         with tempfile.TemporaryDirectory(prefix="p3_blind_iso_") as tmp:
             run_dir = Path(tmp)

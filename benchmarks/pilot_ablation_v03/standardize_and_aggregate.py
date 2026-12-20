@@ -222,21 +222,24 @@ def extract_glb_world_triangles(glb_path: Path) -> list[tuple[tuple[float, float
     return tris
 
 
-def measure_distal_vesa_kinematics(glb_path: Path, bounds: dict[str, Any] | None) -> tuple[float | None, float | None]:
-    """Measures the dominant area-weighted `(pitch_deg, center_y)` of the distal `+Z` VESA plate.
+def measure_distal_vesa_pose(
+    glb_path: Path, bounds: dict[str, Any] | None
+) -> tuple[float | None, float | None, float | None]:
+    """Measures the dominant area-weighted `(pitch_deg, center_y, center_z)` of the distal `+Z` VESA plate.
 
-    Measuring distal plate `center_y` rather than whole-mesh `bounds.max[1]` accurately tracks
-    `lift_y` even on real 2-link articulated arms whose folded elbow arches above the lowered plate.
+    Measuring distal plate `(center_y, center_z)` rather than whole-mesh `bounds.max` accurately tracks
+    `lift_y` and `arm_reach` even on real 2-link articulated arms whose folded elbow arches above the
+    lowered plate or whose VESA plate tilts forward/backward.
     """
     if not bounds or not bounds.get("max"):
-        return None, None
+        return None, None, None
     tris = extract_glb_world_triangles(glb_path)
     if not tris:
-        return None, None
+        return None, None, None
     max_z = float(bounds["max"][2])
     z_cut = max_z - 0.11
 
-    samples: list[tuple[float, float, float]] = []  # (pitch_deg, area, cy)
+    samples: list[tuple[float, float, float, float]] = []  # (pitch_deg, area, cy, cz)
     hist: dict[int, float] = {}
     for p0, p1, p2 in tris:
         cz = (p0[2] + p1[2] + p2[2]) / 3.0
@@ -258,58 +261,180 @@ def measure_distal_vesa_kinematics(glb_path: Path, bounds: dict[str, Any] | None
             ny, nz = -ny, -nz
         pitch = math.degrees(math.atan2(ny, nz))
         cy = (p0[1] + p1[1] + p2[1]) / 3.0
-        samples.append((pitch, area, cy))
+        samples.append((pitch, area, cy, cz))
         bucket = int(round(pitch))
         hist[bucket] = hist.get(bucket, 0.0) + area
 
     if not hist:
-        return None, None
+        return None, None, None
     peak_bucket = max(hist.items(), key=lambda kv: kv[1])[0]
     w_sum = 0.0
     p_sum = 0.0
     y_sum = 0.0
-    for pitch, area, cy in samples:
+    z_sum = 0.0
+    for pitch, area, cy, cz in samples:
         if abs(pitch - peak_bucket) <= 3.0:
             w_sum += area
             p_sum += pitch * area
             y_sum += cy * area
+            z_sum += cz * area
     if w_sum <= 0.0:
-        return None, None
-    return round(p_sum / w_sum, 2), round(y_sum / w_sum, 4)
+        return None, None, None
+    return round(p_sum / w_sum, 2), round(y_sum / w_sum, 4), round(z_sum / w_sum, 4)
+
+
+def measure_distal_vesa_kinematics(glb_path: Path, bounds: dict[str, Any] | None) -> tuple[float | None, float | None]:
+    """Backward-compatible wrapper returning `(pitch_deg, center_y)` of the distal `+Z` VESA plate."""
+    pitch, cy, _ = measure_distal_vesa_pose(glb_path, bounds)
+    return pitch, cy
 
 
 def measure_distal_vesa_pitch_deg(glb_path: Path, bounds: dict[str, Any] | None) -> float | None:
     """Backward-compatible wrapper returning only the distal VESA plate pitch angle."""
-    pitch, _ = measure_distal_vesa_kinematics(glb_path, bounds)
+    pitch, _, _ = measure_distal_vesa_pose(glb_path, bounds)
     return pitch
 
 
-def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, Any]:
-    """3-layer verification proving parametric sweeps actually change geometry & kinematics:
-    Layer 1: Distinct output geometry across presets (prevents static/hardcoded models passing).
-    Layer 2: Monotonic distal reach (`bounds.max.z`) and distal VESA plate center Y (`distal_vesa_y`) response to `arm_reach` & `lift_y`.
-    Layer 3: Distal VESA plate pitch attitude shifts in proportion to `tilt_deg`.
+def _find_single_var_pairs(items: list[dict[str, Any]], key: str, min_delta: float) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Returns ordered pairs `(a, b)` where `key` increases by > `min_delta` while all other
+    shared numeric parameters remain constant (`<= 1e-6`)."""
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for i in range(len(items)):
+        pi = items[i].get("params") or {}
+        if key not in pi:
+            continue
+        for j in range(i + 1, len(items)):
+            pj = items[j].get("params") or {}
+            if key not in pj:
+                continue
+            shared_keys = set(pi.keys()) & set(pj.keys())
+            others_equal = all(
+                abs(float(pi[k]) - float(pj[k])) <= 1e-6
+                for k in shared_keys
+                if k != key
+            )
+            if not others_equal:
+                continue
+            vi, vj = float(pi[key]), float(pj[key])
+            if vj - vi > min_delta:
+                pairs.append((items[i], items[j]))
+            elif vi - vj > min_delta:
+                pairs.append((items[j], items[i]))
+    return pairs
+
+
+def _build_missing_isolation_probes(sweep_sets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Synthesizes minimal single-variable perturbation presets when a multi-parameter sweep
+    varies multiple kinematics parameters collinearly without isolated single-axis pairs."""
+    kin_specs = (("arm_reach", 1e-4), ("lift_y", 1e-4), ("tilt_deg", 1.0))
+    present_varying = []
+    for key, min_d in kin_specs:
+        if len(sweep_sets) >= 2 and all(key in p for p in sweep_sets):
+            vals = sorted({float(p[key]) for p in sweep_sets})
+            if len(vals) >= 2 and (vals[-1] - vals[0]) > min_d:
+                present_varying.append((key, min_d, vals))
+    if len(present_varying) < 2:
+        return []
+
+    # Choose the median-ranked preset as the anchor (e.g., default `(0.42, 0.36, 0.0)`).
+    anchor = sorted(
+        sweep_sets,
+        key=lambda p: tuple(float(p[k]) for k, _, _ in present_varying),
+    )[len(sweep_sets) // 2]
+
+    existing_items = [{"params": p} for p in sweep_sets]
+    probes: list[dict[str, Any]] = []
+    for key, min_d, vals in present_varying:
+        if _find_single_var_pairs(existing_items + [{"params": p} for p in probes], key, min_d):
+            continue
+        anchor_v = float(anchor[key])
+        # Pick the value in `vals` farthest from `anchor_v` so perturbation amplitude is maximal.
+        target_v = max(vals, key=lambda v: abs(v - anchor_v))
+        if abs(target_v - anchor_v) > min_d:
+            probe = dict(anchor)
+            probe[key] = target_v
+            probes.append(probe)
+    return probes
+
+
+def verify_sweep_parameter_effects(
+    details: list[dict[str, Any]],
+    *,
+    isolation_details: list[dict[str, Any]] | None = None,
+    abs_pos_tol: float = 0.035,
+    abs_tilt_tol_deg: float = 3.0,
+    decouple_pos_tol: float = 0.025,
+    decouple_tilt_tol_deg: float = 3.0,
+) -> dict[str, Any]:
+    """Multi-layer verification proving parametric sweeps genuinely drive distal geometry & kinematics:
+    Layer 1: Distinct output geometry across distinct parameter presets (blocks static/hardcoded models).
+    Layer 2: Distal reach (`distal_vesa_z` / `bounds.max.z`) & height (`distal_vesa_y`) satisfy both
+             monotonic scaling AND absolute end-effector position accuracy (`<= abs_pos_tol`).
+    Layer 3: Distal VESA plate pitch attitude satisfies both swing proportionality AND consistent-sign
+             absolute tilt accuracy (`<= abs_tilt_tol_deg`).
+    Layer 4: Single-variable isolated response & cross-axis decoupling (blocks models that ignore
+             `lift_y` / `tilt_deg` or secretly couple them to `arm_reach`).
     """
     valid_items = [d for d in details if d.get("generated") and d.get("bounds")]
+    all_raw = list(details) + list(isolation_details or [])
+    all_valid = [d for d in all_raw if d.get("generated") and d.get("bounds")]
+
+    # Map distinct parameter tuples -> distinct geometry fingerprints (Layer 1).
+    param_keys_main = {
+        json.dumps(d.get("params", {}), sort_keys=True) for d in details
+    }
     fingerprints = {d.get("geometry_fingerprint") for d in valid_items if d.get("geometry_fingerprint")}
-    distinct_outputs_ok = len(valid_items) == len(details) and len(fingerprints) == len(details)
+    distinct_outputs_ok = len(valid_items) == len(details) and len(fingerprints) == len(param_keys_main)
 
     reach_ok = True
     lift_ok = True
     tilt_ok = True
+    abs_pos_ok = True
+    abs_tilt_ok = True
+    isolated_ok = True
     diagnostics: list[str] = []
 
     if not distinct_outputs_ok:
         diagnostics.append(
-            f"layer1_distinct_outputs_failed ({len(fingerprints)} distinct outputs across {len(details)} presets)"
+            f"layer1_distinct_outputs_failed ({len(fingerprints)} distinct outputs across {len(param_keys_main)} presets)"
         )
 
-    # Layer 2a: arm_reach -> bounds.max.z
-    if len(valid_items) >= 2 and all("arm_reach" in d["params"] for d in valid_items):
-        by_reach = sorted(valid_items, key=lambda d: float(d["params"]["arm_reach"]))
-        pvals = [float(d["params"]["arm_reach"]) for d in by_reach]
+    # Also verify every synthesized isolation probe passed strict QA and produced a distinct mesh.
+    if isolation_details:
+        all_param_keys = {json.dumps(d.get("params", {}), sort_keys=True) for d in all_raw}
+        all_fps = {d.get("geometry_fingerprint") for d in all_valid if d.get("geometry_fingerprint")}
+        if len(all_valid) != len(all_raw) or len(all_fps) < len(all_param_keys):
+            isolated_ok = False
+            diagnostics.append(
+                f"layer4_isolation_probe_static_or_failed ({len(all_fps)} distinct outputs across {len(all_param_keys)} total presets)"
+            )
+        if not all(d.get("strict_passed") for d in isolation_details):
+            isolated_ok = False
+            diagnostics.append("layer4_isolation_probe_strict_qa_failed")
+
+    def _meas_z(d: dict[str, Any]) -> float:
+        return float(d["distal_vesa_z"]) if d.get("distal_vesa_z") is not None else float(d["bounds"]["max"][2])
+
+    def _meas_y(d: dict[str, Any]) -> float:
+        return float(d["distal_vesa_y"]) if d.get("distal_vesa_y") is not None else float(d["bounds"]["max"][1])
+
+    # Layer 2a: arm_reach -> monotonic scaling + absolute distal Z accuracy
+    if len(all_valid) >= 2 and all("arm_reach" in d["params"] for d in all_valid):
+        # Group by distinct arm_reach values to remain order-invariant when other params vary.
+        reach_groups: dict[float, list[float]] = {}
+        for d in all_valid:
+            rv = round(float(d["params"]["arm_reach"]), 6)
+            mz = _meas_z(d)
+            reach_groups.setdefault(rv, []).append(mz)
+            if abs(mz - rv) > abs_pos_tol:
+                abs_pos_ok = False
+                reach_ok = False
+                diagnostics.append(
+                    f"layer2_arm_reach_abs_error (arm_reach={rv:.4f}m, measured_z={mz:.4f}m, err={mz - rv:+.4f}m > {abs_pos_tol:.3f}m)"
+                )
+        pvals = sorted(reach_groups.keys())
         req_span = pvals[-1] - pvals[0]
-        zs = [float(d["bounds"]["max"][2]) for d in by_reach]
+        zs = [sum(reach_groups[k]) / len(reach_groups[k]) for k in pvals]
         measured_span = zs[-1] - zs[0]
         mono = all(
             (zs[i + 1] > zs[i] + 0.005)
@@ -319,20 +444,25 @@ def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, A
         if req_span > 1e-4 and (not mono or measured_span < 0.60 * req_span):
             reach_ok = False
             diagnostics.append(
-                f"layer2_arm_reach_failed (max_z={[round(z, 4) for z in zs]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
+                f"layer2_arm_reach_failed (distal_z={[round(z, 4) for z in zs]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
             )
 
-    # Layer 2b: lift_y -> distal VESA plate center Y (falling back to bounds.max.y only if distal_y unavailable)
-    if len(valid_items) >= 2 and all("lift_y" in d["params"] for d in valid_items):
-        by_lift = sorted(valid_items, key=lambda d: float(d["params"]["lift_y"]))
-        pvals = [float(d["params"]["lift_y"]) for d in by_lift]
+    # Layer 2b: lift_y -> monotonic scaling + absolute distal VESA center Y accuracy
+    if len(all_valid) >= 2 and all("lift_y" in d["params"] for d in all_valid):
+        lift_groups: dict[float, list[float]] = {}
+        for d in all_valid:
+            lv = round(float(d["params"]["lift_y"]), 6)
+            my = _meas_y(d)
+            lift_groups.setdefault(lv, []).append(my)
+            if abs(my - lv) > abs_pos_tol:
+                abs_pos_ok = False
+                lift_ok = False
+                diagnostics.append(
+                    f"layer2_lift_y_abs_error (lift_y={lv:.4f}m, measured_y={my:.4f}m, err={my - lv:+.4f}m > {abs_pos_tol:.3f}m)"
+                )
+        pvals = sorted(lift_groups.keys())
         req_span = pvals[-1] - pvals[0]
-        use_distal = all(d.get("distal_vesa_y") is not None for d in by_lift)
-        ys = [
-            float(d["distal_vesa_y"]) if use_distal else float(d["bounds"]["max"][1])
-            for d in by_lift
-        ]
-        y_label = "distal_vesa_y" if use_distal else "max_y"
+        ys = [sum(lift_groups[k]) / len(lift_groups[k]) for k in pvals]
         measured_span = ys[-1] - ys[0]
         mono = all(
             (ys[i + 1] > ys[i] + 0.005)
@@ -342,21 +472,37 @@ def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, A
         if req_span > 1e-4 and (not mono or measured_span < 0.60 * req_span):
             lift_ok = False
             diagnostics.append(
-                f"layer2_lift_y_failed ({y_label}={[round(y, 4) for y in ys]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
+                f"layer2_lift_y_failed (distal_y={[round(y, 4) for y in ys]}, delta={measured_span:.4f}m vs req {req_span:.4f}m)"
             )
 
-    # Layer 3: tilt_deg -> distal VESA plate pitch attitude
-    if len(valid_items) >= 2 and all("tilt_deg" in d["params"] for d in valid_items):
-        by_tilt = sorted(valid_items, key=lambda d: float(d["params"]["tilt_deg"]))
-        pvals = [float(d["params"]["tilt_deg"]) for d in by_tilt]
-        req_swing = pvals[-1] - pvals[0]
-        pitches = [d.get("distal_pitch_deg") for d in by_tilt]
+    # Layer 3: tilt_deg -> proportional swing + consistent-sign absolute tilt accuracy
+    if len(all_valid) >= 2 and all("tilt_deg" in d["params"] for d in all_valid):
+        pitches_raw = [d.get("distal_pitch_deg") for d in all_valid]
+        tvals_all = [float(d["params"]["tilt_deg"]) for d in all_valid]
+        req_swing = max(tvals_all) - min(tvals_all)
         if req_swing > 1.0:
-            if any(p is None for p in pitches):
+            if any(p is None for p in pitches_raw):
                 tilt_ok = False
-                diagnostics.append(f"layer3_tilt_unmeasurable (pitches={pitches})")
+                abs_tilt_ok = False
+                diagnostics.append(f"layer3_tilt_unmeasurable (pitches={pitches_raw})")
             else:
-                pf = [float(p) for p in pitches]  # type: ignore[arg-type]
+                pf_all = [float(p) for p in pitches_raw]  # type: ignore[arg-type]
+                # Allow either +tilt or -tilt right-handed pitch sign convention consistently across all presets.
+                err_pos = max(abs(p - t) for p, t in zip(pf_all, tvals_all))
+                err_neg = max(abs(p + t) for p, t in zip(pf_all, tvals_all))
+                best_err = min(err_pos, err_neg)
+                if best_err > abs_tilt_tol_deg:
+                    abs_tilt_ok = False
+                    tilt_ok = False
+                    diagnostics.append(
+                        f"layer3_tilt_abs_error (max_err={best_err:.2f}deg > {abs_tilt_tol_deg:.1f}deg, pitches={pf_all}, targets={tvals_all})"
+                    )
+
+                tilt_groups: dict[float, list[float]] = {}
+                for t, p in zip(tvals_all, pf_all):
+                    tilt_groups.setdefault(round(t, 4), []).append(p)
+                pvals = sorted(tilt_groups.keys())
+                pf = [sum(tilt_groups[k]) / len(tilt_groups[k]) for k in pvals]
                 swing = pf[-1] - pf[0]
                 sign = 1.0 if swing >= 0.0 else -1.0
                 mono = all(
@@ -367,18 +513,71 @@ def verify_sweep_parameter_effects(details: list[dict[str, Any]]) -> dict[str, A
                 if not mono or abs(swing) < 0.60 * req_swing:
                     tilt_ok = False
                     diagnostics.append(
-                        f"layer3_tilt_deg_failed (measured_pitches={pf}, swing={swing:.2f}deg vs req {req_swing:.2f}deg)"
+                        f"layer3_tilt_deg_failed (measured_pitches={[round(x, 2) for x in pf]}, swing={swing:.2f}deg vs req {req_swing:.2f}deg)"
                     )
 
-    reach_and_lift_ok = reach_ok and lift_ok
-    effective = distinct_outputs_ok and reach_and_lift_ok and tilt_ok
+    # Layer 4: Single-variable isolated response & cross-axis decoupling
+    for a, b in _find_single_var_pairs(all_valid, "arm_reach", 1e-4):
+        dr = float(b["params"]["arm_reach"]) - float(a["params"]["arm_reach"])
+        dz = _meas_z(b) - _meas_z(a)
+        dy = abs(_meas_y(b) - _meas_y(a))
+        dp = (
+            abs(float(b["distal_pitch_deg"]) - float(a["distal_pitch_deg"]))
+            if a.get("distal_pitch_deg") is not None and b.get("distal_pitch_deg") is not None
+            else 0.0
+        )
+        if dz < 0.70 * dr or dz > 1.35 * dr or dy > decouple_pos_tol or dp > decouple_tilt_tol_deg:
+            isolated_ok = False
+            reach_ok = False
+            diagnostics.append(
+                f"layer4_isolated_arm_reach_failed (req_dr={dr:.4f}m, dz={dz:.4f}m, cross_dy={dy:.4f}m, cross_dp={dp:.2f}deg)"
+            )
+
+    for a, b in _find_single_var_pairs(all_valid, "lift_y", 1e-4):
+        dl = float(b["params"]["lift_y"]) - float(a["params"]["lift_y"])
+        dy = _meas_y(b) - _meas_y(a)
+        dz = abs(_meas_z(b) - _meas_z(a))
+        dp = (
+            abs(float(b["distal_pitch_deg"]) - float(a["distal_pitch_deg"]))
+            if a.get("distal_pitch_deg") is not None and b.get("distal_pitch_deg") is not None
+            else 0.0
+        )
+        if dy < 0.70 * dl or dy > 1.35 * dl or dz > decouple_pos_tol or dp > decouple_tilt_tol_deg:
+            isolated_ok = False
+            lift_ok = False
+            diagnostics.append(
+                f"layer4_isolated_lift_y_failed (req_dl={dl:.4f}m, dy={dy:.4f}m, cross_dz={dz:.4f}m, cross_dp={dp:.2f}deg)"
+            )
+
+    for a, b in _find_single_var_pairs(all_valid, "tilt_deg", 1.0):
+        dt = float(b["params"]["tilt_deg"]) - float(a["params"]["tilt_deg"])
+        if a.get("distal_pitch_deg") is None or b.get("distal_pitch_deg") is None:
+            isolated_ok = False
+            tilt_ok = False
+            diagnostics.append("layer4_isolated_tilt_unmeasurable")
+            continue
+        dp = abs(float(b["distal_pitch_deg"]) - float(a["distal_pitch_deg"]))
+        dz = abs(_meas_z(b) - _meas_z(a))
+        dy = abs(_meas_y(b) - _meas_y(a))
+        if dp < 0.70 * dt or dp > 1.35 * dt or dz > decouple_pos_tol or dy > decouple_pos_tol:
+            isolated_ok = False
+            tilt_ok = False
+            diagnostics.append(
+                f"layer4_isolated_tilt_deg_failed (req_dt={dt:.2f}deg, dp={dp:.2f}deg, cross_dz={dz:.4f}m, cross_dy={dy:.4f}m)"
+            )
+
+    reach_and_lift_ok = reach_ok and lift_ok and abs_pos_ok
+    effective = distinct_outputs_ok and reach_and_lift_ok and tilt_ok and abs_tilt_ok and isolated_ok
     return {
         "distinct_output_count": len(fingerprints),
         "distinct_outputs_ok": distinct_outputs_ok,
         "reach_ok": reach_ok,
         "lift_ok": lift_ok,
         "reach_and_lift_ok": reach_and_lift_ok,
+        "abs_position_ok": abs_pos_ok,
         "tilt_attitude_ok": tilt_ok,
+        "abs_tilt_ok": abs_tilt_ok,
+        "isolated_response_ok": isolated_ok,
         "effective_param_verified": effective,
         "diagnostics": diagnostics,
     }
@@ -446,11 +645,7 @@ def run_parametric_sweeps(
     toml_graph = sdir / f"turn_{turn}.toml"
     py_runner = sdir / ("py_sdk" if arm == "arm_c_polyinvoker_sdk" else "py3d")
 
-    details = []
-    passed_strict = 0
-    passed_basic = 0
-    for idx, pset in enumerate(sweep_sets):
-        out_glb = sweep_dir / f"sweep_{idx}.glb"
+    def _eval_one_preset(pset: dict[str, Any], out_glb: Path) -> dict[str, Any]:
         if out_glb.exists():
             out_glb.unlink()
         gen_ok = False
@@ -486,14 +681,10 @@ def run_parametric_sweeps(
             val = validate_mesh_strict(polyi_bin, out_glb, profile, detect_intersections)
             s_pass = bool(val.get("strict_passed") and val.get("grounded_ok"))
             b_pass = bool(val.get("passed"))
-            if s_pass:
-                passed_strict += 1
-            if b_pass:
-                passed_basic += 1
             file_sha = hashlib.sha256(out_glb.read_bytes()).hexdigest()[:16]
             bounds = val.get("bounds")
             counts = val.get("counts") or {}
-            distal_pitch, distal_vesa_y = measure_distal_vesa_kinematics(out_glb, bounds)
+            distal_pitch, distal_vesa_y, distal_vesa_z = measure_distal_vesa_pose(out_glb, bounds)
             fp_payload = json.dumps(
                 {
                     "sha": file_sha,
@@ -504,34 +695,47 @@ def run_parametric_sweeps(
                 },
                 sort_keys=True,
             )
-            details.append(
-                {
-                    "params": pset,
-                    "generated": True,
-                    "method": gen_method,
-                    "strict_passed": s_pass,
-                    "passed": b_pass,
-                    "grounded_ok": val.get("grounded_ok"),
-                    "bounds": bounds,
-                    "distal_pitch_deg": distal_pitch,
-                    "distal_vesa_y": distal_vesa_y,
-                    "geometry_fingerprint": hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16],
-                    "error_codes": val.get("error_codes", []),
-                    "warning_codes": val.get("warning_codes", []),
-                }
-            )
-        else:
-            details.append(
-                {
-                    "params": pset,
-                    "generated": False,
-                    "error": gen_err or "sweep deliverable not produced",
-                    "strict_passed": False,
-                    "passed": False,
-                }
-            )
+            return {
+                "params": pset,
+                "generated": True,
+                "method": gen_method,
+                "strict_passed": s_pass,
+                "passed": b_pass,
+                "grounded_ok": val.get("grounded_ok"),
+                "bounds": bounds,
+                "distal_pitch_deg": distal_pitch,
+                "distal_vesa_y": distal_vesa_y,
+                "distal_vesa_z": distal_vesa_z,
+                "geometry_fingerprint": hashlib.sha256(fp_payload.encode("utf-8")).hexdigest()[:16],
+                "error_codes": val.get("error_codes", []),
+                "warning_codes": val.get("warning_codes", []),
+            }
+        return {
+            "params": pset,
+            "generated": False,
+            "error": gen_err or "sweep deliverable not produced",
+            "strict_passed": False,
+            "passed": False,
+        }
 
-    param_checks = verify_sweep_parameter_effects(details)
+    details = []
+    passed_strict = 0
+    passed_basic = 0
+    for idx, pset in enumerate(sweep_sets):
+        rec = _eval_one_preset(pset, sweep_dir / f"sweep_{idx}.glb")
+        if rec.get("strict_passed"):
+            passed_strict += 1
+        if rec.get("passed"):
+            passed_basic += 1
+        details.append(rec)
+
+    # Synthesize single-variable isolation probes if `sweep_sets` only varies parameters collinearly.
+    iso_probes = _build_missing_isolation_probes(sweep_sets)
+    isolation_details: list[dict[str, Any]] = []
+    for p_idx, pset in enumerate(iso_probes):
+        isolation_details.append(_eval_one_preset(pset, sweep_dir / f"iso_probe_{p_idx}.glb"))
+
+    param_checks = verify_sweep_parameter_effects(details, isolation_details=isolation_details)
     effective_verified = bool(param_checks["effective_param_verified"])
     effective_strict_count = passed_strict if effective_verified else 0
 
@@ -543,6 +747,7 @@ def run_parametric_sweeps(
         "all_strict_passed": (passed_strict == len(sweep_sets)) and effective_verified,
         "parameter_effect_checks": param_checks,
         "details": details,
+        "isolation_probes": isolation_details,
     }
 
 
