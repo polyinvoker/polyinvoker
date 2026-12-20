@@ -148,11 +148,16 @@ pub fn effective_options_for_assertions(
                 | "topology_health.boundary_edges" => {
                     effective.level = effective.level.at_least(InspectionLevel::Fast);
                 }
-                "floating_components" | "topology_health.floating_components" => {
+                "floating_components"
+                | "topology_health.floating_components"
+                | "waived_floating_components"
+                | "topology_health.waived_floating_components" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
                 }
                 "intersecting_pairs"
                 | "topology_health.intersecting_pairs"
+                | "waived_intersecting_pairs"
+                | "topology_health.waived_intersecting_pairs"
                 | "intersections_truncated"
                 | "topology_health.intersections_truncated" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
@@ -318,6 +323,15 @@ impl InspectionOptions {
             min_triangle_area: self.min_triangle_area.unwrap_or(base_area),
             detect_intersections: self.detect_intersections,
         }
+    }
+
+    /// Resolves profile defaults using `geo`'s finite bounding box (identical to `inspect_geometry_with_options`).
+    pub fn resolve_for_geometry(&self, geo: &Geometry) -> ResolvedInspectionOptions {
+        let bounds = geo
+            .compute_bounds()
+            .filter(Aabb::is_finite)
+            .map(|b| bounds_from_aabb(&b));
+        self.resolve(bounds.as_ref())
     }
 }
 
@@ -734,6 +748,210 @@ struct CompGeometry {
     kdtree: Option<KdTree>,
 }
 
+/// Exact squared Euclidean distance between two 3D line segments `[p1, q1]` and `[p2, q2]`
+/// (Ericson, *Real-Time Collision Detection*, §5.1.9).
+fn segment_segment_distance_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f32 {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+
+    let (s, t) = if a <= 1e-12 && e <= 1e-12 {
+        (0.0f32, 0.0f32)
+    } else if a <= 1e-12 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1e-12 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom.abs() > 1e-12 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let c1 = p1 + d1 * s;
+    let c2 = p2 + d2 * t;
+    c1.distance_squared(c2)
+}
+
+#[inline]
+fn point_segment_distance_sq(p: Vec3, a: Vec3, b: Vec3) -> f32 {
+    let ab = b - a;
+    let len_sq = ab.length_squared();
+    if len_sq <= 1e-12 {
+        return p.distance_squared(a);
+    }
+    let t = ((p - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+    p.distance_squared(a + ab * t)
+}
+
+/// Lightweight deterministic AABB-BVH over 3D segments for fast exact edge-edge distance queries.
+struct SegBvhNode {
+    min: Vec3,
+    max: Vec3,
+    left: u32,
+    right: u32,
+    count: u32,
+}
+
+struct SegBvh {
+    nodes: Vec<SegBvhNode>,
+    indices: Vec<usize>,
+}
+
+impl SegBvh {
+    fn build(segs: &[(Vec3, Vec3)]) -> Self {
+        if segs.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                indices: Vec::new(),
+            };
+        }
+        let mut entries: Vec<(usize, Vec3, Vec3, Vec3)> = segs
+            .iter()
+            .enumerate()
+            .map(|(i, &(a, b))| (i, a.min(b), a.max(b), (a + b) * 0.5))
+            .collect();
+        let mut nodes = Vec::with_capacity(entries.len() * 2);
+        let mut indices = Vec::with_capacity(entries.len());
+        Self::build_rec(&mut entries, &mut nodes, &mut indices, 0);
+        Self { nodes, indices }
+    }
+
+    fn build_rec(
+        slice: &mut [(usize, Vec3, Vec3, Vec3)],
+        nodes: &mut Vec<SegBvhNode>,
+        indices: &mut Vec<usize>,
+        depth: usize,
+    ) -> u32 {
+        let mut mn = Vec3::splat(f32::INFINITY);
+        let mut mx = Vec3::splat(f32::NEG_INFINITY);
+        for &(_, lo, hi, _) in slice.iter() {
+            mn = mn.min(lo);
+            mx = mx.max(hi);
+        }
+        let ni = nodes.len() as u32;
+        if slice.len() <= 8 || depth >= 28 {
+            let start = indices.len() as u32;
+            for &(id, _, _, _) in slice.iter() {
+                indices.push(id);
+            }
+            nodes.push(SegBvhNode {
+                min: mn,
+                max: mx,
+                left: start,
+                right: 0,
+                count: slice.len() as u32,
+            });
+            return ni;
+        }
+        let ext = mx - mn;
+        let axis = if ext.x >= ext.y && ext.x >= ext.z {
+            0
+        } else if ext.y >= ext.z {
+            1
+        } else {
+            2
+        };
+        let mid = slice.len() / 2;
+        slice.select_nth_unstable_by(mid, |a, b| {
+            a.3.to_array()[axis]
+                .total_cmp(&b.3.to_array()[axis])
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        nodes.push(SegBvhNode {
+            min: mn,
+            max: mx,
+            left: 0,
+            right: 0,
+            count: 0,
+        });
+        let (ls, rs) = slice.split_at_mut(mid);
+        let l = Self::build_rec(ls, nodes, indices, depth + 1);
+        let r = Self::build_rec(rs, nodes, indices, depth + 1);
+        nodes[ni as usize].left = l;
+        nodes[ni as usize].right = r;
+        ni
+    }
+
+    #[inline]
+    fn box_box_dist_sq(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> f32 {
+        let dx = (a_min.x - b_max.x).max(b_min.x - a_max.x).max(0.0);
+        let dy = (a_min.y - b_max.y).max(b_min.y - a_max.y).max(0.0);
+        let dz = (a_min.z - b_max.z).max(b_min.z - a_max.z).max(0.0);
+        dx * dx + dy * dy + dz * dz
+    }
+
+    fn query_box<F>(&self, q_min: Vec3, q_max: Vec3, best_d2: &mut f32, mut visit: F)
+    where
+        F: FnMut(usize, &mut f32),
+    {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 0usize;
+        if Self::box_box_dist_sq(q_min, q_max, self.nodes[0].min, self.nodes[0].max) < *best_d2 {
+            stack[sp] = 0;
+            sp += 1;
+        }
+        while sp > 0 {
+            sp -= 1;
+            let node = &self.nodes[stack[sp] as usize];
+            if Self::box_box_dist_sq(q_min, q_max, node.min, node.max) >= *best_d2 {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left as usize;
+                let end = start + node.count as usize;
+                for &id in &self.indices[start..end] {
+                    visit(id, best_d2);
+                }
+            } else {
+                let l = node.left as usize;
+                let r = node.right as usize;
+                let dl = Self::box_box_dist_sq(q_min, q_max, self.nodes[l].min, self.nodes[l].max);
+                let dr = Self::box_box_dist_sq(q_min, q_max, self.nodes[r].min, self.nodes[r].max);
+                if dl <= dr {
+                    if dr < *best_d2 && sp < stack.len() {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
+                    if dl < *best_d2 && sp < stack.len() {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
+                } else {
+                    if dl < *best_d2 && sp < stack.len() {
+                        stack[sp] = node.left;
+                        sp += 1;
+                    }
+                    if dr < *best_d2 && sp < stack.len() {
+                        stack[sp] = node.right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) -> f32 {
     let mut best = cutoff;
 
@@ -803,7 +1021,120 @@ fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) 
         }
     }
 
-    if a.trimesh.is_none() && b.trimesh.is_none() {
+    // Exact skew edge-to-edge distance (catches crossing polylines, skew beams, and non-piercing
+    // segments passing close over mesh edges without any vertex nearby).
+    if best > 1e-5 && !a.edges.is_empty() && !b.edges.is_empty() {
+        let mut best_sq = if best.is_finite() {
+            best * best
+        } else {
+            f32::INFINITY
+        };
+        let (q_edges, t_edges, t_aabb) = if a.edges.len() <= b.edges.len() {
+            (&a.edges, &b.edges, &b.aabb)
+        } else {
+            (&b.edges, &a.edges, &a.aabb)
+        };
+        if q_edges.len().saturating_mul(t_edges.len()) <= 512 {
+            for &(a0, a1) in q_edges {
+                let smin = a0.min(a1);
+                let smax = a0.max(a1);
+                if SegBvh::box_box_dist_sq(smin, smax, t_aabb.min_vec(), t_aabb.max_vec())
+                    >= best_sq
+                {
+                    continue;
+                }
+                for &(b0, b1) in t_edges {
+                    let d2 = segment_segment_distance_sq(a0, a1, b0, b1);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        if best_sq <= 1e-10 {
+                            return 0.0;
+                        }
+                    }
+                }
+            }
+        } else {
+            let bvh = SegBvh::build(t_edges);
+            for &(a0, a1) in q_edges {
+                let smin = a0.min(a1);
+                let smax = a0.max(a1);
+                if SegBvh::box_box_dist_sq(smin, smax, t_aabb.min_vec(), t_aabb.max_vec())
+                    >= best_sq
+                {
+                    continue;
+                }
+                bvh.query_box(smin, smax, &mut best_sq, |ti, cur_best_sq| {
+                    let (b0, b1) = t_edges[ti];
+                    let d2 = segment_segment_distance_sq(a0, a1, b0, b1);
+                    if d2 < *cur_best_sq {
+                        *cur_best_sq = d2;
+                    }
+                });
+                if best_sq <= 1e-10 {
+                    return 0.0;
+                }
+            }
+        }
+        if best_sq.is_finite() {
+            best = best.min(best_sq.sqrt());
+            if best <= 1e-5 {
+                return 0.0;
+            }
+        }
+    }
+
+    // Point-cloud to polyline/mesh-edge distance when one side has edges and the other is pure points.
+    if best > 1e-5 && (a.edges.is_empty() ^ b.edges.is_empty()) {
+        let (pts_side, edge_side) = if a.edges.is_empty() { (a, b) } else { (b, a) };
+        let mut best_sq = if best.is_finite() {
+            best * best
+        } else {
+            f32::INFINITY
+        };
+        if pts_side.points.len().saturating_mul(edge_side.edges.len()) <= 512 {
+            for &p in &pts_side.points {
+                let d_aabb = point_aabb_distance(p, &edge_side.aabb);
+                if d_aabb * d_aabb >= best_sq {
+                    continue;
+                }
+                for &(e0, e1) in &edge_side.edges {
+                    let d2 = point_segment_distance_sq(p, e0, e1);
+                    if d2 < best_sq {
+                        best_sq = d2;
+                        if best_sq <= 1e-10 {
+                            return 0.0;
+                        }
+                    }
+                }
+            }
+        } else {
+            let bvh = SegBvh::build(&edge_side.edges);
+            for &p in &pts_side.points {
+                let d_aabb = point_aabb_distance(p, &edge_side.aabb);
+                if d_aabb * d_aabb >= best_sq {
+                    continue;
+                }
+                bvh.query_box(p, p, &mut best_sq, |ei, cur_best_sq| {
+                    let (e0, e1) = edge_side.edges[ei];
+                    let d2 = point_segment_distance_sq(p, e0, e1);
+                    if d2 < *cur_best_sq {
+                        *cur_best_sq = d2;
+                    }
+                });
+                if best_sq <= 1e-10 {
+                    return 0.0;
+                }
+            }
+        }
+        if best_sq.is_finite() {
+            best = best.min(best_sq.sqrt());
+            if best <= 1e-5 {
+                return 0.0;
+            }
+        }
+    }
+
+    if a.trimesh.is_none() && b.trimesh.is_none() && a.edges.is_empty() && b.edges.is_empty() {
         let (query_comp, tree_comp) = if a.points.len() <= b.points.len() {
             (a, b)
         } else {
@@ -839,6 +1170,14 @@ fn pairwise_component_distance(a: &CompGeometry, b: &CompGeometry, cutoff: f32) 
     best
 }
 
+/// Scales ray-advancement epsilon with both mesh scale and coordinate magnitude so `origin + dir * step`
+/// never stalls on the same `f32` value far from the origin (`|coord| >> 1`).
+#[inline]
+fn ray_step_eps(diag: f32, pos: Vec3) -> f32 {
+    let coord_mag = pos.abs().max_element().max(1.0);
+    (diag * 1e-6).max(coord_mag * 1e-5).clamp(1e-7, 1e-2)
+}
+
 /// Exact Van Oosterom–Strackee generalized winding number for a closed orientable triangle mesh.
 /// Returns ~`±1.0` for points strictly inside and ~`0.0` for points strictly outside, immune to
 /// ray-edge double-hits and grazing corner singularities.
@@ -861,7 +1200,7 @@ fn closed_trimesh_winding_number(tm: &TriMesh, point: Vec3) -> f64 {
         }
         let num = a.dot(b.cross(c));
         let den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb;
-        omega += 2.0 * num.atan2(den);
+        omega += 2.0 * libm::atan2(num, den);
     }
     omega / (4.0 * std::f64::consts::PI)
 }
@@ -870,13 +1209,16 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
     if tm.indices().len() <= 256 {
         return closed_trimesh_winding_number(tm, point).abs() > 0.5;
     }
+    // Balanced 6-direction set spanning all +/- X, Y, Z hemispheres (immune to +Z fin stacks).
     let dirs = [
         Vec3::new(0.577_350_26, 0.618_034, 0.533_522_25).normalize(),
-        Vec3::new(-0.412_391_2, 0.781_234_5, 0.468_629_1).normalize(),
-        Vec3::new(0.731_512_9, -0.354_811_4, 0.582_384_8).normalize(),
+        Vec3::new(-0.412_391_2, 0.781_234_5, -0.468_629_1).normalize(),
+        Vec3::new(0.731_512_9, -0.354_811_4, -0.582_384_8).normalize(),
+        Vec3::new(-0.621_845_1, -0.519_321_7, 0.586_213_4).normalize(),
+        Vec3::new(0.319_421_5, 0.841_223_9, -0.436_217_8).normalize(),
+        Vec3::new(-0.793_124_6, 0.214_551_8, 0.570_019_2).normalize(),
     ];
     let max_dist = (diag * 2.5).max(1.0);
-    let step_eps = (diag * 1e-6).clamp(1e-7, 1e-5);
     let origin = PVec::new(point.x, point.y, point.z);
 
     let mut inside_votes = 0u8;
@@ -886,6 +1228,8 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
         let mut t_acc = 0.0f32;
         let mut hits = 0usize;
         for _ in 0..64 {
+            let cur_pos = point + dir * t_acc;
+            let step_eps = ray_step_eps(diag, cur_pos);
             let start = origin + PVec::new(dir.x, dir.y, dir.z) * t_acc;
             let ray = Ray::new(start, PVec::new(dir.x, dir.y, dir.z));
             let Some(hit) = tm.cast_local_ray_and_get_normal(&ray, max_dist - t_acc, false) else {
@@ -911,12 +1255,13 @@ fn is_point_inside_closed_trimesh(tm: &TriMesh, point: Vec3, diag: f32) -> bool 
             }
         }
     }
-    if valid_votes > 0 && inside_votes * 2 > valid_votes {
-        // Confirm rare positive ray-parity hits via exact generalized winding number to eliminate
-        // false positives from shared-edge double-hits on tilted triangulated surfaces.
-        closed_trimesh_winding_number(tm, point).abs() > 0.5
-    } else {
+    // Fast outside reject ONLY when >= 2 valid rays unanimously report outside.
+    // On any positive vote, tie, disagreement, or exhausted/grazing rays (`valid_votes < 2`),
+    // confirm symmetrically with the exact generalized winding number!
+    if valid_votes >= 2 && inside_votes == 0 {
         false
+    } else {
+        closed_trimesh_winding_number(tm, point).abs() > 0.5
     }
 }
 
@@ -999,6 +1344,12 @@ fn detect_component_intersections(
             }
             let ov_aabb = Aabb::new(ov_min, ov_max);
 
+            let pair_waived = comp_allow_intersect[i] || comp_allow_intersect[j];
+            if pair_waived && waived_count >= 256 {
+                continue;
+            }
+            let target_hits: usize = if pair_waived { 1 } else { 16 };
+
             let mut hit_count = 0usize;
             let mut hit_min = Vec3::splat(f32::INFINITY);
             let mut hit_max = Vec3::splat(f32::NEG_INFINITY);
@@ -1007,19 +1358,22 @@ fn detect_component_intersections(
                                    dst: &TriMesh,
                                    dst_closed: bool,
                                    dst_diag: f32| {
-                if hit_count >= 16 {
+                if hit_count >= target_hits {
                     return;
                 }
-                let step_eps = (dst_diag * 1e-6).clamp(1e-7, 1e-5);
+                let mut midpoint_budget = 64usize;
                 for &(p0, p1) in &src.edges {
                     if !segment_overlaps_aabb(p0, p1, &ov_aabb) {
                         continue;
                     }
-                    // Coplanar-slab overlap fallback: clip edge to `ov_aabb` and test the clipped midpoint
-                    // so asymmetric longitudinal edges crossing flush boundary planes are still caught.
+                    // Coplanar-slab overlap fallback: clip edge to `ov_aabb` and test bounded midpoints
+                    // so asymmetric longitudinal edges crossing flush boundary planes are still caught
+                    // without triggering O(E * T) winding-number cliffs on large non-intersecting meshes.
                     if dst_closed
+                        && midpoint_budget > 0
                         && let Some((t_enter, t_exit)) = clip_segment_to_aabb(p0, p1, &ov_aabb)
                     {
+                        midpoint_budget -= 1;
                         let mid = p0 + (p1 - p0) * ((t_enter + t_exit) * 0.5);
                         let proj = dst.project_local_point(PVec::new(mid.x, mid.y, mid.z), false);
                         let d_mid =
@@ -1029,7 +1383,7 @@ fn detect_component_intersections(
                             hit_count += 1;
                             hit_min = hit_min.min(mid);
                             hit_max = hit_max.max(mid);
-                            if hit_count >= 16 {
+                            if hit_count >= target_hits {
                                 return;
                             }
                             continue;
@@ -1048,18 +1402,20 @@ fn detect_component_intersections(
                     let dir = d / len;
                     let start = p0 + dir * trim;
                     let max_t = len - 2.0 * trim;
-                    if max_t <= step_eps {
+                    let base_step_eps = ray_step_eps(dst_diag, start);
+                    if max_t <= base_step_eps {
                         continue;
                     }
 
                     // Step through ALL ray-triangle hits so grazing contacts never hide a deeper collision.
                     let mut t_cursor = 0.0f32;
                     for _ in 0..MAX_HITS_PER_EDGE {
+                        let cur_origin = start + dir * t_cursor;
+                        let step_eps = ray_step_eps(dst_diag, cur_origin);
                         let rem = max_t - t_cursor;
                         if rem <= step_eps {
                             break;
                         }
-                        let cur_origin = start + dir * t_cursor;
                         let ray = Ray::new(
                             PVec::new(cur_origin.x, cur_origin.y, cur_origin.z),
                             PVec::new(dir.x, dir.y, dir.z),
@@ -1069,18 +1425,19 @@ fn detect_component_intersections(
                         };
                         let hit_t = t_cursor + hit.time_of_impact;
                         let n_hit = Vec3::new(hit.normal.x, hit.normal.y, hit.normal.z);
-                        t_cursor = hit_t + step_eps;
+                        let hp = start + dir * hit_t;
+                        let hit_step_eps = ray_step_eps(dst_diag, hp);
+                        t_cursor = hit_t + hit_step_eps;
 
                         // Reject grazing coplanar edge hits (|dir · normal| ≈ 0) and continue searching.
                         if dir.dot(n_hit).abs() <= 0.05 {
                             continue;
                         }
 
-                        let hp = start + dir * hit_t;
                         // Compute bounded probe offsets on both sides of `hp` without stepping past the next wall.
                         let mut probe_after = (max_t - hit_t).min(probe_cap);
-                        if probe_after > step_eps {
-                            let after_origin = hp + dir * step_eps;
+                        if probe_after > hit_step_eps {
+                            let after_origin = hp + dir * hit_step_eps;
                             let after_ray = Ray::new(
                                 PVec::new(after_origin.x, after_origin.y, after_origin.z),
                                 PVec::new(dir.x, dir.y, dir.z),
@@ -1088,12 +1445,12 @@ fn detect_component_intersections(
                             if let Some(next_toi) =
                                 dst.cast_local_ray(&after_ray, probe_after, false)
                             {
-                                probe_after = (step_eps + next_toi) * 0.5;
+                                probe_after = (hit_step_eps + next_toi) * 0.5;
                             }
                         }
                         let mut probe_before = hit_t.min(probe_cap);
-                        if probe_before > step_eps {
-                            let before_origin = hp - dir * step_eps;
+                        if probe_before > hit_step_eps {
+                            let before_origin = hp - dir * hit_step_eps;
                             let before_ray = Ray::new(
                                 PVec::new(before_origin.x, before_origin.y, before_origin.z),
                                 PVec::new(-dir.x, -dir.y, -dir.z),
@@ -1101,7 +1458,7 @@ fn detect_component_intersections(
                             if let Some(prev_toi) =
                                 dst.cast_local_ray(&before_ray, probe_before, false)
                             {
-                                probe_before = (step_eps + prev_toi) * 0.5;
+                                probe_before = (hit_step_eps + prev_toi) * 0.5;
                             }
                         }
 
@@ -1130,7 +1487,7 @@ fn detect_component_intersections(
                         hit_count += 1;
                         hit_min = hit_min.min(hp);
                         hit_max = hit_max.max(hp);
-                        if hit_count >= 16 {
+                        if hit_count >= target_hits {
                             return;
                         }
                     }
@@ -1219,21 +1576,32 @@ fn detect_component_intersections(
 }
 
 /// Resolves a semantic boolean attribute (e.g. `@allow_float`, `@allow_intersect`) across
-/// `Primitive`, `Point`, or `Detail` domains into a per-primitive flag mask.
+/// `Primitive`, `Point`, and `Detail` domains via logical OR so merge zero-padding on one
+/// domain never shadows valid waivers defined on another domain.
 fn resolve_prim_semantic_flag(geo: &Geometry, attr_name: &str) -> Option<Vec<bool>> {
     let prim_count = geo.prim_count();
     if prim_count == 0 {
         return None;
     }
+    let mut out = vec![false; prim_count];
+    let mut any_domain = false;
+
     if let Some(col) = geo.get_attrib(AttributeDomain::Primitive, attr_name) {
         if let Some(bs) = col.as_bool() {
-            return Some(bs.to_vec());
-        }
-        if let Some(is) = col.as_i32() {
-            return Some(is.iter().map(|&v| v != 0).collect());
-        }
-        if let Some(fs) = col.as_f32() {
-            return Some(fs.iter().map(|&v| v > 0.5).collect());
+            for (o, &b) in out.iter_mut().zip(bs) {
+                *o |= b;
+            }
+            any_domain = true;
+        } else if let Some(is) = col.as_i32() {
+            for (o, &v) in out.iter_mut().zip(is) {
+                *o |= v != 0;
+            }
+            any_domain = true;
+        } else if let Some(fs) = col.as_f32() {
+            for (o, &v) in out.iter_mut().zip(fs) {
+                *o |= v > 0.5;
+            }
+            any_domain = true;
         }
     }
     if let Some(col) = geo.get_attrib(AttributeDomain::Point, attr_name) {
@@ -1245,12 +1613,13 @@ fn resolve_prim_semantic_flag(geo: &Geometry, attr_name: &str) -> Option<Vec<boo
             col.as_f32().map(|fs| fs.iter().map(|&v| v > 0.5).collect())
         };
         if let Some(pf) = pt_flags {
-            let mut out = vec![false; prim_count];
             for (p, slot) in out.iter_mut().enumerate() {
                 let pts = geo.topology.prim_points(p);
-                *slot = !pts.is_empty() && pts.iter().all(|&pt| pf[pt as usize]);
+                if !pts.is_empty() && pts.iter().all(|&pt| pf[pt as usize]) {
+                    *slot = true;
+                }
             }
-            return Some(out);
+            any_domain = true;
         }
     }
     if let Some(col) = geo.get_attrib(AttributeDomain::Detail, attr_name) {
@@ -1261,19 +1630,62 @@ fn resolve_prim_semantic_flag(geo: &Geometry, attr_name: &str) -> Option<Vec<boo
             .or_else(|| col.as_f32().and_then(|v| v.first().map(|&x| x > 0.5)))
             .unwrap_or(false);
         if flag {
-            return Some(vec![true; prim_count]);
+            out.fill(true);
+            any_domain = true;
         }
     }
-    None
+    any_domain.then_some(out)
 }
 
-/// Computes exact minimum Euclidean surface/point distance between two named groups in `geo`.
+fn resolve_point_semantic_flag(geo: &Geometry, attr_name: &str) -> Option<Vec<bool>> {
+    let pt_count = geo.point_count();
+    if pt_count == 0 {
+        return None;
+    }
+    let mut out = vec![false; pt_count];
+    let mut any_domain = false;
+    if let Some(col) = geo.get_attrib(AttributeDomain::Point, attr_name) {
+        if let Some(bs) = col.as_bool() {
+            for (o, &b) in out.iter_mut().zip(bs) {
+                *o |= b;
+            }
+            any_domain = true;
+        } else if let Some(is) = col.as_i32() {
+            for (o, &v) in out.iter_mut().zip(is) {
+                *o |= v != 0;
+            }
+            any_domain = true;
+        } else if let Some(fs) = col.as_f32() {
+            for (o, &v) in out.iter_mut().zip(fs) {
+                *o |= v > 0.5;
+            }
+            any_domain = true;
+        }
+    }
+    if let Some(col) = geo.get_attrib(AttributeDomain::Detail, attr_name) {
+        let flag = col
+            .as_bool()
+            .and_then(|v| v.first().copied())
+            .or_else(|| col.as_i32().and_then(|v| v.first().map(|&x| x != 0)))
+            .or_else(|| col.as_f32().and_then(|v| v.first().map(|&x| x > 0.5)))
+            .unwrap_or(false);
+        if flag {
+            out.fill(true);
+            any_domain = true;
+        }
+    }
+    any_domain.then_some(out)
+}
+
+/// Computes exact minimum Euclidean surface/edge/point distance between two named groups in `geo`.
+/// Returns `Ok(f32::INFINITY)` when either existing group has 0 selected elements, and `Ok(f32::NAN)`
+/// if either group contains non-finite coordinates.
 pub fn compute_group_distance(
     geo: &Geometry,
     group_a: &str,
     group_b: &str,
 ) -> Result<f32, InspectError> {
-    let build_group_comp = |gname: &str| -> Result<CompGeometry, InspectError> {
+    let build_group_comp = |gname: &str| -> Result<Option<(CompGeometry, bool)>, InspectError> {
         let grp = geo
             .get_group(gname)
             .ok_or_else(|| InspectError::UnknownMetric {
@@ -1284,15 +1696,80 @@ pub fn compute_group_distance(
         let mut pt_map: HashMap<u32, u32> = HashMap::new();
         let mut pts: Vec<Vec3> = Vec::new();
         let mut tris: Vec<[u32; 3]> = Vec::new();
-        let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+        let mut edge_set: std::collections::BTreeSet<(u32, u32)> =
+            std::collections::BTreeSet::new();
         let mut prim_count = 0usize;
+        let mut has_nan = false;
 
-        let mut get_local = |orig_pt: u32| -> u32 {
+        let get_local = |orig_pt: u32,
+                         pt_map: &mut HashMap<u32, u32>,
+                         pts: &mut Vec<Vec3>,
+                         has_nan: &mut bool|
+         -> u32 {
             *pt_map.entry(orig_pt).or_insert_with(|| {
                 let id = pts.len() as u32;
-                pts.push(positions[orig_pt as usize]);
+                let p = positions[orig_pt as usize];
+                if !p.is_finite() {
+                    *has_nan = true;
+                }
+                pts.push(p);
                 id
             })
+        };
+
+        let append_instance = |prim_idx: usize,
+                               pts: &mut Vec<Vec3>,
+                               tris: &mut Vec<[u32; 3]>,
+                               edge_set: &mut std::collections::BTreeSet<(u32, u32)>,
+                               prim_count: &mut usize,
+                               has_nan: &mut bool| {
+            if let Some((proto_id, t_i, r_i, s_i)) = geo.instance_trs(prim_idx)
+                && let Some(proto) = geo.prototypes.get(proto_id as usize)
+            {
+                let mat = glam::Mat4::from_scale_rotation_translation(s_i, r_i, t_i);
+                let base_pt = pts.len() as u32;
+                for &pp in proto.positions() {
+                    let wp = mat.transform_point3(pp);
+                    if !wp.is_finite() {
+                        *has_nan = true;
+                    }
+                    pts.push(wp);
+                }
+                for ppi in 0..proto.prim_count() {
+                    let pkind = proto.topology.prim_kind(ppi);
+                    let ppts = proto.topology.prim_points(ppi);
+                    if pkind == PrimKind::Polygon && ppts.len() >= 3 {
+                        *prim_count += 1;
+                        let l0 = base_pt + ppts[0];
+                        for k in 1..(ppts.len() - 1) {
+                            let l1 = base_pt + ppts[k];
+                            let l2 = base_pt + ppts[k + 1];
+                            if l0 != l1 && l1 != l2 && l2 != l0 {
+                                tris.push([l0, l1, l2]);
+                            }
+                        }
+                        for i in 0..ppts.len() {
+                            let u = base_pt + ppts[i];
+                            let v = base_pt + ppts[(i + 1) % ppts.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    } else if let PrimKind::Polyline { closed } = pkind
+                        && ppts.len() >= 2
+                    {
+                        *prim_count += 1;
+                        let ec = if closed { ppts.len() } else { ppts.len() - 1 };
+                        for i in 0..ec {
+                            let u = base_pt + ppts[i];
+                            let v = base_pt + ppts[(i + 1) % ppts.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    }
+                }
+            }
         };
 
         match grp.domain {
@@ -1303,6 +1780,14 @@ pub fn compute_group_distance(
                     }
                     let kind = geo.topology.prim_kind(prim_idx);
                     if matches!(kind, PrimKind::Instance { .. }) {
+                        append_instance(
+                            prim_idx,
+                            &mut pts,
+                            &mut tris,
+                            &mut edge_set,
+                            &mut prim_count,
+                            &mut has_nan,
+                        );
                         continue;
                     }
                     let ppts = geo.topology.prim_points(prim_idx);
@@ -1310,7 +1795,10 @@ pub fn compute_group_distance(
                         continue;
                     }
                     prim_count += 1;
-                    let locals: Vec<u32> = ppts.iter().map(|&pt| get_local(pt)).collect();
+                    let locals: Vec<u32> = ppts
+                        .iter()
+                        .map(|&pt| get_local(pt, &mut pt_map, &mut pts, &mut has_nan))
+                        .collect();
                     if kind == PrimKind::Polygon && locals.len() >= 3 {
                         let l0 = locals[0];
                         for k in 1..(locals.len() - 1) {
@@ -1327,10 +1815,17 @@ pub fn compute_group_distance(
                                 edge_set.insert(if u < v { (u, v) } else { (v, u) });
                             }
                         }
-                    } else if matches!(kind, PrimKind::Polyline { .. }) && locals.len() >= 2 {
-                        for i in 0..(locals.len() - 1) {
+                    } else if let PrimKind::Polyline { closed } = kind
+                        && locals.len() >= 2
+                    {
+                        let ec = if closed {
+                            locals.len()
+                        } else {
+                            locals.len() - 1
+                        };
+                        for i in 0..ec {
                             let u = locals[i];
-                            let v = locals[i + 1];
+                            let v = locals[(i + 1) % locals.len()];
                             if u != v {
                                 edge_set.insert(if u < v { (u, v) } else { (v, u) });
                             }
@@ -1338,21 +1833,31 @@ pub fn compute_group_distance(
                     }
                 }
             }
-            _ => {
-                let pt_mask = geo.resolve_point_mask(gname).unwrap_or_default();
-                for (pt_idx, &sel) in pt_mask.iter().enumerate() {
-                    if sel {
-                        let _ = get_local(pt_idx as u32);
+            AttributeDomain::Vertex => {
+                // Respect exact vertex selection without widening onto adjacent unselected faces.
+                for vi in 0..geo.vertex_count() {
+                    if grp.contains(vi) {
+                        let _ = get_local(
+                            geo.topology.vertex_to_point[vi],
+                            &mut pt_map,
+                            &mut pts,
+                            &mut has_nan,
+                        );
                     }
                 }
                 for prim_idx in 0..geo.prim_count() {
-                    if geo.topology.prim_kind(prim_idx) != PrimKind::Polygon {
+                    let vrange = geo.topology.prim_vertex_range(prim_idx);
+                    if vrange.is_empty() || !vrange.clone().all(|vi| grp.contains(vi)) {
                         continue;
                     }
+                    let kind = geo.topology.prim_kind(prim_idx);
                     let ppts = geo.topology.prim_points(prim_idx);
-                    if ppts.len() >= 3 && ppts.iter().all(|&pt| pt_mask[pt as usize]) {
+                    let locals: Vec<u32> = ppts
+                        .iter()
+                        .map(|&pt| get_local(pt, &mut pt_map, &mut pts, &mut has_nan))
+                        .collect();
+                    if kind == PrimKind::Polygon && locals.len() >= 3 {
                         prim_count += 1;
-                        let locals: Vec<u32> = ppts.iter().map(|&pt| get_local(pt)).collect();
                         let l0 = locals[0];
                         for k in 1..(locals.len() - 1) {
                             let l1 = locals[k];
@@ -1368,16 +1873,102 @@ pub fn compute_group_distance(
                                 edge_set.insert(if u < v { (u, v) } else { (v, u) });
                             }
                         }
+                    } else if let PrimKind::Polyline { closed } = kind
+                        && locals.len() >= 2
+                    {
+                        prim_count += 1;
+                        let ec = if closed {
+                            locals.len()
+                        } else {
+                            locals.len() - 1
+                        };
+                        for i in 0..ec {
+                            let u = locals[i];
+                            let v = locals[(i + 1) % locals.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    }
+                }
+            }
+            AttributeDomain::Point | AttributeDomain::Detail => {
+                let pt_mask = geo.resolve_point_mask(gname).unwrap_or_default();
+                for (pt_idx, &sel) in pt_mask.iter().enumerate() {
+                    if sel {
+                        let _ = get_local(pt_idx as u32, &mut pt_map, &mut pts, &mut has_nan);
+                    }
+                }
+                for prim_idx in 0..geo.prim_count() {
+                    let kind = geo.topology.prim_kind(prim_idx);
+                    let ppts = geo.topology.prim_points(prim_idx);
+                    if matches!(kind, PrimKind::Instance { .. }) {
+                        if let Some(&anchor) = ppts.first()
+                            && pt_mask.get(anchor as usize).copied().unwrap_or(false)
+                        {
+                            append_instance(
+                                prim_idx,
+                                &mut pts,
+                                &mut tris,
+                                &mut edge_set,
+                                &mut prim_count,
+                                &mut has_nan,
+                            );
+                        }
+                        continue;
+                    }
+                    if kind == PrimKind::Polygon
+                        && ppts.len() >= 3
+                        && ppts.iter().all(|&pt| pt_mask[pt as usize])
+                    {
+                        prim_count += 1;
+                        let locals: Vec<u32> = ppts
+                            .iter()
+                            .map(|&pt| get_local(pt, &mut pt_map, &mut pts, &mut has_nan))
+                            .collect();
+                        let l0 = locals[0];
+                        for k in 1..(locals.len() - 1) {
+                            let l1 = locals[k];
+                            let l2 = locals[k + 1];
+                            if l0 != l1 && l1 != l2 && l2 != l0 {
+                                tris.push([l0, l1, l2]);
+                            }
+                        }
+                        for i in 0..locals.len() {
+                            let u = locals[i];
+                            let v = locals[(i + 1) % locals.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
+                    } else if let PrimKind::Polyline { closed } = kind
+                        && ppts.len() >= 2
+                        && ppts.iter().all(|&pt| pt_mask[pt as usize])
+                    {
+                        prim_count += 1;
+                        let locals: Vec<u32> = ppts
+                            .iter()
+                            .map(|&pt| get_local(pt, &mut pt_map, &mut pts, &mut has_nan))
+                            .collect();
+                        let ec = if closed {
+                            locals.len()
+                        } else {
+                            locals.len() - 1
+                        };
+                        for i in 0..ec {
+                            let u = locals[i];
+                            let v = locals[(i + 1) % locals.len()];
+                            if u != v {
+                                edge_set.insert(if u < v { (u, v) } else { (v, u) });
+                            }
+                        }
                     }
                 }
             }
         }
 
         if pts.is_empty() {
-            return Err(InspectError::AssertionSyntax {
-                expr: format!("group_distance(\"{group_a}\", \"{group_b}\")"),
-                reason: format!("group '{gname}' has no selected geometry"),
-            });
+            return Ok(None);
         }
 
         let aabb = Aabb::from_points(&pts).unwrap_or_else(|| Aabb::new(Vec3::ZERO, Vec3::ZERO));
@@ -1385,30 +1976,40 @@ pub fn compute_group_distance(
             .iter()
             .map(|&(u, v)| (pts[u as usize], pts[v as usize]))
             .collect();
-        let trimesh = if !tris.is_empty() {
+        let trimesh = if !tris.is_empty() && !has_nan {
             let pverts: Vec<PVec> = pts.iter().map(|p| PVec::new(p.x, p.y, p.z)).collect();
             TriMesh::new(pverts, tris).ok()
         } else {
             None
         };
-        let kdtree = if trimesh.is_none() && pts.len() >= 32 {
+        let kdtree = if trimesh.is_none() && edges.is_empty() && !has_nan && pts.len() >= 32 {
             Some(KdTree::build(pts.clone()))
         } else {
             None
         };
-        Ok(CompGeometry {
-            points: pts,
-            prim_count,
-            aabb,
-            edges,
-            trimesh,
-            is_closed: false,
-            kdtree,
-        })
+        Ok(Some((
+            CompGeometry {
+                points: pts,
+                prim_count,
+                aabb,
+                edges,
+                trimesh,
+                is_closed: false,
+                kdtree,
+            },
+            has_nan,
+        )))
     };
 
-    let ca = build_group_comp(group_a)?;
-    let cb = build_group_comp(group_b)?;
+    let Some((ca, nan_a)) = build_group_comp(group_a)? else {
+        return Ok(f32::INFINITY);
+    };
+    let Some((cb, nan_b)) = build_group_comp(group_b)? else {
+        return Ok(f32::INFINITY);
+    };
+    if nan_a || nan_b {
+        return Ok(f32::NAN);
+    }
     let dist = pairwise_component_distance(&ca, &cb, f32::INFINITY);
     Ok(dist)
 }
@@ -1569,9 +2170,20 @@ fn detect_floating_and_intersections(
         });
     }
 
+    let pt_allow_float_mask = resolve_point_semantic_flag(geo, "allow_float");
+    let mut pt_comp_allow_float = vec![true; comp_count];
+    for (pt_idx, &cid_opt) in pt_comp_id.iter().enumerate() {
+        if let Some(cid) = cid_opt
+            && !pt_allow_float_mask
+                .as_ref()
+                .is_some_and(|m| m.get(pt_idx).copied().unwrap_or(false))
+        {
+            pt_comp_allow_float[cid] = false;
+        }
+    }
     for cid in 0..comp_count {
         if comp_prims[cid] == 0 {
-            comp_allow_float[cid] = false;
+            comp_allow_float[cid] = pt_comp_allow_float[cid];
             comp_allow_intersect[cid] = false;
         }
     }
@@ -1653,13 +2265,20 @@ fn detect_floating_and_intersections(
         cluster_members
             .iter()
             .max_by(|(a_root, a_list), (b_root, b_list)| {
+                let a_has_unwaived = a_list.iter().any(|&c| !comp_allow_float[c]);
+                let b_has_unwaived = b_list.iter().any(|&c| !comp_allow_float[c]);
                 let a_grounded = is_cluster_grounded(**a_root);
                 let b_grounded = is_cluster_grounded(**b_root);
                 let a_prims: usize = a_list.iter().map(|&c| comps[c].prim_count).sum();
                 let b_prims: usize = b_list.iter().map(|&c| comps[c].prim_count).sum();
                 let a_pts: usize = a_list.iter().map(|&c| comps[c].points.len()).sum();
                 let b_pts: usize = b_list.iter().map(|&c| comps[c].points.len()).sum();
-                (a_grounded, a_prims, a_pts).cmp(&(b_grounded, b_prims, b_pts))
+                (a_has_unwaived, a_grounded, a_prims, a_pts).cmp(&(
+                    b_has_unwaived,
+                    b_grounded,
+                    b_prims,
+                    b_pts,
+                ))
             })
     else {
         return (
@@ -2711,39 +3330,137 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
             }
         }
 
-        let v0 = range.start;
-        let pt0 = geo.topology.vertex_to_point[v0] as usize;
-        let p0 = positions[pt0];
-        let u0 = uv_of(v0);
+        let n_v = range.len();
+        let uvs_poly: Vec<Vec2> = range.clone().map(uv_of).collect();
+        if uvs_poly.iter().any(|u| !u.is_finite()) {
+            continue;
+        }
         let mut poly_signed_area = 0.0f64;
-        for k in 1..(range.len() - 1) {
-            let v1 = range.start + k;
-            let v2 = range.start + k + 1;
-            let pt1 = geo.topology.vertex_to_point[v1] as usize;
-            let pt2 = geo.topology.vertex_to_point[v2] as usize;
-            let p1 = positions[pt1];
-            let p2 = positions[pt2];
-            let u1 = uv_of(v1);
-            let u2 = uv_of(v2);
+        for i in 0..n_v {
+            let ua = uvs_poly[i];
+            let ub = uvs_poly[(i + 1) % n_v];
+            poly_signed_area +=
+                0.5 * (f64::from(ua.x) * f64::from(ub.y) - f64::from(ua.y) * f64::from(ub.x));
+        }
 
-            if !u0.is_finite() || !u1.is_finite() || !u2.is_finite() {
-                continue;
+        // Detect self-intersecting UV polygons (e.g. bowtie quads) where opposite-winding
+        // triangles cancel in the Shoelace sum.
+        let mut is_self_intersecting = false;
+        if (4..=64).contains(&n_v) {
+            let orient2d = |a: Vec2, b: Vec2, c: Vec2| -> f64 {
+                (f64::from(b.x) - f64::from(a.x)) * (f64::from(c.y) - f64::from(a.y))
+                    - (f64::from(b.y) - f64::from(a.y)) * (f64::from(c.x) - f64::from(a.x))
+            };
+            'si: for i in 0..n_v {
+                let a = uvs_poly[i];
+                let b = uvs_poly[(i + 1) % n_v];
+                for j in (i + 2)..n_v {
+                    if i == 0 && j + 1 == n_v {
+                        continue;
+                    }
+                    let c = uvs_poly[j];
+                    let d = uvs_poly[(j + 1) % n_v];
+                    let o1 = orient2d(a, b, c);
+                    let o2 = orient2d(a, b, d);
+                    let o3 = orient2d(c, d, a);
+                    let o4 = orient2d(c, d, b);
+                    if ((o1 > 1e-10 && o2 < -1e-10) || (o1 < -1e-10 && o2 > 1e-10))
+                        && ((o3 > 1e-10 && o4 < -1e-10) || (o3 < -1e-10 && o4 > 1e-10))
+                    {
+                        is_self_intersecting = true;
+                        break 'si;
+                    }
+                }
             }
+        }
+
+        // Triangulate simple UV polygons via 2D ear-clipping so concave N-gons never overcount
+        // coverage or inject phantom negative-winding notch triangles into `texel_density_cv`.
+        let tri_indices: Vec<[usize; 3]> = if n_v == 3 {
+            vec![[0, 1, 2]]
+        } else if is_self_intersecting || poly_signed_area.abs() <= 1e-12 {
+            (1..(n_v - 1)).map(|k| [0, k, k + 1]).collect()
+        } else {
+            let w_sign = if poly_signed_area < 0.0 {
+                -1.0f64
+            } else {
+                1.0f64
+            };
+            let cross2 = |a: Vec2, b: Vec2, c: Vec2| -> f64 {
+                ((f64::from(b.x) - f64::from(a.x)) * (f64::from(c.y) - f64::from(a.y))
+                    - (f64::from(b.y) - f64::from(a.y)) * (f64::from(c.x) - f64::from(a.x)))
+                    * w_sign
+            };
+            let pt_in_tri = |p: Vec2, a: Vec2, b: Vec2, c: Vec2| -> bool {
+                cross2(a, b, p) >= -1e-10 && cross2(b, c, p) >= -1e-10 && cross2(c, a, p) >= -1e-10
+            };
+            let mut rem: Vec<usize> = (0..n_v).collect();
+            let mut tris = Vec::with_capacity(n_v - 2);
+            let mut guard = n_v * n_v;
+            while rem.len() > 3 && guard > 0 {
+                guard -= 1;
+                let m = rem.len();
+                let mut clipped = false;
+                for i in 0..m {
+                    let ia = rem[(i + m - 1) % m];
+                    let ib = rem[i];
+                    let ic = rem[(i + 1) % m];
+                    if cross2(uvs_poly[ia], uvs_poly[ib], uvs_poly[ic]) <= 1e-12 {
+                        continue;
+                    }
+                    let any_inside = rem
+                        .iter()
+                        .copied()
+                        .filter(|&k| k != ia && k != ib && k != ic)
+                        .any(|k| pt_in_tri(uvs_poly[k], uvs_poly[ia], uvs_poly[ib], uvs_poly[ic]));
+                    if !any_inside {
+                        tris.push([ia, ib, ic]);
+                        rem.remove(i);
+                        clipped = true;
+                        break;
+                    }
+                }
+                if !clipped {
+                    break;
+                }
+            }
+            if rem.len() == 3 {
+                tris.push([rem[0], rem[1], rem[2]]);
+            } else if rem.len() > 3 {
+                for k in 1..(rem.len() - 1) {
+                    tris.push([rem[0], rem[k], rem[k + 1]]);
+                }
+            }
+            tris
+        };
+
+        let mut neg_tris = 0usize;
+        for [ia, ib, ic] in tri_indices {
+            let va = range.start + ia;
+            let vb = range.start + ib;
+            let vc = range.start + ic;
+            let pa = positions[geo.topology.vertex_to_point[va] as usize];
+            let pb = positions[geo.topology.vertex_to_point[vb] as usize];
+            let pc = positions[geo.topology.vertex_to_point[vc] as usize];
+            let ua = uvs_poly[ia];
+            let ub = uvs_poly[ib];
+            let uc = uvs_poly[ic];
 
             let signed_area = 0.5
-                * (((u1.x - u0.x) as f64) * ((u2.y - u0.y) as f64)
-                    - ((u1.y - u0.y) as f64) * ((u2.x - u0.x) as f64));
-            poly_signed_area += signed_area;
-
+                * (((ub.x - ua.x) as f64) * ((uc.y - ua.y) as f64)
+                    - ((ub.y - ua.y) as f64) * ((uc.x - ua.x) as f64));
+            if signed_area < -1e-10 {
+                neg_tris += 1;
+            }
             let uv_area = signed_area.abs();
             if uv_area > 1e-12 {
-                let clipped_area = triangle_area_in_unit_square(u0, u1, u2);
+                let clipped_area = triangle_area_in_unit_square(ua, ub, uc);
                 if clipped_area > 1e-12 {
                     coverage_sum += clipped_area;
                 }
             }
 
-            let area_3d = 0.5 * ((p1 - p0).cross(p2 - p0)).length() as f64;
+            let area_3d = 0.5 * ((pb - pa).cross(pc - pa)).length() as f64;
             if area_3d.is_finite() && area_3d > 1e-12 && uv_area > 1e-12 {
                 let density = (uv_area / area_3d).sqrt();
                 if density.is_finite() {
@@ -2756,7 +3473,9 @@ pub fn analyze_uv_stats(geo: &Geometry) -> Option<UvStats> {
             }
         }
         if poly_signed_area < -1e-10 {
-            flipped_faces += range.len() - 2;
+            flipped_faces += n_v - 2;
+        } else if is_self_intersecting {
+            flipped_faces += neg_tris.max(1);
         }
     }
 
@@ -5172,6 +5891,349 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.code == "intersections_truncated")
+        );
+    }
+
+    #[test]
+    fn batch3_adversarial_inspector_regressions() {
+        let box_mesh = |min: Vec3, max: Vec3| -> (Vec<Vec3>, Vec<Vec<u32>>) {
+            let pts = vec![
+                Vec3::new(min.x, min.y, min.z),
+                Vec3::new(max.x, min.y, min.z),
+                Vec3::new(max.x, max.y, min.z),
+                Vec3::new(min.x, max.y, min.z),
+                Vec3::new(min.x, min.y, max.z),
+                Vec3::new(max.x, min.y, max.z),
+                Vec3::new(max.x, max.y, max.z),
+                Vec3::new(min.x, max.y, max.z),
+            ];
+            let faces = vec![
+                vec![0, 3, 2, 1],
+                vec![4, 5, 6, 7],
+                vec![0, 1, 5, 4],
+                vec![3, 7, 6, 2],
+                vec![0, 4, 7, 3],
+                vec![1, 2, 6, 5],
+            ];
+            (pts, faces)
+        };
+
+        // Helper: closed UV-sphere with >256 triangles (e.g. 16x12 = 352 triangles) so ray-cast path triggers.
+        let closed_sphere =
+            |center: Vec3, radius: f32, segs: usize, rings: usize| -> (Vec<Vec3>, Vec<Vec<u32>>) {
+                let mut pts = Vec::new();
+                let mut faces = Vec::new();
+                pts.push(center + Vec3::new(0.0, radius, 0.0)); // top pole = 0
+                for r in 1..rings {
+                    let phi = std::f32::consts::PI * (r as f32) / (rings as f32);
+                    let y = radius * phi.cos();
+                    let ring_r = radius * phi.sin();
+                    for s in 0..segs {
+                        let theta = std::f32::consts::TAU * (s as f32) / (segs as f32);
+                        pts.push(center + Vec3::new(ring_r * theta.cos(), y, ring_r * theta.sin()));
+                    }
+                }
+                let bottom_idx = pts.len() as u32;
+                pts.push(center + Vec3::new(0.0, -radius, 0.0));
+                for s in 0..segs {
+                    let next = (s + 1) % segs;
+                    faces.push(vec![0, 1 + next as u32, 1 + s as u32]);
+                }
+                for r in 0..(rings - 2) {
+                    let row0 = 1 + (r * segs) as u32;
+                    let row1 = 1 + ((r + 1) * segs) as u32;
+                    for s in 0..segs {
+                        let next = (s + 1) % segs;
+                        faces.push(vec![
+                            row0 + s as u32,
+                            row0 + next as u32,
+                            row1 + next as u32,
+                        ]);
+                        faces.push(vec![row0 + s as u32, row1 + next as u32, row1 + s as u32]);
+                    }
+                }
+                let last_row = 1 + ((rings - 2) * segs) as u32;
+                for s in 0..segs {
+                    let next = (s + 1) % segs;
+                    faces.push(vec![
+                        last_row + s as u32,
+                        last_row + next as u32,
+                        bottom_idx,
+                    ]);
+                }
+                (pts, faces)
+            };
+
+        // 1. P1-C2: Closed >256-tri sphere enclosing a cube far from origin (both small & large diag).
+        for (center, sphere_r, cube_half) in [
+            (Vec3::new(2.0, 0.0, 0.0), 0.05, 0.02),
+            (Vec3::new(200.0, 0.0, 0.0), 0.5, 0.2),
+        ] {
+            let (mut pts, mut faces) = closed_sphere(center, sphere_r, 16, 12);
+            let base = pts.len() as u32;
+            let (bp, bf) = box_mesh(
+                center - Vec3::splat(cube_half),
+                center + Vec3::splat(cube_half),
+            );
+            pts.extend(bp);
+            for f in bf {
+                faces.push(f.into_iter().map(|v| v + base).collect());
+            }
+            let geo = Geometry::from_points_and_polygons(pts, &faces).unwrap();
+            let opts = InspectionOptions {
+                detect_intersections: true,
+                ..Default::default()
+            };
+            let rep = inspect_geometry_with_options(
+                "sphere_enclosing_cube",
+                &geo,
+                None,
+                0.0,
+                false,
+                &["intersecting_pairs == 1".to_string()],
+                &opts,
+            )
+            .unwrap();
+            assert_eq!(
+                rep.topology_health.intersecting_pairs, 1,
+                "failed containment detection at center={center:?} r={sphere_r}"
+            );
+            assert!(rep.assertions_passed);
+        }
+
+        // 2. P1-C3: Skew segments, crossing polylines, closed polyline closing edge, empty group, NaN.
+        let poly_pts = vec![
+            // Open polyline A along X at y=0, z=0: (-1,0,0) -> (1,0,0)
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            // Open polyline B along Z at y=0.005, x=0: (0,0.005,-1) -> (0,0.005,1)
+            Vec3::new(0.0, 0.005, -1.0),
+            Vec3::new(0.0, 0.005, 1.0),
+            // Closed triangle polyline C in XZ at y=0: (10,0,0), (12,0,0), (10,0,2)
+            // Closing edge is (10,0,2) -> (10,0,0), midpoint (10,0,1)
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(12.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 2.0),
+            // Probe point D near closing edge of C at (9.99, 0, 1.0) -> exact distance 0.01
+            Vec3::new(9.99, 0.0, 1.0),
+        ];
+        let poly_topo = polyinvoker_geo::Topology::from_raw(
+            vec![0, 1, 2, 3, 4, 5, 6],
+            vec![0, 2, 4, 7],
+            vec![
+                PrimKind::Polyline { closed: false },
+                PrimKind::Polyline { closed: false },
+                PrimKind::Polyline { closed: true },
+            ],
+        )
+        .unwrap();
+        let mut poly_geo = Geometry::from_raw(poly_pts, poly_topo).unwrap();
+        poly_geo
+            .insert_group(
+                "line_a",
+                AttributeDomain::Primitive,
+                vec![true, false, false],
+            )
+            .unwrap();
+        poly_geo
+            .insert_group(
+                "line_b",
+                AttributeDomain::Primitive,
+                vec![false, true, false],
+            )
+            .unwrap();
+        poly_geo
+            .insert_group(
+                "tri_loop",
+                AttributeDomain::Primitive,
+                vec![false, false, true],
+            )
+            .unwrap();
+        poly_geo
+            .insert_group(
+                "probe_pt",
+                AttributeDomain::Point,
+                vec![false, false, false, false, false, false, false, true],
+            )
+            .unwrap();
+        poly_geo
+            .insert_group(
+                "empty_grp",
+                AttributeDomain::Primitive,
+                vec![false, false, false],
+            )
+            .unwrap();
+
+        let d_skew = compute_group_distance(&poly_geo, "line_a", "line_b").unwrap();
+        assert!(
+            (d_skew - 0.005).abs() < 1e-5,
+            "skew polyline distance should be 0.005, got {d_skew}"
+        );
+        let d_closing = compute_group_distance(&poly_geo, "tri_loop", "probe_pt").unwrap();
+        assert!(
+            (d_closing - 0.01).abs() < 1e-5,
+            "closed polyline closing edge distance should be 0.01, got {d_closing}"
+        );
+        let d_empty = compute_group_distance(&poly_geo, "empty_grp", "line_a").unwrap();
+        assert!(d_empty.is_infinite());
+
+        let rep_poly = inspect_geometry(
+            "poly_dist",
+            &poly_geo,
+            0.0,
+            false,
+            &[
+                "group_contacts(\"line_a\", \"line_b\") == true".to_string(),
+                "group_contacts(\"empty_grp\", \"line_a\") == false".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            rep_poly.assertions_passed,
+            "{:?}",
+            rep_poly.assertion_results
+        );
+        // Empty group in group_distance must return a clear error rather than inf/NaN silently.
+        let rep_empty_err = inspect_geometry(
+            "poly_empty_dist",
+            &poly_geo,
+            0.0,
+            false,
+            &["group_distance(\"empty_grp\", \"line_a\") <= 1.0".to_string()],
+        );
+        assert!(
+            rep_empty_err.is_err(),
+            "empty group in group_distance must error cleanly"
+        );
+
+        // 3. P1-C4: effective_options_for_assertions promotes waived_* metrics from Fast / no-intersections.
+        let fast_opts = InspectionOptions {
+            level: InspectionLevel::Fast,
+            detect_intersections: false,
+            ..Default::default()
+        };
+        let eff_f = effective_options_for_assertions(
+            &fast_opts,
+            &["waived_floating_components == 0".to_string()],
+        );
+        assert!(matches!(
+            eff_f.level,
+            InspectionLevel::Standard | InspectionLevel::Full
+        ));
+        let eff_i = effective_options_for_assertions(
+            &fast_opts,
+            &["waived_intersecting_pairs == 0".to_string()],
+        );
+        assert!(matches!(
+            eff_i.level,
+            InspectionLevel::Standard | InspectionLevel::Full
+        ));
+        assert!(eff_i.detect_intersections);
+
+        // 4. P1-C6: Bowtie UV quad flags flipped_faces >= 1, and concave L-hexagon computes exact coverage.
+        for uv_quad in [
+            vec![
+                glam::Vec2::new(0.0, 0.0),
+                glam::Vec2::new(1.0, 0.0),
+                glam::Vec2::new(0.0, 1.0),
+                glam::Vec2::new(1.0, 1.0),
+            ],
+            vec![
+                glam::Vec2::new(0.0, 0.0),
+                glam::Vec2::new(1.0, 0.0),
+                glam::Vec2::new(0.0, 1.0),
+                glam::Vec2::new(0.6, 0.5),
+            ],
+        ] {
+            let mut g_bt = Geometry::from_points_and_polygons(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 1.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ],
+                &[vec![0, 1, 2, 3]],
+            )
+            .unwrap();
+            g_bt.insert_attrib(
+                AttributeDomain::Vertex,
+                "uv",
+                AttributeColumn::from_vec2(uv_quad),
+            )
+            .unwrap();
+            let rep_bt = inspect_geometry("bowtie_uv", &g_bt, 0.0, false, &[]).unwrap();
+            let uvs = rep_bt.uv_stats.unwrap();
+            assert!(
+                uvs.flipped_faces >= 1,
+                "bowtie UV must be flagged as flipped: {uvs:?}"
+            );
+        }
+
+        // Concave CCW L-shaped hexagon inside [0,1]^2: [0,0], [1,0], [1,0.2], [0.2,0.2], [0.2,1], [0,1]
+        // Exact area = 1*0.2 + 0.2*0.8 = 0.36 (naive fan from vertex 0 would over-cover).
+        let l_pts = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.2),
+            Vec3::new(0.2, 0.0, 0.2),
+            Vec3::new(0.2, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let mut g_l = Geometry::from_points_and_polygons(l_pts, &[vec![0, 1, 2, 3, 4, 5]]).unwrap();
+        g_l.insert_attrib(
+            AttributeDomain::Vertex,
+            "uv",
+            AttributeColumn::from_vec2(vec![
+                glam::Vec2::new(0.0, 0.0),
+                glam::Vec2::new(1.0, 0.0),
+                glam::Vec2::new(1.0, 0.2),
+                glam::Vec2::new(0.2, 0.2),
+                glam::Vec2::new(0.2, 1.0),
+                glam::Vec2::new(0.0, 1.0),
+            ]),
+        )
+        .unwrap();
+        let rep_l = inspect_geometry("concave_l_uv", &g_l, 0.0, false, &[]).unwrap();
+        let uvs_l = rep_l.uv_stats.unwrap();
+        assert_eq!(uvs_l.flipped_faces, 0);
+        assert!(
+            (uvs_l.coverage - 0.36).abs() < 0.03,
+            "concave L-polygon UV coverage should be ~0.36, got {}",
+            uvs_l.coverage
+        );
+
+        // 5. P2-7: High-poly @allow_float component must NOT hijack main_root from a smaller grounded base.
+        let (mut pts_w, mut faces_w) = closed_sphere(Vec3::new(0.0, 3.0, 0.0), 0.4, 16, 12);
+        let sphere_prim_count = faces_w.len();
+        let base_idx = pts_w.len() as u32;
+        let (bp1, bf1) = box_mesh(Vec3::new(-0.5, 0.0, -0.5), Vec3::new(0.5, 0.2, 0.5));
+        pts_w.extend(bp1);
+        for f in bf1 {
+            faces_w.push(f.into_iter().map(|v| v + base_idx).collect());
+        }
+        let floater_idx = pts_w.len() as u32;
+        let (bp2, bf2) = box_mesh(Vec3::new(2.0, 1.5, 0.0), Vec3::new(2.3, 1.8, 0.3));
+        pts_w.extend(bp2);
+        for f in bf2 {
+            faces_w.push(f.into_iter().map(|v| v + floater_idx).collect());
+        }
+        let mut g_waiver = Geometry::from_points_and_polygons(pts_w, &faces_w).unwrap();
+        let mut allow_float = vec![false; g_waiver.prim_count()];
+        for flag in allow_float.iter_mut().take(sphere_prim_count) {
+            *flag = true;
+        }
+        g_waiver
+            .insert_attrib(
+                AttributeDomain::Primitive,
+                "allow_float",
+                AttributeColumn::from_bool(allow_float),
+            )
+            .unwrap();
+        let rep_w = inspect_geometry("waived_root_guard", &g_waiver, 0.0, false, &[]).unwrap();
+        assert_eq!(rep_w.topology_health.waived_floating_components, 1);
+        assert_eq!(
+            rep_w.topology_health.floating_components, 1,
+            "non-waived airborne box must still be flagged as floating"
         );
     }
 }

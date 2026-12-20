@@ -707,6 +707,27 @@ impl<'a> Parser<'a> {
                     });
                 };
                 let dist = crate::compute_group_distance(geo, ga, gb)? as f64;
+                if dist.is_nan() {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(p.raw_expr),
+                        reason: format!(
+                            "'{name}(\"{ga}\", \"{gb}\")' encountered non-finite (NaN/Inf) vertex coordinates"
+                        ),
+                    });
+                }
+                if !dist.is_finite() {
+                    p.observations
+                        .push(format!("group_distance(\"{ga}\",\"{gb}\")=inf (empty group)"));
+                    if name == "group_distance" {
+                        return Err(InspectError::AssertionSyntax {
+                            expr: preview_expr(p.raw_expr),
+                            reason: format!(
+                                "'{name}(\"{ga}\", \"{gb}\")': one or both groups have no selected geometry"
+                            ),
+                        });
+                    }
+                    return Ok(Val::Bool(false));
+                }
                 let rounded = (dist * 1_000_000.0).round() / 1_000_000.0;
                 p.observations
                     .push(format!("group_distance(\"{ga}\",\"{gb}\")={rounded}"));

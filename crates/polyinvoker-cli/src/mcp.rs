@@ -1498,10 +1498,12 @@ impl McpServer {
                 let mut auto_focus_rendered: Option<String> = None;
                 if let Some(af_path) = args.get("auto_focus_path").and_then(Value::as_str)
                     && let Some(geo) = reg_geo.as_ref()
-                    && let Some(fb) = regression
-                        .diff
-                        .as_ref()
-                        .and_then(|d| d.suggested_focus_bounds)
+                    && let Some(fb) = regression.suggested_focus_bounds.or_else(|| {
+                        regression
+                            .diff
+                            .as_ref()
+                            .and_then(|d| d.suggested_focus_bounds)
+                    })
                 {
                     let overwrite = args
                         .get("overwrite")

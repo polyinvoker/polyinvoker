@@ -41,6 +41,8 @@ pub struct RegressionReport {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<NodeDiffReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_focus_bounds: Option<polyinvoker_inspect::BoundsReport>,
     pub inspected_nodes: usize,
 }
 
@@ -821,22 +823,54 @@ impl DagEngine {
         after: &str,
         inspection: &InspectionOptions,
     ) -> Result<(NodeDiffReport, Arc<Geometry>), DagError> {
-        let b_out = self.eval_node_with_inspection(graph, before, &[], inspection)?;
-        let a_out = self.eval_node_with_inspection(graph, after, &[], inspection)?;
+        inspection.validate().map_err(|source| DagError::Inspect {
+            node: after.to_string(),
+            source,
+        })?;
+        let no_inspect = InspectionOptions {
+            level: polyinvoker_inspect::InspectionLevel::None,
+            ..Default::default()
+        };
+        let a_eval = self.eval_node_with_inspection(graph, after, &[], &no_inspect)?;
+        let b_eval = self.eval_node_with_inspection(graph, before, &[], &no_inspect)?;
+
+        // Freeze `InspectionProfile::Auto` thresholds to `after`'s scale so comparing a small
+        // upstream part against a larger merged assembly never triggers spurious scale-shift diffs.
+        let frozen = freeze_inspection_scale(inspection, &a_eval.geometry);
+        let b_hash = self.content_hash_of(&b_eval.geometry);
+        let a_hash = self.content_hash_of(&a_eval.geometry);
+        let b_rep = self.inspect_or_cached(
+            before,
+            &b_eval.geometry,
+            b_hash,
+            b_eval.report.eval_time_ms,
+            b_eval.report.cache_hit,
+            &[],
+            &frozen,
+        )?;
+        let a_rep = self.inspect_or_cached(
+            after,
+            &a_eval.geometry,
+            a_hash,
+            a_eval.report.eval_time_ms,
+            a_eval.report.cache_hit,
+            &[],
+            &frozen,
+        )?;
         let diff = compare_geometries(
             before,
-            &b_out.geometry,
-            &b_out.report,
+            &b_eval.geometry,
+            &b_rep,
             after,
-            &a_out.geometry,
-            &a_out.report,
+            &a_eval.geometry,
+            &a_rep,
         );
-        Ok((diff, a_out.geometry))
+        Ok((diff, a_eval.geometry))
     }
 
-    /// Walks ancestors of `target` in topological order (leveraging the `GeoReport` LRU cache) and
-    /// pinpoints the earliest node that introduced a topological defect, strict assembly warning,
-    /// or dropped a watched semantic group compared to its direct upstream inputs.
+    /// Evaluates ancestors of `target` in a single O(N) topological pass, inspects `target` first to
+    /// identify which defect classes actually persist in the final output, and pinpoints the earliest
+    /// ancestor node that introduced one of those real defects or dropped a watched semantic group.
     pub fn find_first_regression(
         &self,
         graph: &GraphIr,
@@ -852,172 +886,358 @@ impl DagEngine {
         let expanded = graph.expand_subgraphs()?;
         let g = expanded.as_ref();
         let ancestors = g.ancestor_topological_order(target)?;
+        let recipe_keys = compute_recipe_keys(g, &ancestors);
 
+        // Single O(N) topological geometry evaluation pass (zero O(N^2) re-expansion / re-hashing).
         let mut evaluated_geos: HashMap<String, Arc<Geometry>> =
             HashMap::with_capacity(ancestors.len());
-        let mut reports: HashMap<String, GeoReport> = HashMap::with_capacity(ancestors.len());
-
-        let has_defect = |rep: &GeoReport| -> Vec<String> {
-            let h = rep.topology_health;
-            let mut r = Vec::new();
-            if h.has_nan {
-                r.push("has_nan".to_string());
-            }
-            if h.degenerate_faces > 0 {
-                r.push(format!("degenerate_faces={}", h.degenerate_faces));
-            }
-            if h.non_manifold_edges > 0 {
-                r.push(format!("non_manifold_edges={}", h.non_manifold_edges));
-            }
-            if h.non_manifold_vertices > 0 {
-                r.push(format!("non_manifold_vertices={}", h.non_manifold_vertices));
-            }
-            if strict {
-                if h.floating_components > 0 {
-                    r.push(format!("floating_components={}", h.floating_components));
-                }
-                if h.intersecting_pairs > 0 {
-                    r.push(format!("intersecting_pairs={}", h.intersecting_pairs));
-                }
-            }
-            r
-        };
-
-        for (idx, node_name) in ancestors.iter().enumerate() {
-            let out = self.eval_node_with_inspection(g, node_name, &[], inspection)?;
+        let mut node_timings: HashMap<String, (f64, bool)> =
+            HashMap::with_capacity(ancestors.len());
+        for node_name in &ancestors {
             let def = &g.nodes[node_name];
-            let cur_defects = has_defect(&out.report);
+            let recipe_key = recipe_keys[node_name];
+            #[cfg(not(target_arch = "wasm32"))]
+            let start = std::time::Instant::now();
+            let (geo, cache_hit) = if let Some(hit) = self.cache_get(&recipe_key) {
+                (hit, true)
+            } else {
+                let mut input_geos: Vec<&Geometry> = Vec::with_capacity(def.inputs.len());
+                let mut input_arcs: Vec<Arc<Geometry>> = Vec::with_capacity(def.inputs.len());
+                let mut input_hashes: Vec<ContentHash> = Vec::with_capacity(def.inputs.len());
+                for inp in &def.inputs {
+                    let ig = evaluated_geos
+                        .get(inp)
+                        .ok_or_else(|| DagError::UnknownTargetNode(inp.clone()))?;
+                    input_geos.push(ig.as_ref());
+                    input_arcs.push(Arc::clone(ig));
+                    input_hashes.push(self.content_hash_of(ig));
+                }
+                let exec_key = compute_exec_key(g, node_name, &def.params, &input_hashes);
+                if let Some(semantic_hit) = self.cache_get(&exec_key) {
+                    self.cache_insert(&[recipe_key], &semantic_hit);
+                    (semantic_hit, true)
+                } else {
+                    let computed = match &def.params {
+                        OperatorParams::ForEach(fe) => {
+                            let budget = crate::for_each::ForEachBudget::new();
+                            self.eval_for_each_node(g, node_name, fe, &input_arcs, 0, &budget)?
+                        }
+                        _ => execute_op(&def.params, &input_geos).map_err(|source| {
+                            DagError::NodeEval {
+                                node: node_name.clone(),
+                                source,
+                            }
+                        })?,
+                    };
+                    let arc_geo = Arc::new(computed);
+                    self.cache_insert(&[recipe_key, exec_key], &arc_geo);
+                    (arc_geo, false)
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let elapsed_ms = elapsed_ms_since(start);
+            #[cfg(target_arch = "wasm32")]
+            let elapsed_ms = 0.0f64;
 
-            let mut new_reasons: Vec<String> = Vec::new();
-            if !cur_defects.is_empty() {
-                // Report if this node introduces a defect count exceeding the sum of its direct inputs
-                // (or on a root generator with no inputs).
-                let bh_deg: usize = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .map(|r| r.topology_health.degenerate_faces)
-                    .sum();
-                let bh_nme: usize = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .map(|r| r.topology_health.non_manifold_edges)
-                    .sum();
-                let bh_nmv: usize = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .map(|r| r.topology_health.non_manifold_vertices)
-                    .sum();
-                let bh_flt: usize = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .map(|r| r.topology_health.floating_components)
-                    .sum();
-                let bh_int: usize = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .map(|r| r.topology_health.intersecting_pairs)
-                    .sum();
-                let bh_nan = def
-                    .inputs
-                    .iter()
-                    .filter_map(|p| reports.get(p))
-                    .any(|r| r.topology_health.has_nan);
+            evaluated_geos.insert(node_name.clone(), geo);
+            node_timings.insert(node_name.clone(), (elapsed_ms, cache_hit));
+        }
 
-                let ah = out.report.topology_health;
-                if ah.has_nan && !bh_nan {
-                    new_reasons.push("introduced NaN/Inf coordinates".to_string());
-                }
-                if ah.degenerate_faces > bh_deg {
-                    new_reasons.push(format!(
-                        "introduced {} degenerate face(s) (total {})",
-                        ah.degenerate_faces - bh_deg,
-                        ah.degenerate_faces
-                    ));
-                }
-                if ah.non_manifold_edges > bh_nme {
-                    new_reasons.push(format!(
-                        "introduced {} non-manifold edge(s) (total {})",
-                        ah.non_manifold_edges - bh_nme,
-                        ah.non_manifold_edges
-                    ));
-                }
-                if ah.non_manifold_vertices > bh_nmv {
-                    new_reasons.push(format!(
-                        "introduced {} non-manifold vertex/vertices (total {})",
-                        ah.non_manifold_vertices - bh_nmv,
-                        ah.non_manifold_vertices
-                    ));
-                }
-                if strict && ah.floating_components > bh_flt {
-                    new_reasons.push(format!(
-                        "introduced {} floating component(s) (total {})",
-                        ah.floating_components - bh_flt,
-                        ah.floating_components
-                    ));
-                }
-                if strict && ah.intersecting_pairs > bh_int {
-                    new_reasons.push(format!(
-                        "introduced {} intersecting pair(s) (total {})",
-                        ah.intersecting_pairs - bh_int,
-                        ah.intersecting_pairs
-                    ));
-                }
-            }
+        // Promote InspectionLevel so defects checked by `find_first_regression` are always computed,
+        // and freeze `InspectionProfile::Auto` thresholds to `target`'s scale!
+        let target_geo = evaluated_geos
+            .get(target)
+            .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))?;
+        let mut eff_opts = inspection.clone();
+        eff_opts.level = eff_opts.level.at_least(if strict {
+            polyinvoker_inspect::InspectionLevel::Standard
+        } else {
+            polyinvoker_inspect::InspectionLevel::Fast
+        });
+        let eff_opts = freeze_inspection_scale(&eff_opts, target_geo);
 
-            // Check watched groups lost compared to any direct upstream input
-            for wg in watch_groups {
-                let had_in_parent = def.inputs.iter().any(|p| {
-                    reports
-                        .get(p)
-                        .and_then(|r| r.groups.get(wg))
-                        .is_some_and(|gs| gs.selected_count > 0)
-                });
-                let has_now = out
-                    .report
+        // Inspect `target` FIRST to determine which defect categories actually persist in `target`.
+        // Transient upstream defects (e.g. point-cloud `scatter`, pre-merge `array`, boolean cutters)
+        // that vanish by `target` will never be misattributed.
+        let target_hash = self.content_hash_of(target_geo);
+        let (t_ms, t_hit) = node_timings[target];
+        let target_rep =
+            self.inspect_or_cached(target, target_geo, target_hash, t_ms, t_hit, &[], &eff_opts)?;
+        let th = target_rep.topology_health;
+        let track_nan = th.has_nan;
+        let track_deg = th.degenerate_faces > 0;
+        let track_nme = th.non_manifold_edges > 0;
+        let track_nmv = th.non_manifold_vertices > 0;
+        let track_flt = strict && th.floating_components > 0 && target_geo.prim_count() > 0;
+        let track_int = strict && th.intersecting_pairs > 0 && target_geo.prim_count() > 0;
+        let track_bnd = strict && th.boundary_edges > 0 && target_geo.prim_count() > 0;
+        let missing_watch_groups: HashSet<&str> = watch_groups
+            .iter()
+            .filter(|wg| {
+                !target_rep
                     .groups
-                    .get(wg)
-                    .is_some_and(|gs| gs.selected_count > 0);
-                if had_in_parent && !has_now {
-                    new_reasons.push(format!("lost watched group '{wg}'"));
+                    .get(wg.as_str())
+                    .is_some_and(|gs| gs.selected_count > 0)
+            })
+            .map(String::as_str)
+            .collect();
+
+        if !track_nan
+            && !track_deg
+            && !track_nme
+            && !track_nmv
+            && !track_flt
+            && !track_int
+            && !track_bnd
+            && missing_watch_groups.is_empty()
+        {
+            return Ok((
+                RegressionReport {
+                    target: target.to_string(),
+                    regressed: false,
+                    first_regression_node: None,
+                    upstream_node: None,
+                    op: None,
+                    reasons: Vec::new(),
+                    diff: None,
+                    suggested_focus_bounds: None,
+                    inspected_nodes: 1,
+                },
+                None,
+            ));
+        }
+
+        // Lazy memoized node inspector + backward defective-lineage tracing from `target`:
+        // walking backwards ONLY through parents that carry the same defect category guarantees
+        // transient upstream defects healed before `target` (e.g. `scatter`, pre-merge `copy_to_points`
+        // / `array`) are never misattributed as causing a downstream regression!
+        let topo_rank: HashMap<&str, usize> = ancestors
+            .iter()
+            .enumerate()
+            .map(|(idx, n)| (n.as_str(), idx))
+            .collect();
+        let mut reports: HashMap<String, GeoReport> = HashMap::new();
+        reports.insert(target.to_string(), target_rep);
+
+        let ensure_report =
+            |node: &str, reports: &mut HashMap<String, GeoReport>| -> Result<(), DagError> {
+                if reports.contains_key(node) {
+                    return Ok(());
+                }
+                let geo = &evaluated_geos[node];
+                let h = self.content_hash_of(geo);
+                let (ms, hit) = node_timings[node];
+                let rep = self.inspect_or_cached(node, geo, h, ms, hit, &[], &eff_opts)?;
+                reports.insert(node.to_string(), rep);
+                Ok(())
+            };
+
+        // Candidate root-cause reasons indexed by topological rank.
+        let mut origins: BTreeMap<usize, (String, Vec<String>, Option<String>)> = BTreeMap::new();
+        let record_origin =
+            |origins: &mut BTreeMap<usize, (String, Vec<String>, Option<String>)>,
+             node: &str,
+             reason: String,
+             preferred_parent: Option<String>| {
+                let rank = topo_rank[node];
+                let entry = origins
+                    .entry(rank)
+                    .or_insert_with(|| (node.to_string(), Vec::new(), None));
+                if !entry.1.contains(&reason) {
+                    entry.1.push(reason);
+                }
+                if entry.2.is_none() && preferred_parent.is_some() {
+                    entry.2 = preferred_parent;
+                }
+            };
+
+        let trace_defect =
+            |pred: fn(&GeoReport, &Geometry) -> bool,
+             reason_fn: fn(&GeoReport, usize) -> Option<String>,
+             reports: &mut HashMap<String, GeoReport>,
+             origins: &mut BTreeMap<usize, (String, Vec<String>, Option<String>)>|
+             -> Result<(), DagError> {
+                let mut work = vec![target.to_string()];
+                let mut visited: HashSet<String> = HashSet::from([target.to_string()]);
+                while let Some(u) = work.pop() {
+                    ensure_report(&u, reports)?;
+                    let def = &g.nodes[&u];
+                    let mut defective_parents = Vec::new();
+                    let mut closed_poly_parents = 0usize;
+                    for p in &def.inputs {
+                        ensure_report(p, reports)?;
+                        let pr = &reports[p];
+                        let pg = &evaluated_geos[p];
+                        if pg.prim_count() > 0 && pr.topology_health.boundary_edges == 0 {
+                            closed_poly_parents += 1;
+                        }
+                        if pred(pr, pg) {
+                            defective_parents.push(p.clone());
+                        }
+                    }
+                    if defective_parents.is_empty() {
+                        let ur = &reports[&u];
+                        if let Some(reason) = reason_fn(ur, closed_poly_parents) {
+                            record_origin(origins, &u, reason, None);
+                        }
+                    } else {
+                        for p in defective_parents {
+                            if visited.insert(p.clone()) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            };
+
+        if track_nan {
+            trace_defect(
+                |r, _| r.topology_health.has_nan,
+                |_, _| Some("introduced NaN/Inf coordinates".to_string()),
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_deg {
+            trace_defect(
+                |r, _| r.topology_health.degenerate_faces > 0,
+                |r, _| {
+                    let n = r.topology_health.degenerate_faces;
+                    Some(format!("introduced {n} degenerate face(s) (total {n})"))
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_nme {
+            trace_defect(
+                |r, _| r.topology_health.non_manifold_edges > 0,
+                |r, _| {
+                    let n = r.topology_health.non_manifold_edges;
+                    Some(format!("introduced {n} non-manifold edge(s) (total {n})"))
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_nmv {
+            trace_defect(
+                |r, _| r.topology_health.non_manifold_vertices > 0,
+                |r, _| {
+                    let n = r.topology_health.non_manifold_vertices;
+                    Some(format!(
+                        "introduced {n} non-manifold vertex/vertices (total {n})"
+                    ))
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_flt {
+            trace_defect(
+                |r, geo| geo.prim_count() > 0 && r.topology_health.floating_components > 0,
+                |r, _| {
+                    let n = r.topology_health.floating_components;
+                    Some(format!("introduced {n} floating component(s) (total {n})"))
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_int {
+            trace_defect(
+                |r, geo| geo.prim_count() > 0 && r.topology_health.intersecting_pairs > 0,
+                |r, _| {
+                    let n = r.topology_health.intersecting_pairs;
+                    Some(format!("introduced {n} intersecting pair(s) (total {n})"))
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+        if track_bnd {
+            // Only flag watertightness regression when a node takes closed polygon parent(s)
+            // and opens boundary edges (leaf open sheets like `grid`/cards are intentionally open).
+            trace_defect(
+                |r, geo| geo.prim_count() > 0 && r.topology_health.boundary_edges > 0,
+                |r, closed_poly_parents| {
+                    if closed_poly_parents > 0 {
+                        let n = r.topology_health.boundary_edges;
+                        Some(format!("introduced {n} boundary edge(s) (total {n})"))
+                    } else {
+                        None
+                    }
+                },
+                &mut reports,
+                &mut origins,
+            )?;
+        }
+
+        // Trace each watched group that is missing at `target` backwards to the exact node(s)
+        // where a parent had the group (`selected_count > 0`) and the child lost it.
+        for wg in watch_groups {
+            if !missing_watch_groups.contains(wg.as_str()) {
+                continue;
+            }
+            let mut work = vec![target.to_string()];
+            let mut visited: HashSet<String> = HashSet::from([target.to_string()]);
+            while let Some(u) = work.pop() {
+                let def = &g.nodes[&u];
+                for p in &def.inputs {
+                    ensure_report(p, &mut reports)?;
+                    let parent_has_wg = reports[p]
+                        .groups
+                        .get(wg)
+                        .is_some_and(|gs| gs.selected_count > 0);
+                    if parent_has_wg {
+                        record_origin(
+                            &mut origins,
+                            &u,
+                            format!("lost watched group '{wg}'"),
+                            Some(p.clone()),
+                        );
+                    } else if visited.insert(p.clone()) {
+                        work.push(p.clone());
+                    }
                 }
             }
+        }
 
-            if !new_reasons.is_empty() {
-                let upstream_name = def.inputs.first().cloned();
-                let diff = upstream_name.as_ref().and_then(|up| {
-                    let ug = evaluated_geos.get(up)?;
-                    let ur = reports.get(up)?;
-                    Some(compare_geometries(
-                        up,
-                        ug,
-                        ur,
-                        node_name,
-                        &out.geometry,
-                        &out.report,
-                    ))
-                });
-                return Ok((
-                    RegressionReport {
-                        target: target.to_string(),
-                        regressed: true,
-                        first_regression_node: Some(node_name.clone()),
-                        upstream_node: upstream_name,
-                        op: Some(def.params.op_name().to_string()),
-                        reasons: new_reasons,
-                        diff,
-                        inspected_nodes: idx + 1,
-                    },
-                    Some(out.geometry),
-                ));
+        if let Some((_rank, (node_name, new_reasons, lost_group_parent))) =
+            origins.into_iter().next()
+        {
+            let def = &g.nodes[&node_name];
+            let cur_geo = &evaluated_geos[&node_name];
+            let upstream_name = lost_group_parent.or_else(|| def.inputs.first().cloned());
+            if let Some(up) = upstream_name.as_deref() {
+                ensure_report(up, &mut reports)?;
             }
-
-            evaluated_geos.insert(node_name.clone(), out.geometry);
-            reports.insert(node_name.clone(), out.report);
+            let report = &reports[&node_name];
+            let diff = upstream_name.as_ref().and_then(|up| {
+                let ug = evaluated_geos.get(up)?;
+                let ur = reports.get(up)?;
+                Some(compare_geometries(up, ug, ur, &node_name, cur_geo, report))
+            });
+            let focus_bounds = diff
+                .as_ref()
+                .and_then(|d| d.suggested_focus_bounds)
+                .or_else(|| report.primary_focus_bounds());
+            let inspected_nodes = reports.len();
+            return Ok((
+                RegressionReport {
+                    target: target.to_string(),
+                    regressed: true,
+                    first_regression_node: Some(node_name),
+                    upstream_node: upstream_name,
+                    op: Some(def.params.op_name().to_string()),
+                    reasons: new_reasons,
+                    diff,
+                    suggested_focus_bounds: focus_bounds,
+                    inspected_nodes,
+                },
+                Some(Arc::clone(cur_geo)),
+            ));
         }
 
         Ok((
@@ -1029,7 +1249,8 @@ impl DagEngine {
                 op: None,
                 reasons: Vec::new(),
                 diff: None,
-                inspected_nodes: ancestors.len(),
+                suggested_focus_bounds: None,
+                inspected_nodes: reports.len(),
             },
             None,
         ))
@@ -1131,6 +1352,17 @@ impl DagEngine {
             .cloned()
             .ok_or_else(|| DagError::UnknownTargetNode(target.to_string()))
     }
+}
+
+fn freeze_inspection_scale(opts: &InspectionOptions, ref_geo: &Geometry) -> InspectionOptions {
+    let mut frozen = opts.clone();
+    if frozen.profile == polyinvoker_inspect::InspectionProfile::Auto {
+        let resolved = frozen.resolve_for_geometry(ref_geo);
+        frozen.contact_tolerance = Some(resolved.contact_tolerance);
+        frozen.ground_tolerance = Some(resolved.ground_tolerance);
+        frozen.min_triangle_area = Some(resolved.min_triangle_area);
+    }
+    frozen
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -91,20 +91,41 @@ fn compute_point_symmetric_diff_bounds(
     } else {
         1.0
     };
-    let cell = (diag * 1e-4).clamp(1e-6, 1e-3);
-    let inv = 1.0 / cell;
-    let quant = |p: Vec3| -> (i64, i64, i64) {
-        (
-            (p.x * inv).round() as i64,
-            (p.y * inv).round() as i64,
-            (p.z * inv).round() as i64,
+    // Center in f64 before quantizing so meshes far from origin (e.g. x = 5000) retain full precision
+    // and never saturate `as i64`.
+    let origin = if scale_lo.is_finite() && scale_hi.is_finite() {
+        glam::DVec3::new(
+            0.5 * (f64::from(scale_lo.x) + f64::from(scale_hi.x)),
+            0.5 * (f64::from(scale_lo.y) + f64::from(scale_hi.y)),
+            0.5 * (f64::from(scale_lo.z) + f64::from(scale_hi.z)),
         )
+    } else {
+        glam::DVec3::ZERO
+    };
+    let cell = f64::from((diag * 1e-4).clamp(1e-6, 1e-3));
+    let inv = 1.0 / cell;
+    let quant = |p: Vec3| -> Option<(i64, i64, i64)> {
+        let qx = ((f64::from(p.x) - origin.x) * inv).round();
+        let qy = ((f64::from(p.y) - origin.y) * inv).round();
+        let qz = ((f64::from(p.z) - origin.z) * inv).round();
+        if !qx.is_finite()
+            || !qy.is_finite()
+            || !qz.is_finite()
+            || qx.abs() > 4e15
+            || qy.abs() > 4e15
+            || qz.abs() > 4e15
+        {
+            return None;
+        }
+        Some((qx as i64, qy as i64, qz as i64))
     };
 
     let mut before_counts: HashMap<(i64, i64, i64), i32> = HashMap::with_capacity(b_pos.len());
     for &p in b_pos {
-        if p.is_finite() {
-            *before_counts.entry(quant(p)).or_insert(0) += 1;
+        if p.is_finite()
+            && let Some(q) = quant(p)
+        {
+            *before_counts.entry(q).or_insert(0) += 1;
         }
     }
 
@@ -116,11 +137,38 @@ fn compute_point_symmetric_diff_bounds(
         if !p.is_finite() {
             continue;
         }
-        let q = quant(p);
-        let entry = before_counts.entry(q).or_insert(0);
-        if *entry > 0 {
+        let Some(q) = quant(p) else {
+            diff_lo = diff_lo.min(p);
+            diff_hi = diff_hi.max(p);
+            any_diff = true;
+            continue;
+        };
+        let mut matched = false;
+        if let Some(entry) = before_counts.get_mut(&q)
+            && *entry > 0
+        {
             *entry -= 1;
+            matched = true;
         } else {
+            // Check 26 adjacent cells to prevent 1-ULP grid-boundary noise from exploding diff bounds.
+            'nbr: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        if let Some(entry) = before_counts.get_mut(&(q.0 + dx, q.1 + dy, q.2 + dz))
+                            && *entry > 0
+                        {
+                            *entry -= 1;
+                            matched = true;
+                            break 'nbr;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
             diff_lo = diff_lo.min(p);
             diff_hi = diff_hi.max(p);
             any_diff = true;
@@ -133,8 +181,8 @@ fn compute_point_symmetric_diff_bounds(
             if !p.is_finite() {
                 continue;
             }
-            let q = quant(p);
-            if let Some(cnt) = remaining.get_mut(&q)
+            if let Some(q) = quant(p)
+                && let Some(cnt) = remaining.get_mut(&q)
                 && *cnt > 0
             {
                 *cnt -= 1;
@@ -146,6 +194,15 @@ fn compute_point_symmetric_diff_bounds(
     }
 
     any_diff.then_some((diff_lo, diff_hi))
+}
+
+fn bounds_close(a: &BoundsReport, b: &BoundsReport) -> bool {
+    let amin = Vec3::from_array(a.min);
+    let amax = Vec3::from_array(a.max);
+    let bmin = Vec3::from_array(b.min);
+    let bmax = Vec3::from_array(b.max);
+    let eps = ((amax - amin).length().max((bmax - bmin).length()) * 1e-2).max(1e-4);
+    amin.distance(bmin) <= eps && amax.distance(bmax) <= eps
 }
 
 fn collect_attrib_keys(rep: &GeoReport) -> BTreeSet<String> {
@@ -198,7 +255,12 @@ pub fn compare_geometries(
 
     for (gname, bg) in &before_rep.groups {
         match after_rep.groups.get(gname) {
-            None => lost_groups.push(gname.clone()),
+            None => {
+                // Only treat dropping a non-empty group as a lost group regression.
+                if bg.selected_count > 0 {
+                    lost_groups.push(gname.clone());
+                }
+            }
             Some(ag) => {
                 if bg.selected_count > 0 && ag.selected_count == 0 {
                     lost_groups.push(gname.clone());
@@ -261,23 +323,59 @@ pub fn compare_geometries(
         regression_reasons.push(format!("lost group(s): {}", lost_groups.join(", ")));
     }
 
-    // Spatial localization: prioritize newly introduced defect bounds, else point symmetric diff.
+    // Spatial localization: prioritize newly introduced defect bounds (excluding pre-existing
+    // defects from `before_rep`), else point symmetric diff, else fallback bounds for non-positional edits.
     let mut defect_box: Option<(Vec3, Vec3)> = None;
+    let mut already_padded = false;
     if (new_degenerate_faces > 0 || new_non_manifold_edges > 0 || new_non_manifold_vertices > 0)
         && let Some(tfb) = &after_rep.topology_focus_bounds
     {
         defect_box = union_bounds(defect_box, tfb);
+        already_padded = true;
     }
     if new_floating_components > 0 {
+        let mut added_any = false;
         for f in &after_rep.floating_details {
             if let Some(b) = &f.bounds {
-                defect_box = union_bounds(defect_box, b);
+                let existed = before_rep
+                    .floating_details
+                    .iter()
+                    .filter_map(|bf| bf.bounds.as_ref())
+                    .any(|bb| bounds_close(b, bb));
+                if !existed {
+                    defect_box = union_bounds(defect_box, b);
+                    already_padded = false;
+                    added_any = true;
+                }
+            }
+        }
+        if !added_any {
+            for f in &after_rep.floating_details {
+                if let Some(b) = &f.bounds {
+                    defect_box = union_bounds(defect_box, b);
+                    already_padded = false;
+                }
             }
         }
     }
     if new_intersecting_pairs > 0 {
+        let mut added_any = false;
         for p in &after_rep.intersecting_pairs {
-            defect_box = union_bounds(defect_box, &p.intersection_bounds);
+            let existed = before_rep
+                .intersecting_pairs
+                .iter()
+                .any(|bp| bounds_close(&p.intersection_bounds, &bp.intersection_bounds));
+            if !existed {
+                defect_box = union_bounds(defect_box, &p.intersection_bounds);
+                already_padded = false;
+                added_any = true;
+            }
+        }
+        if !added_any {
+            for p in &after_rep.intersecting_pairs {
+                defect_box = union_bounds(defect_box, &p.intersection_bounds);
+                already_padded = false;
+            }
         }
     }
 
@@ -285,7 +383,14 @@ pub fn compare_geometries(
         if identical {
             None
         } else {
-            compute_point_symmetric_diff_bounds(before_geo, after_geo)
+            compute_point_symmetric_diff_bounds(before_geo, after_geo).or_else(|| {
+                // Non-positional edit (lost groups, face deletion sharing vertices, attribute/winding edits)
+                after_rep
+                    .bounds
+                    .as_ref()
+                    .or(before_rep.bounds.as_ref())
+                    .map(|b| (Vec3::from_array(b.min), Vec3::from_array(b.max)))
+            })
         }
     });
 
@@ -295,7 +400,18 @@ pub fn compare_geometries(
         size: (hi - lo).to_array(),
         centroid: ((lo + hi) * 0.5).to_array(),
     });
-    let suggested_focus_bounds = raw_region.map(|(lo, hi)| padded_focus_bounds(lo, hi, 0.0));
+    let suggested_focus_bounds = raw_region.map(|(lo, hi)| {
+        if already_padded {
+            BoundsReport {
+                min: lo.to_array(),
+                max: hi.to_array(),
+                size: (hi - lo).to_array(),
+                centroid: ((lo + hi) * 0.5).to_array(),
+            }
+        } else {
+            padded_focus_bounds(lo, hi, 0.0)
+        }
+    });
 
     NodeDiffReport {
         before_node: before_name.to_string(),

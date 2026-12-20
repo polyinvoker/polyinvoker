@@ -1863,10 +1863,12 @@ fn run() -> Result<ExitCode> {
                     )?;
                     if let Some(af_path) = &auto_focus
                         && let Some(geo) = reg_geo.as_ref()
-                        && let Some(fb) = reg_report
-                            .diff
-                            .as_ref()
-                            .and_then(|d| d.suggested_focus_bounds)
+                        && let Some(fb) = reg_report.suggested_focus_bounds.or_else(|| {
+                            reg_report
+                                .diff
+                                .as_ref()
+                                .and_then(|d| d.suggested_focus_bounds)
+                        })
                     {
                         let opts = RenderOptions {
                             size: 768,

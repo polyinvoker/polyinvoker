@@ -255,3 +255,236 @@ target = "d_shift"
             .any(|r| r.contains("lost watched group 'important_face'"))
     );
 }
+
+#[test]
+fn find_first_regression_ignores_transient_scatter_and_clean_kits() {
+    let engine = DagEngine::new();
+    let opts = InspectionOptions::default();
+
+    // 1. P1-C1: Real production kits with upstream scatter / array must NOT false-positive under strict mode.
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    for rel in [
+        "examples/kits/stylized_tree.toml",
+        "examples/kits/staircase.toml",
+    ] {
+        let path = repo_root.join(rel);
+        let src = std::fs::read_to_string(&path).unwrap();
+        let mut ir = GraphIr::parse_auto(&src).unwrap();
+        ir.base_dir = path.parent().map(std::path::Path::to_path_buf);
+        let target = ir.output.as_ref().unwrap().target.clone();
+        let (reg, _geo) = engine
+            .find_first_regression(&ir, &target, &opts, &[], true)
+            .unwrap();
+        assert!(
+            !reg.regressed,
+            "clean kit {rel} must not report strict regression, got node={:?} reasons={:?}",
+            reg.first_regression_node, reg.reasons
+        );
+    }
+
+    // 2. P1-C1 + P2-8: DAG with upstream scatter (transient floating points) + real downstream floater
+    //    must pinpoint the real downstream merge, NOT the upstream scatter, and emit suggested_focus_bounds.
+    let toml_scatter_then_defect = r#"
+[nodes.pad]
+op = "box"
+size = [2.0, 0.2, 2.0]
+center = [0.0, 0.1, 0.0]
+
+[nodes.seeds]
+op = "scatter"
+inputs = ["pad"]
+count = 16
+seed = 7
+
+[nodes.stud]
+op = "box"
+size = [0.1, 0.2, 0.1]
+center = [0.0, 0.1, 0.0]
+
+[nodes.studs_on_pad]
+op = "copy_to_points"
+inputs = ["stud", "seeds"]
+
+[nodes.base_ok]
+op = "merge"
+inputs = ["pad", "studs_on_pad"]
+
+[nodes.airborne]
+op = "box"
+size = [0.3, 0.3, 0.3]
+center = [0.0, 2.0, 0.0]
+
+[nodes.bad_merge]
+op = "merge"
+inputs = ["base_ok", "airborne"]
+
+[output]
+target = "bad_merge"
+"#;
+    let ir_sc = GraphIr::parse_auto(toml_scatter_then_defect).unwrap();
+    let (reg_sc, _) = engine
+        .find_first_regression(&ir_sc, "bad_merge", &opts, &[], true)
+        .unwrap();
+    assert!(reg_sc.regressed);
+    assert_eq!(
+        reg_sc.first_regression_node.as_deref(),
+        Some("bad_merge"),
+        "must blame bad_merge, not upstream scatter seeds; got {:?}",
+        reg_sc
+    );
+    assert!(
+        reg_sc.suggested_focus_bounds.is_some(),
+        "RegressionReport should populate suggested_focus_bounds"
+    );
+}
+
+#[test]
+fn group_distance_handles_skew_bars_instances_and_empty_group_diff() {
+    // 1. P1-C3: Two skew 2m bars 5mm apart in Y (vertices > 1m apart, segment-segment dist = 0.005)
+    //    plus a packed Instance group touching bar_a.
+    let toml_src = r#"
+[nodes.bar_a]
+op = "box"
+size = [2.0, 0.02, 0.02]
+center = [0.0, 0.01, 0.0]
+
+[nodes.bar_a_g]
+op = "group_by_expr"
+inputs = ["bar_a"]
+domain = "primitive"
+group_name = "bar_a"
+expr = "true"
+
+[nodes.bar_b]
+op = "box"
+size = [0.02, 0.02, 2.0]
+center = [0.0, 0.035, 0.0]
+
+[nodes.bar_b_g]
+op = "group_by_expr"
+inputs = ["bar_b"]
+domain = "primitive"
+group_name = "bar_b"
+expr = "true"
+
+[nodes.cap_proto]
+op = "box"
+size = [0.1, 0.1, 0.1]
+center = [0.0, 0.05, 0.0]
+
+[nodes.cap_pt]
+op = "grid"
+size = [0.001, 0.001]
+rows = 2
+cols = 2
+
+[nodes.cap_pt_one]
+op = "transform"
+inputs = ["cap_pt"]
+translate = [0.95, 0.02, 0.0]
+
+[nodes.cap_inst]
+op = "copy_to_points"
+inputs = ["cap_proto", "cap_pt_one"]
+pack_instances = true
+
+[nodes.cap_g]
+op = "group_by_expr"
+inputs = ["cap_inst"]
+domain = "primitive"
+group_name = "packed_cap"
+expr = "true"
+
+[nodes.empty_g]
+op = "group_by_expr"
+inputs = ["bar_a_g"]
+domain = "primitive"
+group_name = "never_matched"
+expr = "@P.y > 999.0"
+
+[nodes.asm]
+op = "merge"
+inputs = ["empty_g", "bar_b_g", "cap_g"]
+
+[output]
+target = "asm"
+assertions = [
+    "abs(group_distance(\"bar_a\", \"bar_b\") - 0.005) < 0.001",
+    "group_contacts(\"bar_a\", \"bar_b\") == true",
+    "group_distance(\"bar_a\", \"packed_cap\") < 0.005",
+    "group_contacts(\"bar_a\", \"packed_cap\") == true",
+    "group_contacts(\"never_matched\", \"bar_a\") == false",
+]
+"#;
+    let ir = GraphIr::parse_auto(toml_src).unwrap();
+    let engine = DagEngine::new();
+    let out = engine.eval_graph(&ir).unwrap();
+    assert!(
+        out.report.assertions_passed,
+        "skew/instance group_distance failed: {:?}",
+        out.report.assertion_results
+    );
+
+    // 2. P2-9: compare_nodes with an empty group present in before & absent/empty in after
+    //    must NOT falsely report that empty group in lost_groups.
+    let (diff, _) = engine
+        .compare_nodes(&ir, "empty_g", "bar_b_g", &InspectionOptions::default())
+        .unwrap();
+    assert!(
+        !diff.lost_groups.contains(&"never_matched".to_string()),
+        "empty 0-selected group should not be reported as lost: {:?}",
+        diff.lost_groups
+    );
+}
+
+#[test]
+fn compare_nodes_freezes_auto_profile_tolerance_across_scale_change() {
+    // P2-10: Two tiny blocks 0.8mm apart: standalone diag ~0.04m -> Auto contact_tol ~0.00008m (floating);
+    // after merging a 2m frame, target diag ~3.5m -> Auto contact_tol ~0.007m (connected).
+    // Freezing Auto tolerances from `after` prevents false scale-drift regressions or mismatches.
+    let toml_src = r#"
+[nodes.a]
+op = "box"
+size = [0.02, 0.02, 0.02]
+center = [0.0, 0.01, 0.0]
+
+[nodes.b]
+op = "box"
+size = [0.02, 0.02, 0.02]
+center = [0.0, 0.0308, 0.0]
+
+[nodes.pair]
+op = "merge"
+inputs = ["a", "b"]
+
+[nodes.big]
+op = "box"
+size = [2.0, 0.02, 2.0]
+center = [0.0, 0.01, 0.0]
+
+[nodes.scene]
+op = "merge"
+inputs = ["pair", "big"]
+
+[output]
+target = "scene"
+"#;
+    let ir = GraphIr::parse_auto(toml_src).unwrap();
+    let engine = DagEngine::new();
+    let opts = InspectionOptions {
+        profile: polyinvoker_inspect::InspectionProfile::Auto,
+        ..Default::default()
+    };
+    let (diff, _) = engine.compare_nodes(&ir, "pair", "scene", &opts).unwrap();
+    // Both before & after are inspected with scene's frozen tolerance (~0.006m > 0.0008m gap),
+    // so neither side sees floating components.
+    assert_eq!(diff.new_floating_components, 0);
+    assert!(!diff.regressed);
+
+    // Reverse direction (scene -> pair): both inspected with pair's frozen tight tolerance (~0.00008m),
+    // so the 0.8mm gap is already present on both sides and produces zero spurious delta.
+    let (diff_rev, _) = engine.compare_nodes(&ir, "scene", "pair", &opts).unwrap();
+    assert_eq!(diff_rev.new_floating_components, 0);
+    assert!(!diff_rev.regressed);
+}
