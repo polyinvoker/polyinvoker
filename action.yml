@@ -52,7 +52,7 @@ inputs:
     required: false
     default: "512"
   version:
-    description: "PolyInvoker npm package version to run via npx (e.g. '0.4.1' or 'latest')."
+    description: "PolyInvoker npm package version to run via npx (e.g. '0.5.0' or 'latest')."
     required: false
     default: "latest"
 

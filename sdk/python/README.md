@@ -59,10 +59,10 @@ pip install -e sdk/python
 
 ## Components
 
-- `polyinvoker.graph`: `Graph` (with `.output` & `.assertions` properties), `Subgraph`, `NodeRef` (all 48 operators, multi-input hole-punched `extrude`, CAD builders `perforated_plate`, `stadium`, `cylinder(axis=...)`, `link_between`, `beam_between`, fluent `.align_ground()` / `.center_origin()` / `.fix_winding()`, and `+`/`|`/`-`/`&` composition), `Inspection`, `OutputSpec`, assertion helpers.
+- `polyinvoker.graph`: `Graph` (with `.output` & `.assertions` properties), `Subgraph`, `NodeRef` (all 55 operators including `surface_sample`, `segment_regions`, `extract_curves`, `orient_frame`, `offset_curve`, `for_each`, `import_obj`, multi-input hole-punched `extrude`, CAD builders `perforated_plate`, `stadium`, `cylinder(axis=...)`, `link_between`, `beam_between`, fluent `.align_ground()` / `.center_origin()` / `.fix_winding()`, and `+`/`|`/`-`/`&` composition), `Inspection`, `OutputSpec`, assertion helpers.
 - `polyinvoker.expr`: `ParamRef`, `EvalExpr`, `InputPortRef`, arithmetic overloads compiling to `"$param"` / `"$eval(...)"`, and math/trig/vector helpers (`expr_int`, `expr_sin`, `expr_cos`, `expr_tan`, `expr_asin`, `expr_acos`, `expr_atan2`, `expr_degrees`, `expr_radians`, `expr_distance`, `expr_length`, `expr_dot`, `expr_cross`, `expr_clamp`, `expr_pow`, ...).
 - `polyinvoker.toml_writer`: Pure-stdlib canonical TOML serializer emitting `[params]`, `[inspection]`, `[subgraphs.*]`, `[nodes.*]`, `[output]`.
-- `polyinvoker.client`: `PolyInvoker` CLI wrapper (`eval`, `inspect`, single-file & batch `validate`, `render`, `schema_list`, `schema_operator`, and `session(root=...)`) and `McpClient` persistent stdio JSON-RPC client covering all 9 MCP tools (including positional `inspect_node(node_ref)`, `eval_graph(..., allow_failed_assertions=True)`, and structured assertion/roundtrip diagnostics in `McpToolError`).
+- `polyinvoker.client`: `PolyInvoker` CLI wrapper (`eval`, `inspect`, `diff`, `kit_info`, `kit_verify`, single-file & batch `validate`, `render`, `schema_list`, `schema_operator`, and `session(root=...)`) and `McpClient` persistent stdio JSON-RPC client covering all 12 MCP tools (including `compare_nodes`, `find_first_regression`, `verify_kit`, positional `inspect_node(node_ref)`, `eval_graph(..., allow_failed_assertions=True)`, and structured assertion/roundtrip diagnostics in `McpToolError`).
 
 ## Tests & Examples
 

@@ -1975,27 +1975,29 @@ fn eval_extrude_single(
 
         // A directed half-edge (u -> v) on a selected face is on the patch boundary iff (v -> u) is NOT in selected_half_edges!
         let mut boundary_edges: Vec<(u32, u32, usize)> = Vec::new();
-        let mut pt_inset_dir: HashMap<u32, Vec3> = HashMap::new();
-        let mut pt_inset_first: HashMap<u32, Vec3> = HashMap::new();
-
         for &(u, v) in &selected_half_edges {
             if !selected_half_edges.contains(&(v, u)) {
                 let owner = half_edge_owner[&(u, v)];
                 boundary_edges.push((u, v, owner));
-                // Inward in-plane direction perpendicular to boundary edge (u -> v) and face normal n: n x (P_v - P_u)
-                let edge_dir = (input.positions()[v as usize] - input.positions()[u as usize])
-                    .normalize_or_zero();
-                let inward = prim_normals[owner].cross(edge_dir).normalize_or_zero();
-                *pt_inset_dir.entry(u).or_insert(Vec3::ZERO) += inward;
-                *pt_inset_dir.entry(v).or_insert(Vec3::ZERO) += inward;
-                if inward != Vec3::ZERO {
-                    pt_inset_first.entry(u).or_insert(inward);
-                    pt_inset_first.entry(v).or_insert(inward);
-                }
             }
         }
-        // Sort boundary edges deterministically
+        // Sort boundary edges deterministically BEFORE accumulating float inset vectors & first-edge refs!
         boundary_edges.sort_by_key(|&(u, v, p)| (p, u, v));
+
+        let mut pt_inset_dir: HashMap<u32, Vec3> = HashMap::new();
+        let mut pt_inset_first: HashMap<u32, Vec3> = HashMap::new();
+        for &(u, v, owner) in &boundary_edges {
+            // Inward in-plane direction perpendicular to boundary edge (u -> v) and face normal n: n x (P_v - P_u)
+            let edge_dir =
+                (input.positions()[v as usize] - input.positions()[u as usize]).normalize_or_zero();
+            let inward = prim_normals[owner].cross(edge_dir).normalize_or_zero();
+            *pt_inset_dir.entry(u).or_insert(Vec3::ZERO) += inward;
+            *pt_inset_dir.entry(v).or_insert(Vec3::ZERO) += inward;
+            if inward != Vec3::ZERO {
+                pt_inset_first.entry(u).or_insert(inward);
+                pt_inset_first.entry(v).or_insert(inward);
+            }
+        }
 
         let has_unselected_faces = selected_prims.iter().any(|&sel| !sel);
         let sel_face_count = selected_prims.iter().filter(|&&sel| sel).count();

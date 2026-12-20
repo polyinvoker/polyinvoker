@@ -12,7 +12,7 @@
 
 [English](README.md) | **简体中文**
 
-PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（48 个算子，含面加权法线 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap` 与 `TEXCOORD_1` 光照贴图 UV，零 `cc`/C++ 编译依赖）与 **定量 AI 智能体自检闭环**（`GeoReport` 拓扑与共面闪面体检、`UvStats` / `uv.*` 断言、`attribute_stats` 属性场分布统计、`craft_hints` 工艺诊断、渐进式 MCP Schema 发现、零 GPU 多视图 `Clay` 白模与 `uv-checker` 软光栅）相结合，并为 **Web**、**Godot 4** 与 **Unity** 提供一等直达的交付管线。
+PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 几何驱动建模内核**（55 个算子，含 `surface_sample`、`segment_regions`、`extract_curves`、`orient_frame`、纯 Rust Clipper2 `offset_curve`、DAG 原生 `for_each`、`import_obj`、面加权法线 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap` 与 `TEXCOORD_1` 光照贴图 UV，零 `cc`/C++ 编译依赖）与 **定量 AI 智能体自检闭环**（`GeoReport` 拓扑与共面闪面体检、`compare_nodes` / `find_first_regression` 节点差分定位、`@allow_float` / `@allow_intersect` 语义豁免、`group_contacts()` 接触断言、`UvStats` / `uv.*` 断言、`attribute_stats` 属性场分布统计、`craft_hints`、声明式 HDA 套件与 `polyi kit verify`、渐进式 MCP Schema 发现、零 GPU 多视图 `Clay` 白模与 `uv-checker` 软光栅）相结合，并为 **Web**、**Godot 4** 与 **Unity** 提供一等直达的交付管线。
 
 ---
 
@@ -103,7 +103,8 @@ PolyInvoker 将 **受 Houdini 启发的 100% 纯 Rust 程序化几何内核**（
 | **一次建模，批量差异产出且不炸体积** | 顶层 `[params]` + `$eval(...)` 派生表达式 + `polyi pack` 跨变体 `ContentHash` 去重 + 全属性量化与 GPU 实例化 | 8 份纯文本 `.toml` 配方（`32.8 KiB`）产出 20 个原型（96 放置物件 / 1,741 GPU 实例），单包 `1.20 MiB`（`691 KiB` gz、`46` Draw Calls）——较 20 份独立原型 `.glb`（`1.79 MiB`）**小 `1.5×`**、较 96 份逐件导出（`7.26 MiB`）**小 `6.1×`**；同时支持 4-Worker WASM 浏览器端毫秒级热调参（`25–42 ms`）。 |
 | **雕塑级纯白模（`Clay`）几何表现力** | 面加权法线 `normals`（FWN）、空间非线性与样条 `deform`、水密焊接对称 `mirror`、异构截面蒙皮 `loft`、等厚斜接 `thicken`、参数化闭合截面 `curve`（`rounded_rect` / `ngon` / `star` / `gear`）、多阶线脚 `extrude.steps`、内凹分缝 `bevel.groove_depth` 及双端三灯摄影棚 `Clay` 白模渲染 | 零贴图纯靠几何结构与光影即可清晰塑造古典哥特肋拱、流线硬表面吊舱与精密齿轮星象仪（`clay_horological_orrery_chronometer.toml`、`clay_gothic_sanctuary_vault.toml`、`clay_aerospace_recon_pod.toml`）。 |
 | **几何智能遮罩与属性驱动建模** | 串联 `attrib_occlusion`（`@ao`）、`measure`（`@curvature`）、高度与 3D 噪声，直接驱动 **`extrude`（`distance_attrib`/`inset_attrib`）**、**`bevel`（`width_attrib`）**、**`sweep`（`radius_attrib`/`twist_attrib`）**、**`copy_to_points`（`scale_attrib`/`color_attrib` → `_COLOR_0`）** 与 `revolve` 旋转成形 | 无需外部 PBR 贴图，即可产出凹凸砖石、凹槽断柱、空心陶罐与遮罩青苔实例化。 |
-| **定量 AI 智能体闭环与五范式技能** | `GeoReport` 拓扑与共面闪面体检（`is_watertight`、`is_manifold`、`coplanar_overlapping_faces`、`floating_components`）、**`UvStats` / `uv.*` 断言**、**`attribute_stats`**、**`craft_hints`**、多视图（`quad` / `turntable` / `orbit6` / `diagnostic`）`Clay` + `uv-checker` 快照、MCP 原子 `batch`/`rename`/`save_path` 以及覆盖**五大空间资产范式的 `SKILL.md`** | 全面覆盖低面数预算件、模块化无缝拼接、多物件场景、参数化仿真件与特写英雄白模（多轮双盲基准实测：Turn 3 水密流形合格率 `100%`，局部改模速度较纯脚本自由建模快 `1.73×`）。 |
+| **几何驱动建模与原生 HDA 套件（`v0.5.0`）** | 跨拓扑语义与分组传播（`boolean`、`clip`、`voronoi_fracture`、`bevel`、`merge.source_attrib`）+ 五大几何驱动原语（`surface_sample`、`segment_regions`、`extract_curves`、`orient_frame`、纯 Rust Clipper2 `offset_curve`）+ DAG 原生 `for_each(align_to_local_frame=true)` + 声明式 `[meta]`/`[params.*]`/`[presets.*]` HDA 套件（`polyi kit verify`） | 直接读取未见过的外部 `.glb`/`.obj` 或任意凹多边形轮廓，自动识别平面区域、提取边界并逐面挂载自适应细节组件（5 阶段适应性基准 115/115 全过，含 3 款外部 `.glb` 外壳与 100 随机多拓扑变体，核心生成器重写率 `0.0%`，最大贴合间隙 `<= 0.0005 mm`）。 |
+| **定量 AI 智能体闭环与节点差分诊断** | `GeoReport` 拓扑与共面闪面体检、**节点级 `polyi diff` / `compare_nodes` 与 `find_first_regression` 首个退化节点定位**、`@allow_float` / `@allow_intersect` 语义豁免、`group_distance()` / `group_contacts()` 接触断言、**`UvStats` / `uv.*`**、**`attribute_stats`**、**`craft_hints`**、多视图 `Clay` + `uv-checker` 快照与 **五范式 `SKILL.md`** | 智能体可在单次调用内定位破坏拓扑或丢失语义分组的首个 DAG 节点，并通过 `polyi kit verify --extremes --strict` 批量验证生成器极值稳定性。 |
 | **100% 纯 Rust 与跨平台逐比特一致** | `manifold-rust`、`parry3d`、`meshopt-pure`（桌面端）、`glam`（`libm` + `scalar-math`）、`libm`、`sha2` | 零 C/C++ 工具链、零 Blender/Python 依赖；同时编译至原生二进制与 `wasm32-unknown-unknown`，实测 Native CLI 与 WebAssembly **20/20 原型 `ContentHash` 逐比特一致**。 |
 | **4 域 SoA 写时复制 + 加速增量 DAG** | `Point`、`Vertex`、`Primitive`、`Detail` 列存储 + 自顶向下缓存剪枝、并行槽位表达式虚拟机与分块并行延迟软光栅（`512 MiB` / `1024` 条 LRU） | 复杂节点图求值与多视图出图提速 `2.5×–19×`；在 `mcp` / `serve` / WASM 中调节下游参数或材质，未变上游节点毫秒级命中跳过。 |
 
@@ -125,7 +126,7 @@ npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-inter
 也可直接在 PR 工作流中接入可复用 **GitHub Action**（完整输入输出参数详见 [docs/spatial-inspector.md](docs/spatial-inspector.md)）：
 
 ```yaml
-- uses: polyinvoker/polyinvoker@v0.4.1
+- uses: polyinvoker/polyinvoker@v0.5.0
   with:
     paths: assets/
     glob: "*.glb"
@@ -153,9 +154,11 @@ polyi pack examples/threejs/courtyard/ruined_courtyard.pack.toml --target web --
 # 渲染摄影棚白模 6 视图环拍（orbit6）或正背+法线诊断图（支持 .toml/.json/.glb/.obj）
 polyi render examples/showcases/clay_horological_orrery_chronometer.toml --color-mode clay --views orbit6 -o out/orrery_orbit6.png
 
-# 检视定量属性场统计、拓扑/闪面体检、craft_hints 与渐进式算子目录
+# 检视定量属性场统计、节点差分、首个退化节点定位与 HDA 套件极值验收
 polyi inspect examples/showcases/smart_mask_shrine.toml --sample 4
-polyi schema list                        # 查看全部 48 个算子的紧凑目录
+polyi diff graph.toml --before panel_extrude --after panel_bevel
+polyi kit verify examples/kits/industrial_vent_panel.toml --extremes --strict --detect-intersections
+polyi schema list                        # 查看全部 55 个算子的紧凑目录
 polyi schema operators --op loft         # 查看单个算子或别名的精简 Schema
 ```
 
@@ -165,9 +168,9 @@ polyi schema operators --op loft         # 查看单个算子或别名的精简 
 
 PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp --root <DIR>`）与官方技能文件 [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md)：
 
-- `list_operators` / `get_operator_schema(op=...)` — 48 个算子及自然语言别名的低 Token 渐进式发现。
+- `list_operators` / `get_operator_schema(op=...)` — 55 个算子及自然语言别名的低 Token 渐进式发现。
 - `eval_graph` / `patch_node`（`set_params` / `upsert` / `remove` / `rename` / `batch` / `checkpoint` / `restore` / `rollback_on_failure` / `set_output`）— 内存 LRU 会话增量求值（`512 MiB` / `1024` 条，`64` 会话），支持 `save_path` 与 `compact_report`。
-- `inspect_node` / `validate_asset` / `render_sheet`（`views="quad"|"turntable"|"orbit6"|"diagnostic"`，`color_mode="clay"|...`）/ `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — `GeoReport` + `ValidationReport` + `attribute_stats` + `craft_hints`、`attrib.*` 断言、多视图快照与无损往返校验导出。
+- `inspect_node` / `compare_nodes` / `find_first_regression` / `validate_asset` / `verify_kit` / `render_sheet`（`views="quad"|"turntable"|"orbit6"|"diagnostic"`，`color_mode="clay"|...`）/ `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — 12 个 MCP 工具全面覆盖 `GeoReport` / `NodeDiffReport` / `RegressionReport` / `ValidationReport` / `KitVerifyReport`、多视图快照与无损往返校验导出。
 
 ```json
 {
@@ -185,8 +188,8 @@ PolyInvoker 内置基于 stdio 的有状态 **MCP** 服务器（`polyinvoker mcp
 ## 仓库结构
 
 - [`crates/polyinvoker-geo`](crates/polyinvoker-geo) — 4 域 SoA 写时复制 `Geometry` 内核与 CSR 拓扑。
-- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — 全部 48 个程序化算子（含面加权 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap`、`revolve` 与场驱动 `extrude`/`bevel`/`sweep`/`copy_to_points`）、别名与目录（[中文参考](docs/zh-CN/operator-reference.md)）。
-- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR 解析、`[params]` + `$eval(...)`、`subgraph` 宏、自顶向下缓存剪枝与 LRU 缓存（[规范](docs/graph-ir.md)）。
+- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — 全部 55 个程序化算子（含几何驱动 `surface_sample`、`segment_regions`、`extract_curves`、`orient_frame`、纯 Rust Clipper2 `offset_curve`、`for_each`、`import_obj`、面加权 `normals`、`deform`、`mirror`、`loft`、`thicken`、纯 Rust `uv_unwrap`、`revolve` 与场驱动 `extrude`/`bevel`/`sweep`/`copy_to_points`）、别名与目录（[中文参考](docs/zh-CN/operator-reference.md)）。
+- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR 解析（`[meta]`、富参数 `[params.*]`、`[presets.*]`、`$eval(...)`）、`subgraph` 宏、DAG 原生 `for_each` 分片迭代、`compare_nodes`/`find_first_regression` 与 LRU 缓存（[规范](docs/graph-ir.md)）。
 - [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — 拓扑与共面闪面体检、`UvStats`（`uv.*` 断言）、`attribute_stats`、`craft_hints`、`attrib.*` 断言与多视图（`quad`/`turntable`/`orbit6`/`diagnostic`）`Clay` 白模 + `uv-checker` 软件渲染器。
 - [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF 与纯 Rust `.obj` 导入、量化/实例化 `.glb`（`TEXCOORD_0` + `TEXCOORD_1` `@uv2`）与 `polyi pack` 打包器、`--target web|godot|unity` 预设、`.obj` 与 `.usda`（`primvars:st` / `primvars:st1`）。
 - [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — 零胶水纯 Rust `wasm32-unknown-unknown` 运行时（`953 KiB` gzip-9，与原生 CLI 逐比特 `ContentHash` 一致）。

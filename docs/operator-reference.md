@@ -2,12 +2,12 @@
 
 **English** | [简体中文](zh-CN/operator-reference.md)
 
-All 48 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `autosmooth`, `curve_deform`, `symmetry`, `skin`, `bridge`, `solidify`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
+All 55 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `autosmooth`, `curve_deform`, `symmetry`, `skin`, `bridge`, `solidify`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`, `attrib_transfer`, `closest_point`, `planar_regions`, `polyframe`, `inset_curve`, `for_each_piece`, `map_pieces`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
 
 Inspect live schemas incrementally without dumping the full union:
 
 ```bash
-polyi schema list                       # Compact directory of all 48 operators + examples
+polyi schema list                       # Compact directory of all 55 operators + examples
 polyi schema list --category modeling   # Filter catalog by category
 polyi schema operators --op bevel       # Focused JSON Schema for a single operator (accepts aliases too)
 polyi schema operators                  # Full OperatorParams JSON Schema

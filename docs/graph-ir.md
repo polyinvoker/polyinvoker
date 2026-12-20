@@ -8,7 +8,7 @@ polyi schema graph
 
 ## Top-Level Structure
 
-A Graph IR file contains five optional top-level sections (`[params]`, `[subgraphs.*]`, `[nodes.*]`, `[output]`, and `[inspection]`):
+A Graph IR file contains up to seven optional top-level sections (`[meta]`, `[params]`, `[presets.*]`, `[subgraphs.*]`, `[nodes.*]`, `[output]`, and `[inspection]`):
 
 ```toml
 [params]
@@ -52,13 +52,22 @@ assertions = [
 ]
 ```
 
-### 1. `[params]` and Substitution Syntax
+### 1. `[meta]`, `[params]`, Rich `[params.<name>]` Specs & `[presets.*]`
 
-- `[params]` declares flat key-value defaults (numbers, booleans, strings, arrays).
-- Overridden cleanly via CLI (`-p key=val` / `--param key=val`), HTTP `POST /api/eval`, or MCP `eval_graph(params=...)` / `patch_node(action="set_params")`.
-- Unknown override keys fail fast with diagnostics rather than being silently ignored.
-- `"$param"` substitutes an entire typed TOML/JSON value (e.g., float, int, bool, array).
-- `"${param}"` performs string interpolation inside expression fields (`expr = "@P.y * ${height}"`).
+- Optional `[meta]` records kit metadata (`name`, `version`, `description`, `tags`, `author`) exposed by `polyi kit info` and `polyi serve`.
+- `[params]` declares flat key-value defaults (numbers, booleans, strings, arrays) **or** rich HDA parameter tables `[params.<name>]` with `{ default, min, max, step, choices, description }`:
+  ```toml
+  [params.width]
+  default = 0.60
+  min = 0.30
+  max = 1.40
+  step = 0.05
+  description = "Panel outer width (m)"
+  ```
+- Optional `[presets.<name>]` tables declare named parameter presets applied via `--preset <NAME>`, `POST /api/eval { "preset": "<name>" }`, or swept automatically by `polyi kit verify`.
+- Overridden cleanly via CLI (`-p key=val` / `--param key=val`, `--preset <name>`, optional `--allow-out-of-range`), HTTP `POST /api/eval`, or MCP `eval_graph(params=...)` / `patch_node(action="set_params")`.
+- Unknown override keys and out-of-range parameter values fail fast with diagnostics rather than being silently ignored.
+- `"$param"` substitutes an entire typed TOML/JSON value (e.g., float, int, bool, array); `"$eval(...)"` evaluates safe scalar/trig/vector expressions; `"${param}"` performs string interpolation inside expression fields (`expr = "@P.y * ${height}"`).
 
 ### 2. `[nodes.<name>]`
 
@@ -81,7 +90,7 @@ Subgraphs enable modular parameterized kits and utility channels without touchin
 ### 4. `[output]` & Verification Assertions
 
 - `target`: Default node name evaluated by `eval`, `inspect`, `render`, and `serve`.
-- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `intersecting_pairs`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`, `attrib.<name>.<stat>`, and UV quality metrics `uv.has_uv`, `uv.has_uv2`, `uv.island_count`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.texel_density_cv`).
+- `assertions`: List of boolean expressions verified against `GeoReport` telemetry (`has_nan`, `is_manifold`, `is_watertight`, `degenerate_faces`, `non_manifold_edges`, `floating_components`, `intersecting_pairs`, `point_count`, `prim_count`, `marker_count`, `bbox.min.{x,y,z}`, `bbox.max.{x,y,z}`, `attrib.<name>.<stat>`, `group_distance("a", "b")`, `group_contacts("a", "b")`, and UV quality metrics `uv.has_uv`, `uv.has_uv2`, `uv.island_count`, `uv.coverage`, `uv.out_of_bounds_ratio`, `uv.flipped_faces`, `uv.texel_density_cv`).
   - Note: `is_manifold` requires a non-empty polygon surface (`polygon_count > 0`) free of degenerate faces, non-manifold edges, pinch vertices, and NaNs; point clouds and polylines report `is_manifold = false`.
   - UV assertions evaluate against `GeoReport.uv_stats` (alias `uv_stats.*`): e.g. `"uv.has_uv == true"`, `"uv.has_uv2 == true"`, `"uv.out_of_bounds_ratio == 0"`, `"uv.flipped_faces == 0"`, `"uv.coverage > 0.35"`, `"uv.island_count >= 1"`.
   - Failing assertions exit with status `2` on CLI (unless `--allow-failed-assertions` is set) and return `"isError": true` alongside the full `GeoReport` JSON payload in MCP `eval_graph` / `patch_node` / `inspect_node` (unless `allow_failed_assertions: true` is set).

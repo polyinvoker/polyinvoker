@@ -2,12 +2,12 @@
 
 [English](../operator-reference.md) | **简体中文**
 
-全部 48 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`autosmooth`、`curve_deform`、`symmetry`、`skin`、`bridge`、`solidify`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
+全部 55 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`autosmooth`、`curve_deform`、`symmetry`、`skin`、`bridge`、`solidify`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`、`attrib_transfer`、`closest_point`、`planar_regions`、`polyframe`、`inset_curve`、`for_each_piece`、`map_pieces`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
 
 可通过命令行渐进式查看实时 Schema，无需一次性转储整棵并集结构：
 
 ```bash
-polyi schema list                       # 查看全部 48 个算子及示例的紧凑目录
+polyi schema list                       # 查看全部 55 个算子及示例的紧凑目录
 polyi schema list --category modeling   # 按分类筛选算子目录
 polyi schema operators --op bevel       # 查看单个算子的精简 JSON Schema（同样支持别名）
 polyi schema operators                  # 导出完整 OperatorParams JSON Schema

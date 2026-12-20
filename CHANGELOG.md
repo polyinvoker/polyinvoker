@@ -5,6 +5,35 @@ All notable changes to **PolyInvoker** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- **Geometry-Driven Modeling Core Operators (#49–#55)**:
+  - `#49 import_obj`: Native Wavefront `.obj` DAG source operator with `--root` sandbox confinement and disk fingerprint cache invalidation.
+  - `#50 surface_sample` (`attrib_transfer` / `closest_point`): BVH closest-surface query transferring attributes & groups from a target mesh onto query points/vertices, alongside upgraded `ray_project` (`snap_position`, `hit_group`, `dist_attrib`, `transfer_attribs`).
+  - `#51 segment_regions` (`planar_regions`): Connected-shell and planar-facet segmentation with 2D Andrew convex hull + rotating-calipers OBB fitting (`@region_id`, `@region_area`, `@region_u_len`, `@region_v_len`, `@region_orient`, optional `emit_centers`).
+  - `#52 extract_curves`: Deterministic contour extraction across `boundary`, `group_border`, `material_seam`, `region_border`, `crease`, and planar `section` cuts with collinear simplification.
+  - `#53 orient_frame` (`polyframe` / `local_frame`): Canonical right-handed local frame synthesis (`@tangent`, `@N`, `@bitangent`, `@orient`) plus curve straight-run/corner analysis (`@turn_angle`, `@seg_len`, `@run_id`, `@run_length`, `curve_straight`, `curve_corners`).
+  - `#54 offset_curve` (`inset_curve` / `poly_offset_2d`): Pure-Rust 2D coplanar polygon offset (`miter`/`bevel`/`round`/`square`) and 2D boolean clipping (`union`/`difference`/`intersect`) powered by already-bundled `manifold_rust::cross_section::CrossSection` (Clipper2 2.x, zero new dependencies, bit-exact WASM parity).
+  - `#55 for_each` (`for_each_piece` / `map_pieces` / `apply_per_region`): Native DAG piece-iteration operator partitioning geometry by `@region_id` / `@part_id` / `@piece_id` / `@material` / `"__prim"`, with optional `align_to_local_frame` canonical OBB alignment/restoration, automatic piece Detail metadata & `$param` injection (`piece_u_len`, `piece_v_len`, `piece_area`, `piece_index`, ...), Tier-2 SHA-256 cache reuse, and deterministic parallel merge.
+- **Cross-Topology Semantic Propagation & Expression Enhancements**:
+  - `boolean`, `clip`, and `voronoi_fracture` now preserve upstream `Primitive`/`Point`/`Detail` groups and `detail_attribs` via provenance mapping; `bevel` propagates all upstream `groups` (with opt-in `inherit_groups_on_bevel`) and `point_attribs`; `merge` adds optional `source_attrib` provenance tagging.
+  - Extended `attrib_expr` / `group_by_expr` (both AST and zero-alloc Slot VM) with `in_group("name")`, `detail("attr"[, default])`, `@rel_P`, `@bbox_min`, `@bbox_max`, `@bbox_size`, and `@bbox_center`.
+- **Spatial Inspector 2.0 (Node Diffing, Regression Localization & Semantic Waivers)**:
+  - Added `NodeDiffReport`, `compare_nodes(before, after)`, and `find_first_regression(target, watch_groups, strict)` across `polyinvoker-inspect`, `polyinvoker-dag`, CLI (`polyi diff`, `polyi inspect --find-regression --watch-group`), MCP (`compare_nodes`, `find_first_regression` — 12 MCP tools total), and Python SDK.
+  - Added `@allow_float` and `@allow_intersect` semantic waivers (`waived_floating_components`, `waived_intersecting_pairs`) plus `group_distance("a", "b")` and `group_contacts("a", "b")` assertion functions.
+- **Native Declarative HDA Kits & `polyi serve` Studio Upgrades**:
+  - Backward-compatibly extended single-file `.toml`/`.json` Graph IR with `[meta]`, rich `[params.<name>]` (`default`, `min`, `max`, `step`, `choices`, `description`), and `[presets.*]` (with mixed scalar/table TOML round-trip preservation).
+  - Added `polyi kit info`, `polyi kit verify` (`--extremes`, `--random N`, `--seed`, `--strict`, `--format json|markdown`, automatic `first_regression` attribution), `--preset` / `--allow-out-of-range` CLI flags, MCP `verify_kit`, Python SDK `kit_info`/`kit_verify`/`McpClient.verify_kit`, and `polyi serve` bounded sliders, choice dropdowns, tooltips, and preset switcher.
+  - Upgraded all 5 existing starter kits (`wooden_crate`, `staircase`, `stone_archway`, `stylized_boulder`, `stylized_tree`) and shipped 2 geometry-driven flagship kits (`examples/kits/industrial_vent_panel.toml`, `examples/kits/hull_panel_outfitter.toml`) — 7/7 kits passing 100% (`146/146` preset & extreme cases) under `--extremes --strict --detect-intersections`.
+- **5-Stage Geometry-Driven Adaptability Benchmark (`benchmarks/geometry_driven_v05/`)**:
+  - Verified one unmodified core generator (`vent_panel_core.toml`, `0.0%` rewrite ratio) across standard rectangle, extreme parameter sweeps (`+80% W / -30% H`, `4:1`, `1:2.5`), 5 topology mutations (trapezoid, regular/irregular hexagon, concave L-notch, octagon), 3 unseen external binary `.glb` hulls (`hull_01_beveled_pod.glb`, `hull_02_hex_turret.glb`, `hull_03_nacelle_chassis.glb`), and 100 randomized multi-topology batch variants (`115/115` strict mechanical pass, max overhang `<= 0.0006 mm`, max external hull seating gap `<= 0.0005 mm`).
+
+### Fixed
+- **`uv_project` Right-Handed Winding & Concave N-Gon UV Inspection**: Fixed inverted UV winding on `±X` and `±Y` faces in `uv_project` (`Box` and `Triplanar` modes), eliminated far-from-origin Newell normal floating-point cancellation via vertex-0 relative cross products, and switched `compute_uv_stats` flipped-face detection to exact polygon Shoelace signed area so concave n-gons no longer false-positive as flipped UVs.
+- **Exact Generalized Winding Number & Waived Intersection Cap (`polyinvoker-inspect`)**: Replaced fragile ray-parity-only inside checks on small/tilted closed meshes with exact Van Oosterom–Strackee solid-angle winding number confirmation (`closed_trimesh_winding_number`), eliminating single-hit ray-edge grazing false positives on rotated multi-part assemblies, and fixed `detect_component_intersections` so `@allow_intersect`-waived pairs never consume the 64-pair unwaived reporting cap or trigger spurious `intersections_truncated` warnings.
+- **Bit-Exact `extrude` Boundary-Inset Determinism (`curves_modeling.rs`)**: Sorted connected-patch boundary half-edges prior to accumulating vertex inset bisectors and first-edge miter references, restoring `7/7` bit-exact Native == `wasm32` `ContentHash` parity across all starter & geometry-driven flagship kits.
+
 ## [0.4.1] - 2026-12-20
 
 ### Fixed
