@@ -2329,12 +2329,32 @@ fn run() -> Result<ExitCode> {
 }
 
 pub fn main_entry() -> ExitCode {
-    match run() {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("error: {err:#}");
-            ExitCode::FAILURE
-        }
+    // Windows MSVC defaults the main thread stack to 1 MiB, which unoptimized debug builds
+    // of large subcommand dispatchers + nested DAG/for_each evaluation can exceed. Run the
+    // CLI on an 8 MiB stack thread so Windows, macOS, and Linux have uniform stack headroom.
+    match std::thread::Builder::new()
+        .name("polyi-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(Ok(code)) => code,
+            Ok(Err(err)) => {
+                eprintln!("error: {err:#}");
+                ExitCode::FAILURE
+            }
+            Err(payload) => {
+                eprintln!("error: internal panic: {}", panic_payload_message(payload));
+                ExitCode::FAILURE
+            }
+        },
+        Err(_) => match run() {
+            Ok(code) => code,
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

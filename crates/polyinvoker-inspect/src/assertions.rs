@@ -906,7 +906,7 @@ pub fn eval_single_assertion(
     eval_single_assertion_with_geo(report, None, expr)
 }
 
-/// Evaluates a single assertion expression against a [`GeoReport`] with optional live [`Geometry`].
+/// Evaluates a single assertion expression against a [`GeoReport`] with optional live [`polyinvoker_geo::Geometry`].
 pub fn eval_single_assertion_with_geo(
     report: &GeoReport,
     geo: Option<&polyinvoker_geo::Geometry>,

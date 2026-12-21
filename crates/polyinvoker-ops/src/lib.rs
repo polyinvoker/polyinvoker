@@ -164,7 +164,7 @@ pub struct ForEachParams {
     /// When `true`, automatically aligns each planar piece into canonical local OBB space (`+X = u`, `+Y = normal`, `+Z = v`, centered at origin) before invoking the subgraph and transforms the output back into the piece's world pose.
     #[serde(default)]
     pub align_to_local_frame: bool,
-    /// In-plane axis alignment when fitting or validating local planar frames (`world_up` keeps `+X` horizontal on walls/gables [default]; `longest_edge` aligns `+X` along the longer OBB side).
+    /// In-plane axis alignment when fitting or validating local planar frames (`world_up` keeps `+X` horizontal on walls/gables (default); `longest_edge` aligns `+X` along the longer OBB side).
     #[serde(default)]
     pub frame_alignment: PlanarFrameAlignment,
     /// When `true`, merges unmodified/unselected primitives from input 0 alongside the iterated outputs.
@@ -176,10 +176,10 @@ pub struct ForEachParams {
     /// Stamp `@for_each_index` (`I32`) onto each iterated output piece's primitives (`default = true`).
     #[serde(default = "default_for_each_true")]
     pub tag_piece_index: bool,
-    /// Per-piece error handling policy (`abort` [default] or `skip` faulty pieces with Detail telemetry).
+    /// Per-piece error handling policy (`abort` (default) or `skip` faulty pieces with Detail telemetry).
     #[serde(default)]
     pub on_error: ForEachErrorPolicy,
-    /// Behavior when 0 pieces match (`empty` [default, writes `@for_each_empty_node` Detail telemetry] or `error`).
+    /// Behavior when 0 pieces match (`empty` (default; writes `@for_each_empty_node` Detail telemetry) or `error`).
     #[serde(default)]
     pub on_empty: ForEachEmptyPolicy,
 }
