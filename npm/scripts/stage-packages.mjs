@@ -14,9 +14,12 @@ const PLATFORMS = [
   { key: "win32-x64", pkg: "@polyinvoker/cli-win32-x64", os: "win32", cpu: "x64", exe: "polyinvoker.exe" },
 ];
 
+const REPO_SLUG = "polyinvoker/polyinvoker";
+
 function parseArgs(argv) {
   const opts = {
     version: null,
+    gitRef: null,
     binariesDir: null,
     outDir: path.join(repoRoot, "dist", "npm"),
     allowPartial: false,
@@ -24,6 +27,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--version") opts.version = argv[++i];
+    else if (arg === "--git-ref") opts.gitRef = argv[++i];
     else if (arg === "--binaries-dir") opts.binariesDir = path.resolve(argv[++i]);
     else if (arg === "--out-dir") opts.outDir = path.resolve(argv[++i]);
     else if (arg === "--allow-partial") opts.allowPartial = true;
@@ -36,10 +40,187 @@ function parseArgs(argv) {
     opts.version = match[1];
   }
   opts.version = opts.version.replace(/^v/, "");
+  if (!opts.gitRef) {
+    opts.gitRef = `v${opts.version}`;
+  }
   if (!opts.binariesDir) {
     throw new Error("Missing required --binaries-dir <dir>");
   }
   return opts;
+}
+
+function isRelativeTarget(rawUrl) {
+  const u = rawUrl.trim();
+  if (!u || u.startsWith("#") || u.startsWith("/") || u.startsWith("//")) return false;
+  return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u);
+}
+
+function rewriteRelativeTarget(rawTarget, { isImage, gitRef, rootDir }) {
+  // Separate optional markdown link title (e.g. `path/to/file.png "Title"`).
+  const trimmed = rawTarget.trim();
+  const wsIdx = trimmed.search(/\s/);
+  const urlPart = wsIdx === -1 ? trimmed : trimmed.slice(0, wsIdx);
+  const titlePart = wsIdx === -1 ? "" : trimmed.slice(wsIdx);
+
+  if (!isRelativeTarget(urlPart)) {
+    return rawTarget;
+  }
+
+  const suffixIdx = urlPart.search(/[?#]/);
+  const pathRaw = suffixIdx === -1 ? urlPart : urlPart.slice(0, suffixIdx);
+  const suffix = suffixIdx === -1 ? "" : urlPart.slice(suffixIdx);
+  const cleanPath = pathRaw.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!cleanPath) {
+    return rawTarget;
+  }
+
+  const absPath = path.join(rootDir, cleanPath);
+  if (isImage) {
+    if (!fs.existsSync(absPath)) {
+      throw new Error(`README image target does not exist in repo root: ${cleanPath}`);
+    }
+    return `https://cdn.jsdelivr.net/gh/${REPO_SLUG}@${gitRef}/${cleanPath}${suffix}${titlePart}`;
+  }
+
+  const kind = fs.existsSync(absPath) && fs.statSync(absPath).isDirectory() ? "tree" : "blob";
+  return `https://github.com/${REPO_SLUG}/${kind}/${gitRef}/${cleanPath}${suffix}${titlePart}`;
+}
+
+function rewriteHtmlTagAttr(tag, attrName, opts) {
+  const re = new RegExp(`(\\b${attrName}\\s*=\\s*)(["'])([^"']+)(\\2)`, "i");
+  return tag.replace(re, (_, prefix, quote, val) => {
+    const rewritten = rewriteRelativeTarget(val, opts);
+    return `${prefix}${quote}${rewritten}${quote}`;
+  });
+}
+
+function rewriteMarkdownLine(line, { gitRef, rootDir }) {
+  let out = "";
+  const stack = [];
+  let i = 0;
+
+  while (i < line.length) {
+    const ch = line[i];
+
+    // Preserve inline code spans verbatim (e.g. `` `[foo](bar)` ``), while still
+    // keeping outer link labels like `` [`examples/kits/`](examples/kits/README.md) `` active.
+    if (ch === "`") {
+      let tickCount = 0;
+      while (i + tickCount < line.length && line[i + tickCount] === "`") {
+        tickCount++;
+      }
+      const fence = "`".repeat(tickCount);
+      const closeIdx = line.indexOf(fence, i + tickCount);
+      if (closeIdx !== -1) {
+        out += line.slice(i, closeIdx + tickCount);
+        i = closeIdx + tickCount;
+        continue;
+      }
+      out += fence;
+      i += tickCount;
+      continue;
+    }
+
+    // Rewrite relative HTML <img src="..."> and <a href="..."> tags.
+    if (ch === "<") {
+      const rest = line.slice(i);
+      const imgMatch = rest.match(/^<img\b[^>]*>/i);
+      if (imgMatch) {
+        out += rewriteHtmlTagAttr(imgMatch[0], "src", { isImage: true, gitRef, rootDir });
+        i += imgMatch[0].length;
+        continue;
+      }
+      const aMatch = rest.match(/^<a\b[^>]*>/i);
+      if (aMatch) {
+        out += rewriteHtmlTagAttr(aMatch[0], "href", { isImage: false, gitRef, rootDir });
+        i += aMatch[0].length;
+        continue;
+      }
+    }
+
+    if (ch === "!" && line[i + 1] === "[") {
+      stack.push({ isImage: true });
+      out += "![";
+      i += 2;
+      continue;
+    }
+
+    if (ch === "[") {
+      stack.push({ isImage: false });
+      out += "[";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "]" && stack.length > 0) {
+      const top = stack.pop();
+      if (line[i + 1] === "(") {
+        // Scan balanced parentheses for the markdown link/image destination.
+        let depth = 1;
+        let j = i + 2;
+        while (j < line.length && depth > 0) {
+          if (line[j] === "\\") {
+            j += 2;
+            continue;
+          }
+          if (line[j] === "(") depth++;
+          else if (line[j] === ")") depth--;
+          if (depth > 0) j++;
+        }
+        if (depth === 0) {
+          const rawTarget = line.slice(i + 2, j);
+          const rewritten = rewriteRelativeTarget(rawTarget, {
+            isImage: top.isImage,
+            gitRef,
+            rootDir,
+          });
+          out += `](${rewritten})`;
+          i = j + 1;
+          continue;
+        }
+      }
+      out += "]";
+      i += 1;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function rewriteReadmeForNpm(readmeText, { gitRef, rootDir }) {
+  const lines = readmeText.split(/\r?\n/);
+  const out = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const seq = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = seq[0];
+        fenceLen = seq.length;
+      } else if (seq[0] === fenceChar && seq.length >= fenceLen && line.trim().replaceAll(fenceChar, "") === "") {
+        inFence = false;
+      }
+      out.push(line);
+      continue;
+    }
+
+    if (inFence) {
+      out.push(line);
+    } else {
+      out.push(rewriteMarkdownLine(line, { gitRef, rootDir }));
+    }
+  }
+
+  return out.join("\n");
 }
 
 function copyFile(src, dst, mode) {
@@ -106,7 +287,9 @@ function main() {
   copyFile(path.join(mainSrcDir, "bin", "run.js"), path.join(mainOutDir, "bin", "run.js"));
   copyFile(path.join(mainSrcDir, "bin", "polyinvoker.js"), path.join(mainOutDir, "bin", "polyinvoker.js"), 0o755);
   copyFile(path.join(mainSrcDir, "bin", "polyi.js"), path.join(mainOutDir, "bin", "polyi.js"), 0o755);
-  copyFile(path.join(repoRoot, "README.md"), path.join(mainOutDir, "README.md"));
+  const rawReadme = fs.readFileSync(path.join(repoRoot, "README.md"), "utf8");
+  const npmReadme = rewriteReadmeForNpm(rawReadme, { gitRef: opts.gitRef, rootDir: repoRoot });
+  fs.writeFileSync(path.join(mainOutDir, "README.md"), npmReadme);
   copyFile(path.join(repoRoot, "LICENSE-MIT"), path.join(mainOutDir, "LICENSE-MIT"));
   copyFile(path.join(repoRoot, "LICENSE-APACHE"), path.join(mainOutDir, "LICENSE-APACHE"));
 
