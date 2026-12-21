@@ -81,6 +81,19 @@ fn convex_hull_2d(pts: &[Vec2]) -> Vec<Vec2> {
     lower
 }
 
+/// Strategy for orienting the local in-plane `+X` (`u_axis`) and `+Z` (`v_axis`) axes on planar regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanarFrameAlignment {
+    /// On vertical/sloped surfaces (`|N.y| < 0.95`), align `+X` (`u_axis`) strictly horizontal
+    /// (perpendicular to world `+Y`) so mounted louvers/windows stay level with gravity even on
+    /// narrow tall gable walls; fall back to minimum-area OBB longest edge on roofs/floors (`|N.y| >= 0.95`).
+    #[default]
+    WorldUp,
+    /// Minimum-area 2D OBB alignment where `+X` (`u_axis`) always tracks the longer dimension (`u_len >= v_len`).
+    LongestEdge,
+}
+
 /// Result of fitting a planar right-handed OBB frame (`+X = u`, `+Y = normal`, `+Z = v`, `u × n = v`).
 #[derive(Debug, Clone, Copy)]
 pub struct PlanarObbFrame {
@@ -94,11 +107,18 @@ pub struct PlanarObbFrame {
     pub orient: Quat,
 }
 
-/// Fits a deterministic minimum-area 2D oriented bounding box on a planar point set.
-///
-/// The returned frame strictly satisfies PolyInvoker's canonical right-handed convention:
-/// local `+Y = normal`, local `+X = u_axis` (`u_len >= v_len`), local `+Z = v_axis = u_axis × normal`.
+/// Fits a deterministic planar right-handed frame using minimum-area OBB (`LongestEdge`) alignment.
 pub fn fit_planar_frame_obb(points: &[Vec3], normal_hint: Vec3) -> PlanarObbFrame {
+    fit_planar_frame_with_alignment(points, normal_hint, PlanarFrameAlignment::LongestEdge)
+}
+
+/// Fits a deterministic planar right-handed frame (`+X = u_axis`, `+Y = normal`, `+Z = v_axis = u × n`)
+/// with selectable in-plane orientation policy (`world_up` vs `longest_edge`).
+pub fn fit_planar_frame_with_alignment(
+    points: &[Vec3],
+    normal_hint: Vec3,
+    alignment: PlanarFrameAlignment,
+) -> PlanarObbFrame {
     let (e1, n, e2) = canonical_plane_basis(normal_hint);
     if points.is_empty() {
         let orient = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(e1, n, e2)));
@@ -116,7 +136,7 @@ pub fn fit_planar_frame_obb(points: &[Vec3], normal_hint: Vec3) -> PlanarObbFram
 
     let mut min_n = f32::INFINITY;
     let mut max_n = f32::NEG_INFINITY;
-    let mut pts_2d: Vec<Vec2> = Vec::with_capacity(points.len());
+    let mut finite_pts: Vec<Vec3> = Vec::with_capacity(points.len());
     for &p in points {
         if !p.is_finite() {
             continue;
@@ -127,9 +147,9 @@ pub fn fit_planar_frame_obb(points: &[Vec3], normal_hint: Vec3) -> PlanarObbFram
         }
         min_n = min_n.min(dn);
         max_n = max_n.max(dn);
-        pts_2d.push(Vec2::new(p.dot(e1), p.dot(e2)));
+        finite_pts.push(p);
     }
-    if pts_2d.is_empty() {
+    if finite_pts.is_empty() {
         let orient = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(e1, n, e2)));
         return PlanarObbFrame {
             centroid: Vec3::ZERO,
@@ -144,6 +164,49 @@ pub fn fit_planar_frame_obb(points: &[Vec3], normal_hint: Vec3) -> PlanarObbFram
     }
     let thickness = (max_n - min_n).max(0.0);
     let mid_n = 0.5 * (min_n + max_n);
+
+    // `world_up` alignment on vertical/sloped walls (`|n.y| < 0.95`):
+    // keep `+X` (`u_axis`) strictly horizontal (`u_axis.y == 0`) so horizontal louvers/windows
+    // never rotate 90° vertically on tall narrow or gable facets.
+    if alignment == PlanarFrameAlignment::WorldUp && n.y.abs() < 0.95 {
+        let u_axis = Vec3::Y.cross(n).normalize_or_zero();
+        if u_axis != Vec3::ZERO {
+            let v_axis = u_axis.cross(n).normalize_or_zero();
+            let mut min_u = f64::INFINITY;
+            let mut max_u = f64::NEG_INFINITY;
+            let mut min_v = f64::INFINITY;
+            let mut max_v = f64::NEG_INFINITY;
+            for &p in &finite_pts {
+                let u = p.dot(u_axis) as f64;
+                let v = p.dot(v_axis) as f64;
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let u_len = (max_u - min_u).max(0.0) as f32;
+            let v_len = (max_v - min_v).max(0.0) as f32;
+            let c_u = (0.5 * (min_u + max_u)) as f32;
+            let c_v = (0.5 * (min_v + max_v)) as f32;
+            let centroid = n * mid_n + u_axis * c_u + v_axis * c_v;
+            let orient = normalize_quat_safe(Quat::from_mat3(&Mat3::from_cols(u_axis, n, v_axis)));
+            return PlanarObbFrame {
+                centroid,
+                normal: n,
+                u_axis,
+                v_axis,
+                u_len,
+                v_len,
+                thickness,
+                orient,
+            };
+        }
+    }
+
+    let pts_2d: Vec<Vec2> = finite_pts
+        .iter()
+        .map(|&p| Vec2::new(p.dot(e1), p.dot(e2)))
+        .collect();
 
     let hull = convex_hull_2d(&pts_2d);
     let mut best_area = f64::INFINITY;
@@ -297,6 +360,12 @@ pub struct SegmentRegionsParams {
     /// Maximum cumulative normal deviation (degrees) from a planar region's seed face (prevents curved surfaces from drifting into one patch; defaults to `angle_threshold_deg * 1.5`).
     #[serde(default)]
     pub max_plane_deviation_deg: Option<f32>,
+    /// Optional maximum spatial perpendicular distance (meters) from a planar region's plane; prevents smoothly curved high-segment surfaces (e.g. 48-sided cylinders) from merging across small dihedral angles.
+    #[serde(default)]
+    pub max_plane_distance: Option<f32>,
+    /// Local in-plane axis orientation policy for planar region frames (`"world_up"` keeps `+X` horizontal on vertical/sloped walls; `"longest_edge"` aligns `+X` to the longest OBB side).
+    #[serde(default)]
+    pub frame_alignment: PlanarFrameAlignment,
     /// Prevent planar regions from crossing `@material` boundaries (`default = true`).
     #[serde(default = "default_true")]
     pub respect_material_seams: bool,
@@ -309,7 +378,7 @@ pub struct SegmentRegionsParams {
     /// Optional override for the integer region ID attribute name (defaults to `"region_id"` in `planar` mode and `"part_id"` in `connected` mode).
     #[serde(default)]
     pub attrib_name: Option<String>,
-    /// When `true`, emits a point cloud with 1 oriented center point per valid region (carrying `@P`, `@N`, `@orient`, `@region_size`, `@region_area`, `@region_id`) ready for `copy_to_points`.
+    /// When `true`, emits a point cloud with 1 oriented center point per valid region (carrying `@P`, `@N`, `@orient`, `@region_size`, `@region_area`, `@region_id`, `@region_max_plane_error`, `@region_rms_plane_error`, `@region_planarity`) ready for `copy_to_points`.
     #[serde(default)]
     pub emit_centers: bool,
 }
@@ -320,6 +389,8 @@ impl Default for SegmentRegionsParams {
             mode: SegmentRegionsMode::Planar,
             angle_threshold_deg: default_planar_angle_deg(),
             max_plane_deviation_deg: None,
+            max_plane_distance: None,
+            frame_alignment: PlanarFrameAlignment::WorldUp,
             respect_material_seams: true,
             group: None,
             min_area: 0.0,
@@ -498,6 +569,16 @@ pub fn eval_segment_regions(
         }
     }
 
+    if let Some(max_d) = params.max_plane_distance
+        && (!max_d.is_finite() || max_d < 0.0)
+    {
+        return Err(OpError::InvalidParam {
+            op: "segment_regions",
+            param: "max_plane_distance",
+            reason: format!("max_plane_distance must be finite and >= 0 (got {max_d})"),
+        });
+    }
+
     let cos_step = libm::cosf(params.angle_threshold_deg.to_radians());
     let max_dev_deg = params
         .max_plane_deviation_deg
@@ -517,6 +598,19 @@ pub fn eval_segment_regions(
         queue.clear();
         queue.push_back(seed);
         let seed_n = face_normals[seed];
+        let seed_pts = input.topology.prim_points(seed);
+        let seed_origin = if !seed_pts.is_empty() {
+            let mut sum = Vec3::ZERO;
+            for &pi in seed_pts {
+                sum += positions[pi as usize];
+            }
+            sum / (seed_pts.len() as f32)
+        } else {
+            Vec3::ZERO
+        };
+        let mut acc_area = face_areas[seed].max(1e-12);
+        let mut acc_n = seed_n * acc_area;
+        let mut acc_center = seed_origin * acc_area;
         let seed_mat = mats.and_then(|m| m.get(seed)).map(String::as_str);
         let mut cluster = Vec::new();
 
@@ -542,10 +636,38 @@ pub fn eval_segment_regions(
                                 }
                             }
                             let nb_n = face_normals[nb];
-                            if cur_n.dot(nb_n) >= cos_step && seed_n.dot(nb_n) >= cos_seed {
-                                visited[nb] = true;
-                                queue.push_back(nb);
+                            if cur_n.dot(nb_n) < cos_step || seed_n.dot(nb_n) < cos_seed {
+                                continue;
                             }
+                            if let Some(max_d) = params.max_plane_distance {
+                                let nb_pts = input.topology.prim_points(nb);
+                                let run_n = acc_n.normalize_or_zero();
+                                let run_c = acc_center / acc_area;
+                                let fits_plane = nb_pts.iter().all(|&pi| {
+                                    let p = positions[pi as usize];
+                                    p.is_finite()
+                                        && (p - seed_origin).dot(seed_n).abs() <= max_d
+                                        && (run_n == Vec3::ZERO
+                                            || (p - run_c).dot(run_n).abs() <= max_d)
+                                });
+                                if !fits_plane {
+                                    continue;
+                                }
+                            }
+                            visited[nb] = true;
+                            let nb_a = face_areas[nb].max(1e-12);
+                            let nb_pts = input.topology.prim_points(nb);
+                            if !nb_pts.is_empty() {
+                                let mut c_sum = Vec3::ZERO;
+                                for &pi in nb_pts {
+                                    c_sum += positions[pi as usize];
+                                }
+                                let nb_c = c_sum / (nb_pts.len() as f32);
+                                acc_area += nb_a;
+                                acc_n += nb_n * nb_a;
+                                acc_center += nb_c * nb_a;
+                            }
+                            queue.push_back(nb);
                         }
                     }
                 }
@@ -572,6 +694,9 @@ pub fn eval_segment_regions(
         min_prim: usize,
         area: f32,
         frame: PlanarObbFrame,
+        max_plane_error: f32,
+        rms_plane_error: f32,
+        planarity: f32,
         aabb_size: Vec3,
         aabb_centroid: Vec3,
     }
@@ -605,7 +730,27 @@ pub fn eval_segment_regions(
         } else {
             Vec3::Y
         };
-        let frame = fit_planar_frame_obb(&cluster_pts, n_avg);
+        let frame = fit_planar_frame_with_alignment(&cluster_pts, n_avg, params.frame_alignment);
+        let mut max_err_sq = 0.0f64;
+        let mut sum_err_sq = 0.0f64;
+        let fn_d = frame.normal.as_dvec3();
+        let fc_d = frame.centroid.as_dvec3();
+        for &pt in &cluster_pts {
+            let dist = (pt.as_dvec3() - fc_d).dot(fn_d);
+            let d2 = dist * dist;
+            if d2 > max_err_sq {
+                max_err_sq = d2;
+            }
+            sum_err_sq += d2;
+        }
+        let max_plane_error = libm::sqrt(max_err_sq) as f32;
+        let rms_plane_error = if cluster_pts.is_empty() {
+            0.0
+        } else {
+            libm::sqrt(sum_err_sq / (cluster_pts.len() as f64)) as f32
+        };
+        let ref_span = frame.u_len.min(frame.v_len).max(1e-4);
+        let planarity = (1.0 - max_plane_error / (ref_span * 0.05)).clamp(0.0, 1.0);
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for &pt in &cluster_pts {
@@ -622,6 +767,9 @@ pub fn eval_segment_regions(
             min_prim,
             area: total_area,
             frame,
+            max_plane_error,
+            rms_plane_error,
+            planarity,
             aabb_size,
             aabb_centroid,
         });
@@ -646,6 +794,9 @@ pub fn eval_segment_regions(
         let mut aspects = Vec::with_capacity(count);
         let mut u_axes = Vec::with_capacity(count);
         let mut v_axes = Vec::with_capacity(count);
+        let mut max_errs = Vec::with_capacity(count);
+        let mut rms_errs = Vec::with_capacity(count);
+        let mut planarities = Vec::with_capacity(count);
 
         for (cid, cl) in clusters.iter().enumerate() {
             let pos = if params.mode == SegmentRegionsMode::Planar {
@@ -674,6 +825,9 @@ pub fn eval_segment_regions(
             aspects.push(aspect);
             u_axes.push(cl.frame.u_axis);
             v_axes.push(cl.frame.v_axis);
+            max_errs.push(cl.max_plane_error);
+            rms_errs.push(cl.rms_plane_error);
+            planarities.push(cl.planarity);
         }
 
         let mut out = Geometry::with_points(pts);
@@ -729,6 +883,21 @@ pub fn eval_segment_regions(
             AttributeColumn::from_vec3(v_axes),
         )?;
         out.insert_attrib(
+            AttributeDomain::Point,
+            "region_max_plane_error",
+            AttributeColumn::from_f32(max_errs),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Point,
+            "region_rms_plane_error",
+            AttributeColumn::from_f32(rms_errs),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Point,
+            "region_planarity",
+            AttributeColumn::from_f32(planarities),
+        )?;
+        out.insert_attrib(
             AttributeDomain::Detail,
             match params.mode {
                 SegmentRegionsMode::Planar => "region_count",
@@ -752,6 +921,9 @@ pub fn eval_segment_regions(
     let mut prim_orients = vec![Quat::IDENTITY; prim_count];
     let mut prim_u_axes = vec![Vec3::X; prim_count];
     let mut prim_v_axes = vec![Vec3::Z; prim_count];
+    let mut prim_max_errs = vec![0.0f32; prim_count];
+    let mut prim_rms_errs = vec![0.0f32; prim_count];
+    let mut prim_planarities = vec![1.0f32; prim_count];
 
     for (cid, cl) in clusters.iter().enumerate() {
         let aspect = if cl.frame.v_len > 1e-6 {
@@ -781,6 +953,9 @@ pub fn eval_segment_regions(
             prim_orients[p] = cl.frame.orient;
             prim_u_axes[p] = cl.frame.u_axis;
             prim_v_axes[p] = cl.frame.v_axis;
+            prim_max_errs[p] = cl.max_plane_error;
+            prim_rms_errs[p] = cl.rms_plane_error;
+            prim_planarities[p] = cl.planarity;
         }
     }
 
@@ -839,6 +1014,21 @@ pub fn eval_segment_regions(
             AttributeDomain::Primitive,
             "region_v",
             AttributeColumn::from_vec3(prim_v_axes),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Primitive,
+            "region_max_plane_error",
+            AttributeColumn::from_f32(prim_max_errs),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Primitive,
+            "region_rms_plane_error",
+            AttributeColumn::from_f32(prim_rms_errs),
+        )?;
+        out.insert_attrib(
+            AttributeDomain::Primitive,
+            "region_planarity",
+            AttributeColumn::from_f32(prim_planarities),
         )?;
         out.insert_attrib(
             AttributeDomain::Detail,
@@ -935,6 +1125,9 @@ pub struct ExtractCurvesParams {
     /// Merge consecutive nearly collinear curve segments within this angle tolerance in degrees (`default = 0.5`; set `0.0` to keep all mesh vertices).
     #[serde(default = "default_simplify_collinear_deg")]
     pub simplify_collinear_deg: f32,
+    /// When `true`, discards inner hole boundary loops on perforated faces and keeps only outermost perimeter loops (`@loop_role = "outer"`).
+    #[serde(default)]
+    pub outer_only: bool,
 }
 
 impl Default for ExtractCurvesParams {
@@ -948,6 +1141,7 @@ impl Default for ExtractCurvesParams {
             plane_normal: default_plane_normal(),
             min_length: 0.0,
             simplify_collinear_deg: default_simplify_collinear_deg(),
+            outer_only: false,
         }
     }
 }
@@ -1884,6 +2078,96 @@ pub fn eval_extract_curves(
         return Ok(empty);
     }
 
+    // Classify closed coplanar loops into "outer" vs "hole" by 2D nesting depth within their
+    // plane/region bucket, and drop inner hole loops when `params.outer_only` is enabled.
+    let mut loop_roles: Vec<String> = vec!["open".to_string(); extracted.len()];
+    let mut closed_buckets: BTreeMap<(i32, Option<String>), Vec<usize>> = BTreeMap::new();
+    for (idx, c) in extracted.iter().enumerate() {
+        if c.closed && c.pts.len() >= 3 {
+            loop_roles[idx] = "outer".to_string();
+            closed_buckets
+                .entry((c.region_id, c.region_str.clone()))
+                .or_default()
+                .push(idx);
+        }
+    }
+    let pt_in_poly_2d = |px: f64, py: f64, poly: &[(f64, f64)]| -> bool {
+        let mut inside = false;
+        let m = poly.len();
+        for i in 0..m {
+            let (ax, ay) = poly[i];
+            let (bx, by) = poly[(i + 1) % m];
+            if (ay > py) != (by > py) {
+                let x_int = ax + (py - ay) * (bx - ax) / (by - ay);
+                if px < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    for idxs in closed_buckets.values() {
+        if idxs.len() < 2 {
+            continue;
+        }
+        let n_ref = extracted[idxs[0]].normal;
+        let (e1, n_u, e2) = canonical_plane_basis(n_ref);
+        let plane_d0 = extracted[idxs[0]].pts[0].dot(n_u);
+        let proj: Vec<(f32, Vec<(f64, f64)>)> = idxs
+            .iter()
+            .map(|&ci| {
+                let c = &extracted[ci];
+                let d_avg = c.pts.iter().map(|p| p.dot(n_u)).sum::<f32>() / (c.pts.len() as f32);
+                let p2d = c
+                    .pts
+                    .iter()
+                    .map(|p| (p.dot(e1) as f64, p.dot(e2) as f64))
+                    .collect();
+                (d_avg, p2d)
+            })
+            .collect();
+        for (a_pos, &ci) in idxs.iter().enumerate() {
+            let (da, ref pa) = proj[a_pos];
+            if pa.is_empty() {
+                continue;
+            }
+            let (tx, ty) = pa[0];
+            let mut depth = 0usize;
+            for (b_pos, _) in idxs.iter().enumerate() {
+                if a_pos == b_pos {
+                    continue;
+                }
+                let (db, ref pb) = proj[b_pos];
+                // Only test nesting against loops on the same plane
+                if (da - db).abs() <= 1e-2
+                    && (da - plane_d0).abs() <= 1e6
+                    && pt_in_poly_2d(tx, ty, pb)
+                {
+                    depth += 1;
+                }
+            }
+            if depth % 2 == 1 {
+                loop_roles[ci] = "hole".to_string();
+            }
+        }
+    }
+
+    let mut filtered_extracted = Vec::with_capacity(extracted.len());
+    let mut filtered_roles = Vec::with_capacity(extracted.len());
+    for (c, role) in extracted.into_iter().zip(loop_roles) {
+        if params.outer_only && role == "hole" {
+            continue;
+        }
+        filtered_extracted.push(c);
+        filtered_roles.push(role);
+    }
+    let extracted = filtered_extracted;
+    if extracted.is_empty() {
+        let mut empty = Geometry::new();
+        empty.detail_attribs = input.detail_attribs.clone();
+        return Ok(empty);
+    }
+
     let total_out_pts: usize = extracted.iter().map(|c| c.pts.len()).sum();
     crate::limits::EvalLimits::check_output_budget(
         "extract_curves",
@@ -1973,6 +2257,11 @@ pub fn eval_extract_curves(
         AttributeDomain::Primitive,
         "N",
         AttributeColumn::from_vec3(prim_normals),
+    )?;
+    out.insert_attrib(
+        AttributeDomain::Primitive,
+        "loop_role",
+        AttributeColumn::from_strings(filtered_roles),
     )?;
     if prim_region_ids.iter().any(|&r| r >= 0) {
         out.insert_attrib(
@@ -2633,7 +2922,7 @@ fn collect_closed_loops_3d(geo: &Geometry) -> Vec<Vec<Vec3>> {
     loops
 }
 
-fn signed_area_2d(poly: &[MVec2]) -> f64 {
+pub(crate) fn signed_area_2d(poly: &[MVec2]) -> f64 {
     if poly.len() < 3 {
         return 0.0;
     }
@@ -2647,7 +2936,7 @@ fn signed_area_2d(poly: &[MVec2]) -> f64 {
     area2 * 0.5
 }
 
-fn point_in_poly_2d(pt: MVec2, poly: &[MVec2]) -> bool {
+pub(crate) fn point_in_poly_2d(pt: MVec2, poly: &[MVec2]) -> bool {
     let n = poly.len();
     if n < 3 {
         return false;
@@ -2670,7 +2959,7 @@ fn point_in_poly_2d(pt: MVec2, poly: &[MVec2]) -> bool {
 }
 
 /// Computes 2D nesting depth parity for every loop (`true` = hole at odd depth, `false` = outer at even depth).
-fn classify_loop_holes_2d(polys: &[Vec<MVec2>]) -> Vec<bool> {
+pub(crate) fn classify_loop_holes_2d(polys: &[Vec<MVec2>]) -> Vec<bool> {
     let n = polys.len();
     let mut is_hole = vec![false; n];
     if n <= 1 {
@@ -2696,7 +2985,7 @@ fn classify_loop_holes_2d(polys: &[Vec<MVec2>]) -> Vec<bool> {
     is_hole
 }
 
-fn loops_to_cross_section(
+pub(crate) fn loops_to_cross_section(
     loops: &[Vec<Vec3>],
     origin: Vec3,
     u_axis: Vec3,

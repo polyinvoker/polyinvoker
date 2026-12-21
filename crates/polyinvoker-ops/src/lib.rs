@@ -61,9 +61,9 @@ pub use crate::generators::{
 };
 pub use crate::geometry_driven::{
     ExtractCurvesMode, ExtractCurvesParams, OffsetCurveMode, OffsetCurveParams, OffsetJoinType,
-    OrientFrameParams, PlanarObbFrame, SegmentRegionsMode, SegmentRegionsParams,
-    canonical_plane_basis, eval_extract_curves, eval_offset_curve, eval_orient_frame,
-    eval_segment_regions, fit_planar_frame_obb,
+    OrientFrameParams, PlanarFrameAlignment, PlanarObbFrame, SegmentRegionsMode,
+    SegmentRegionsParams, canonical_plane_basis, eval_extract_curves, eval_offset_curve,
+    eval_orient_frame, eval_segment_regions, fit_planar_frame_obb, fit_planar_frame_with_alignment,
 };
 pub use crate::hard_surface::{
     BevelParams, ConvexDecompositionParams, UvProjectMode, UvProjectParams, eval_bevel,
@@ -120,6 +120,28 @@ fn default_for_each_true() -> bool {
     true
 }
 
+/// Fault-handling policy when an individual piece subgraph fails inside `for_each`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachErrorPolicy {
+    /// Fail the entire `for_each` node immediately with detailed piece diagnostics (default).
+    #[default]
+    Abort,
+    /// Skip failing pieces, keep all healthy pieces, and record `@for_each_skipped_count` / `@for_each_skipped_ids` on Detail.
+    Skip,
+}
+
+/// Behavior when `for_each` selects 0 eligible pieces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ForEachEmptyPolicy {
+    /// Return empty geometry (or unselected primitives if `keep_unselected = true`) with Detail telemetry (`@for_each_piece_count = 0`, `@for_each_empty_node`) so Inspector emits a `no_eligible_regions` warning (default).
+    #[default]
+    Empty,
+    /// Fail the `for_each` node immediately with a `no_eligible_regions` diagnostic error.
+    Error,
+}
+
 /// Parameters for per-piece / per-region subgraph iteration (`op = "for_each"`, aliases: `for_each_piece`, `map_pieces`, `apply_per_region`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +164,9 @@ pub struct ForEachParams {
     /// When `true`, automatically aligns each planar piece into canonical local OBB space (`+X = u`, `+Y = normal`, `+Z = v`, centered at origin) before invoking the subgraph and transforms the output back into the piece's world pose.
     #[serde(default)]
     pub align_to_local_frame: bool,
+    /// In-plane axis alignment when fitting or validating local planar frames (`world_up` keeps `+X` horizontal on walls/gables [default]; `longest_edge` aligns `+X` along the longer OBB side).
+    #[serde(default)]
+    pub frame_alignment: PlanarFrameAlignment,
     /// When `true`, merges unmodified/unselected primitives from input 0 alongside the iterated outputs.
     #[serde(default)]
     pub keep_unselected: bool,
@@ -151,6 +176,12 @@ pub struct ForEachParams {
     /// Stamp `@for_each_index` (`I32`) onto each iterated output piece's primitives (`default = true`).
     #[serde(default = "default_for_each_true")]
     pub tag_piece_index: bool,
+    /// Per-piece error handling policy (`abort` [default] or `skip` faulty pieces with Detail telemetry).
+    #[serde(default)]
+    pub on_error: ForEachErrorPolicy,
+    /// Behavior when 0 pieces match (`empty` [default, writes `@for_each_empty_node` Detail telemetry] or `error`).
+    #[serde(default)]
+    pub on_empty: ForEachEmptyPolicy,
 }
 
 impl Default for ForEachParams {
@@ -162,9 +193,12 @@ impl Default for ForEachParams {
             piece_attrib: default_for_each_piece_attrib(),
             group: None,
             align_to_local_frame: false,
+            frame_alignment: PlanarFrameAlignment::WorldUp,
             keep_unselected: false,
             max_pieces: default_for_each_max_pieces(),
             tag_piece_index: true,
+            on_error: ForEachErrorPolicy::Abort,
+            on_empty: ForEachEmptyPolicy::Empty,
         }
     }
 }

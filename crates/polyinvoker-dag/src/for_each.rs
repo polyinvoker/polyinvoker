@@ -10,7 +10,8 @@ use polyinvoker_geo::{
     normalize_quat_safe,
 };
 use polyinvoker_ops::{
-    ForEachParams, PlanarObbFrame, eval_merge, fit_planar_frame_obb, limits::EvalLimits,
+    ForEachEmptyPolicy, ForEachErrorPolicy, ForEachParams, PlanarFrameAlignment, PlanarObbFrame,
+    eval_merge, fit_planar_frame_with_alignment, limits::EvalLimits,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
@@ -133,7 +134,11 @@ fn extract_prim_subset(geo: &Geometry, prim_indices: &[usize]) -> Result<Geometr
 }
 
 /// Computes or reads the canonical planar OBB frame + surface area for a piece.
-fn resolve_piece_frame_and_area(piece: &Geometry, piece_attrib: &str) -> (PlanarObbFrame, f32) {
+fn resolve_piece_frame_and_area(
+    piece: &Geometry,
+    piece_attrib: &str,
+    frame_alignment: PlanarFrameAlignment,
+) -> (PlanarObbFrame, f32) {
     // Compute actual polygon area sum and area-weighted normal sum (`2 * area_i * n_i`)
     let positions = piece.positions();
     let mut total_area = 0.0f32;
@@ -211,26 +216,32 @@ fn resolve_piece_frame_and_area(piece: &Geometry, piece_attrib: &str) -> (Planar
         if area_matches && normal_matches {
             let u_axis = (q * Vec3::X).normalize_or_zero();
             let v_axis = (q * Vec3::Z).normalize_or_zero();
-            let area = stored_area.unwrap_or(total_area);
-            let thickness = piece
-                .get_attrib(AttributeDomain::Primitive, "region_size")
-                .and_then(AttributeColumn::as_vec3)
-                .and_then(|s| s.first().map(|v| v.y))
-                .filter(|v| v.is_finite())
-                .unwrap_or(0.0);
-            return (
-                PlanarObbFrame {
-                    centroid: centroids[0],
-                    normal: n,
-                    u_axis,
-                    v_axis,
-                    u_len: u_lens[0],
-                    v_len: v_lens[0],
-                    thickness,
-                    orient: q,
-                },
-                area,
-            );
+            let alignment_matches = match frame_alignment {
+                PlanarFrameAlignment::WorldUp => n.y.abs() >= 0.95 || u_axis.y.abs() <= 1e-3,
+                PlanarFrameAlignment::LongestEdge => u_lens[0] + 1e-4 >= v_lens[0],
+            };
+            if alignment_matches {
+                let area = stored_area.unwrap_or(total_area);
+                let thickness = piece
+                    .get_attrib(AttributeDomain::Primitive, "region_size")
+                    .and_then(AttributeColumn::as_vec3)
+                    .and_then(|s| s.first().map(|v| v.y))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                return (
+                    PlanarObbFrame {
+                        centroid: centroids[0],
+                        normal: n,
+                        u_axis,
+                        v_axis,
+                        u_len: u_lens[0],
+                        v_len: v_lens[0],
+                        thickness,
+                        orient: q,
+                    },
+                    area,
+                );
+            }
         }
     }
 
@@ -282,7 +293,7 @@ fn resolve_piece_frame_and_area(piece: &Geometry, piece_attrib: &str) -> (Planar
     } else {
         Vec3::Y
     };
-    let frame = fit_planar_frame_obb(positions, n_hint);
+    let frame = fit_planar_frame_with_alignment(positions, n_hint, frame_alignment);
     (frame, total_area)
 }
 
@@ -632,10 +643,91 @@ impl DagEngine {
 
         let pieces: Vec<(PieceKey, Vec<usize>)> = buckets.into_iter().collect();
         let piece_count = pieces.len();
+
+        let stamp_for_each_detail =
+            |geo: &mut Geometry, processed: usize, skipped_ids: &[String]| {
+                let _ = geo.insert_attrib(
+                    AttributeDomain::Detail,
+                    "for_each_piece_count",
+                    AttributeColumn::from_i32(vec![piece_count as i32]),
+                );
+                let _ = geo.insert_attrib(
+                    AttributeDomain::Detail,
+                    "for_each_processed_count",
+                    AttributeColumn::from_i32(vec![processed as i32]),
+                );
+                let _ = geo.insert_attrib(
+                    AttributeDomain::Detail,
+                    "for_each_skipped_count",
+                    AttributeColumn::from_i32(vec![skipped_ids.len() as i32]),
+                );
+                if piece_count == 0 {
+                    let _ = geo.insert_attrib(
+                        AttributeDomain::Detail,
+                        "for_each_empty_node",
+                        AttributeColumn::from_strings(vec![node_name.to_string()]),
+                    );
+                    let empty_grp = params
+                        .group
+                        .clone()
+                        .unwrap_or_else(|| attr_name.to_string());
+                    let _ = geo.insert_attrib(
+                        AttributeDomain::Detail,
+                        "for_each_empty_group",
+                        AttributeColumn::from_strings(vec![empty_grp]),
+                    );
+                }
+                if !skipped_ids.is_empty() {
+                    let _ = geo.insert_attrib(
+                        AttributeDomain::Detail,
+                        "for_each_skipped_ids",
+                        AttributeColumn::from_strings(vec![skipped_ids.join(",")]),
+                    );
+                }
+            };
+
+        if piece_count == 0 {
+            if params.on_empty == ForEachEmptyPolicy::Error {
+                let grp_desc = params
+                    .group
+                    .as_deref()
+                    .map(|g| format!("group='{g}'"))
+                    .unwrap_or_else(|| "group=<none>".to_string());
+                return Err(DagError::Subgraph {
+                    node: node_name.to_string(),
+                    message: format!(
+                        "no_eligible_regions: node '{node_name}' selected 0 pieces \
+                         (piece_attrib='{attr_name}', {grp_desc}, input_prims={prim_count}). \
+                         Suggestion: reduce minimum region width/area thresholds, check planar segmentation, or select a smaller kit."
+                    ),
+                });
+            }
+            let mut out_empty = if params.keep_unselected && !unselected_prims.is_empty() {
+                extract_prim_subset(primary, &unselected_prims)?
+            } else if params.keep_unselected
+                && prim_count == 0
+                && primary.point_count() > 0
+                && group_mask.is_none()
+            {
+                primary.clone()
+            } else {
+                let mut empty = Geometry::new();
+                empty.detail_attribs = primary.detail_attribs.clone();
+                empty
+            };
+            stamp_for_each_detail(&mut out_empty, 0, &[]);
+            return Ok(out_empty);
+        }
+
         let level_points = AtomicUsize::new(0);
         let level_prims = AtomicUsize::new(0);
 
-        let eval_piece = |(piece_idx, (key, prim_indices)): (usize, &(PieceKey, Vec<usize>))| -> Result<Geometry, DagError> {
+        enum PieceOutcome {
+            Ok(Geometry),
+            Skipped { piece_label: String },
+        }
+
+        let eval_piece = |(piece_idx, (key, prim_indices)): (usize, &(PieceKey, Vec<usize>))| -> Result<PieceOutcome, DagError> {
             if budget.aborted.load(Ordering::Relaxed) {
                 return Err(DagError::Subgraph {
                     node: node_name.to_string(),
@@ -653,8 +745,13 @@ impl DagEngine {
                 });
             }
 
+            let piece_label = match key {
+                PieceKey::Int(v) => v.to_string(),
+                PieceKey::Str(s) => s.clone(),
+            };
             let mut piece_geo = extract_prim_subset(primary, prim_indices)?;
-            let (frame, area) = resolve_piece_frame_and_area(&piece_geo, attr_name);
+            let (frame, area) =
+                resolve_piece_frame_and_area(&piece_geo, attr_name, params.frame_alignment);
             if params.align_to_local_frame {
                 apply_rigid_transform(
                     &mut piece_geo,
@@ -678,25 +775,51 @@ impl DagEngine {
                 placeholder_names.push(pname);
             }
 
-            let iter_graph = parent_graph.instantiate_for_each_iteration_from_resolved(
-                &resolved_target,
-                &params.args,
-                &placeholder_names,
-                &auto_params,
-            )?;
-            let iter_target = iter_graph
-                .output
-                .as_ref()
-                .map(|o| o.target.as_str())
-                .ok_or(DagError::MissingOutputTarget)?;
+            let piece_eval_res: Result<Arc<Geometry>, DagError> = (|| {
+                let iter_graph = parent_graph.instantiate_for_each_iteration_from_resolved(
+                    &resolved_target,
+                    &params.args,
+                    &placeholder_names,
+                    &auto_params,
+                )?;
+                let iter_target = iter_graph
+                    .output
+                    .as_ref()
+                    .map(|o| o.target.as_str())
+                    .ok_or(DagError::MissingOutputTarget)?;
 
-            let result_arc = self.eval_expanded_with_preloaded(
-                &iter_graph,
-                iter_target,
-                &preloaded,
-                depth + 1,
-                budget,
-            )?;
+                self.eval_expanded_with_preloaded(
+                    &iter_graph,
+                    iter_target,
+                    &preloaded,
+                    depth + 1,
+                    budget,
+                )
+            })();
+
+            let result_arc = match piece_eval_res {
+                Ok(arc) => arc,
+                Err(err) => {
+                    // Safety budget aborts must never be silently swallowed by `on_error = "skip"`.
+                    if budget.aborted.load(Ordering::Relaxed) {
+                        return Err(err);
+                    }
+                    if params.on_error == ForEachErrorPolicy::Skip {
+                        return Ok(PieceOutcome::Skipped { piece_label });
+                    }
+                    let c = frame.centroid;
+                    return Err(DagError::Subgraph {
+                        node: node_name.to_string(),
+                        message: format!(
+                            "piece_index={piece_idx} ({attr_name}={piece_label}, prims={}, area={area:.4}m^2, centroid=[{:.3}, {:.3}, {:.3}]) failed: {err}",
+                            prim_indices.len(),
+                            c.x,
+                            c.y,
+                            c.z
+                        ),
+                    });
+                }
+            };
 
             let pts = result_arc.point_count();
             let prims = result_arc.prim_count();
@@ -723,11 +846,11 @@ impl DagEngine {
                     AttributeColumn::from_i32(vec![piece_idx as i32; piece_out.prim_count()]),
                 );
             }
-            Ok(piece_out)
+            Ok(PieceOutcome::Ok(piece_out))
         };
 
         #[cfg(not(target_arch = "wasm32"))]
-        let mut results: Vec<Geometry> = if piece_count >= 2 {
+        let outcomes: Vec<PieceOutcome> = if piece_count >= 2 {
             pieces
                 .iter()
                 .enumerate()
@@ -743,11 +866,26 @@ impl DagEngine {
                 .collect::<Result<Vec<_>, _>>()?
         };
         #[cfg(target_arch = "wasm32")]
-        let mut results: Vec<Geometry> = pieces
+        let outcomes: Vec<PieceOutcome> = pieces
             .iter()
             .enumerate()
             .map(eval_piece)
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut results: Vec<Geometry> = Vec::with_capacity(outcomes.len() + 1);
+        let mut skipped_ids: Vec<String> = Vec::new();
+        let mut processed_count = 0usize;
+        for outcome in outcomes {
+            match outcome {
+                PieceOutcome::Ok(geo) => {
+                    processed_count += 1;
+                    results.push(geo);
+                }
+                PieceOutcome::Skipped { piece_label } => {
+                    skipped_ids.push(piece_label);
+                }
+            }
+        }
 
         if params.keep_unselected {
             if !unselected_prims.is_empty() {
@@ -762,15 +900,17 @@ impl DagEngine {
             .iter()
             .filter(|g| g.point_count() > 0 || g.prim_count() > 0)
             .collect();
-        if non_empty.is_empty() {
+        let mut out_geo = if non_empty.is_empty() {
             let mut empty = Geometry::new();
             empty.detail_attribs = primary.detail_attribs.clone();
-            return Ok(empty);
-        }
-
-        eval_merge(&non_empty).map_err(|source| DagError::NodeEval {
-            node: node_name.to_string(),
-            source,
-        })
+            empty
+        } else {
+            eval_merge(&non_empty).map_err(|source| DagError::NodeEval {
+                node: node_name.to_string(),
+                source,
+            })?
+        };
+        stamp_for_each_detail(&mut out_geo, processed_count, &skipped_ids);
+        Ok(out_geo)
     }
 }

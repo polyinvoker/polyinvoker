@@ -903,3 +903,294 @@ fn batch2_adversarial_geometry_regressions() {
     .expect("merge.source_attrib must skip conflicting upstream types before overwriting");
     assert_eq!(merged.prim_count(), 12);
 }
+
+#[test]
+fn external_review_planarity_world_up_and_holed_faces() {
+    use polyinvoker_geo::{AttributeDomain, Geometry};
+    use polyinvoker_ops::{
+        CylinderParams, ExtrudeNormalMode, ExtrudeParams, PlanarFrameAlignment, eval_cylinder,
+        eval_extrude, eval_extrude_with_holes,
+    };
+
+    // 1. External Review 2 P1: 48-sided large cylinder (7.5 deg dihedral < 8.0 deg threshold)
+    //    must split cleanly into 48 individual side facets when `max_plane_distance = 0.0005` is set,
+    //    and report accurate `@region_max_plane_error`, `@region_rms_plane_error`, `@region_planarity`.
+    let cyl48 = eval_cylinder(&CylinderParams {
+        radius: 10.0,
+        height: 4.0,
+        segments: 48,
+        center: [0.0, 2.0, 0.0],
+        ..Default::default()
+    })
+    .unwrap();
+    let seg_angle_only = eval_segment_regions(
+        &cyl48,
+        &SegmentRegionsParams {
+            mode: SegmentRegionsMode::Planar,
+            angle_threshold_deg: 8.0,
+            max_plane_deviation_deg: Some(15.0),
+            max_plane_distance: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let max_errs_merged = seg_angle_only
+        .get_attrib(AttributeDomain::Primitive, "region_max_plane_error")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    let planarity_merged = seg_angle_only
+        .get_attrib(AttributeDomain::Primitive, "region_planarity")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    let worst_merged_err = max_errs_merged.iter().copied().fold(0.0f32, f32::max);
+    let worst_merged_planarity = planarity_merged.iter().copied().fold(1.0f32, f32::min);
+    assert!(
+        worst_merged_err > 0.005,
+        "without max_plane_distance, merged 48-gon strips must show high plane error (got {worst_merged_err})"
+    );
+    assert!(
+        worst_merged_planarity < 0.99,
+        "merged curved strips should have reduced planarity (got {worst_merged_planarity})"
+    );
+
+    let seg_planar = eval_segment_regions(
+        &cyl48,
+        &SegmentRegionsParams {
+            mode: SegmentRegionsMode::Planar,
+            angle_threshold_deg: 8.0,
+            max_plane_deviation_deg: Some(15.0),
+            max_plane_distance: Some(0.0005),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rids = seg_planar
+        .get_attrib(AttributeDomain::Primitive, "region_id")
+        .unwrap()
+        .as_i32()
+        .unwrap();
+    let unique_rids: std::collections::BTreeSet<i32> =
+        rids.iter().copied().filter(|&r| r >= 0).collect();
+    assert_eq!(
+        unique_rids.len(),
+        50,
+        "48 side facets + top + bottom must yield 50 planar regions under max_plane_distance=0.0005 (got {})",
+        unique_rids.len()
+    );
+    let max_errs_split = seg_planar
+        .get_attrib(AttributeDomain::Primitive, "region_max_plane_error")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    let rms_errs_split = seg_planar
+        .get_attrib(AttributeDomain::Primitive, "region_rms_plane_error")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    let planarity_split = seg_planar
+        .get_attrib(AttributeDomain::Primitive, "region_planarity")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert!(max_errs_split.iter().all(|&e| e <= 1e-4));
+    assert!(rms_errs_split.iter().all(|&e| e <= 1e-4));
+    assert!(planarity_split.iter().all(|&p| p >= 0.999));
+
+    // 2. External Review 1: Tall narrow gable wall keeps horizontal `+X` (`u_axis.y == 0`) under
+    //    default `frame_alignment = WorldUp`, while `LongestEdge` tracks the longer vertical span.
+    let gable_pts = vec![
+        Vec3::new(-0.5, 0.0, 0.0),
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(0.5, 2.2, 0.0),
+        Vec3::new(0.0, 3.0, 0.0),
+        Vec3::new(-0.5, 2.2, 0.0),
+    ];
+    let gable =
+        Geometry::from_points_and_polygons(gable_pts, &[vec![0, 1, 2, 4], vec![4, 2, 3]]).unwrap();
+    let gable_wu = eval_segment_regions(
+        &gable,
+        &SegmentRegionsParams {
+            mode: SegmentRegionsMode::Planar,
+            frame_alignment: PlanarFrameAlignment::WorldUp,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let q_wu = gable_wu
+        .get_attrib(AttributeDomain::Primitive, "region_orient")
+        .unwrap()
+        .as_quat()
+        .unwrap()[0];
+    let u_wu = q_wu * Vec3::X;
+    assert!(
+        u_wu.y.abs() < 1e-5,
+        "WorldUp must keep gable u_axis strictly horizontal (got {u_wu:?})"
+    );
+    let u_len_wu = gable_wu
+        .get_attrib(AttributeDomain::Primitive, "region_u_len")
+        .unwrap()
+        .as_f32()
+        .unwrap()[0];
+    let v_len_wu = gable_wu
+        .get_attrib(AttributeDomain::Primitive, "region_v_len")
+        .unwrap()
+        .as_f32()
+        .unwrap()[0];
+    assert!((u_len_wu - 1.0).abs() < 1e-3 && (v_len_wu - 3.0).abs() < 1e-3);
+
+    let gable_le = eval_segment_regions(
+        &gable,
+        &SegmentRegionsParams {
+            mode: SegmentRegionsMode::Planar,
+            frame_alignment: PlanarFrameAlignment::LongestEdge,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let u_len_le = gable_le
+        .get_attrib(AttributeDomain::Primitive, "region_u_len")
+        .unwrap()
+        .as_f32()
+        .unwrap()[0];
+    let v_len_le = gable_le
+        .get_attrib(AttributeDomain::Primitive, "region_v_len")
+        .unwrap()
+        .as_f32()
+        .unwrap()[0];
+    assert!(
+        u_len_le >= v_len_le,
+        "LongestEdge must satisfy u_len >= v_len"
+    );
+
+    // 3. External Review 1: Perforated/holed planar face in `extract_curves` (`@loop_role`, `outer_only`)
+    //    AND single-input + multi-input `extrude`!
+    let holed_pts = vec![
+        // Outer 4x3 rectangle on XZ plane (Y = 0)
+        Vec3::new(-2.0, 0.0, -1.5), // 0
+        Vec3::new(2.0, 0.0, -1.5),  // 1
+        Vec3::new(2.0, 0.0, 1.5),   // 2
+        Vec3::new(-2.0, 0.0, 1.5),  // 3
+        // Inner 1x1 window hole
+        Vec3::new(-0.5, 0.0, -0.5), // 4
+        Vec3::new(0.5, 0.0, -0.5),  // 5
+        Vec3::new(0.5, 0.0, 0.5),   // 6
+        Vec3::new(-0.5, 0.0, 0.5),  // 7
+    ];
+    let holed_face = Geometry::from_points_and_polygons(
+        holed_pts,
+        &[
+            vec![0, 4, 5, 1],
+            vec![1, 5, 6, 2],
+            vec![2, 6, 7, 3],
+            vec![3, 7, 4, 0],
+        ],
+    )
+    .unwrap();
+    let bnd_all = eval_extract_curves(
+        &holed_face,
+        &ExtractCurvesParams {
+            mode: ExtractCurvesMode::Boundary,
+            outer_only: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bnd_all.prim_count(),
+        2,
+        "holed face has 1 outer + 1 hole loop"
+    );
+    let roles = bnd_all
+        .get_attrib(AttributeDomain::Primitive, "loop_role")
+        .unwrap()
+        .as_strings()
+        .unwrap();
+    assert_eq!(roles.iter().filter(|r| r.as_str() == "outer").count(), 1);
+    assert_eq!(roles.iter().filter(|r| r.as_str() == "hole").count(), 1);
+
+    let bnd_outer = eval_extract_curves(
+        &holed_face,
+        &ExtractCurvesParams {
+            mode: ExtractCurvesMode::Boundary,
+            outer_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bnd_outer.prim_count(),
+        1,
+        "outer_only=true must drop inner hole loop"
+    );
+
+    // Helper verifying closed 2-manifold topology (every undirected edge shared by 2 oppositely oriented faces).
+    let assert_closed_2_manifold = |g: &Geometry, label: &str| {
+        assert!(g.prim_count() > 0, "{label}: empty output");
+        assert!(!g.has_nan_or_inf(), "{label}: NaN/Inf detected");
+        let mut dir_edges: std::collections::HashMap<(u32, u32), usize> =
+            std::collections::HashMap::new();
+        for p in 0..g.prim_count() {
+            let pts = g.topology.prim_points(p);
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                *dir_edges.entry((a, b)).or_insert(0) += 1;
+            }
+        }
+        for (&(a, b), &cnt) in &dir_edges {
+            assert_eq!(cnt, 1, "{label}: duplicate directed edge ({a},{b})");
+            assert_eq!(
+                dir_edges.get(&(b, a)).copied().unwrap_or(0),
+                1,
+                "{label}: boundary or non-manifold edge ({a},{b})"
+            );
+        }
+    };
+
+    // 3a. Single-input `extrude` directly on the 2-loop holed boundary produces a watertight perforated solid
+    let ext_params = ExtrudeParams {
+        mode: ExtrudeNormalMode::Direction,
+        direction: [0.0, 1.0, 0.0],
+        distance: 0.1,
+        ..Default::default()
+    };
+    let solid_single = eval_extrude(&bnd_all, &ext_params).unwrap();
+    assert_closed_2_manifold(&solid_single, "holed_single");
+
+    // 3b. Multi-input `extrude` with holed `inputs[0]` AND offset inner aperture `inputs[1]`
+    let inset_holes = eval_offset_curve(
+        &[&bnd_all],
+        &OffsetCurveParams {
+            distance: Some(-0.15),
+            plane_normal: Some([0.0, 1.0, 0.0]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let solid_multi = eval_extrude_with_holes(&[&bnd_all, &inset_holes], &ext_params).unwrap();
+    assert_closed_2_manifold(&solid_multi, "holed_multi");
+    let shells_multi = eval_segment_regions(
+        &solid_multi,
+        &SegmentRegionsParams {
+            mode: SegmentRegionsMode::Connected,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let part_ids: std::collections::BTreeSet<i32> = shells_multi
+        .get_attrib(AttributeDomain::Primitive, "part_id")
+        .unwrap()
+        .as_i32()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    assert_eq!(
+        part_ids.len(),
+        2,
+        "outer bezel frame + window trim bezel frame = 2 clean watertight shells (got {:?})",
+        part_ids
+    );
+}

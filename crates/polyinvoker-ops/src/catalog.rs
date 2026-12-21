@@ -213,7 +213,7 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "extract_curves", ["boundary_curves", "feature_edges"], "curves", "1", ["surface_mesh"],
-            "Extract ordered polylines from mesh open boundaries, group/region borders, material seams, sharp creases, or planar cross-sections.",
+            "Extract ordered polylines from mesh open boundaries, group/region borders, material seams, sharp creases, or planar cross-sections (stamps `@loop_role` as `outer`/`hole`/`open`; optional `outer_only`).",
             { "op": "extract_curves", "mode": "region_border", "simplify_collinear_deg": 0.5 }
         ),
         entry!(
@@ -244,7 +244,7 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "segment_regions", ["connectivity", "planar_regions"], "spatial", "1", ["surface_mesh"],
-            "Segment meshes into connected shells (`@part_id`) or coplanar flat regions (`@region_id`, `@region_area`, 2D OBB `@region_size`, `@region_orient`, optional `emit_centers`).",
+            "Segment meshes into connected shells (`@part_id`) or coplanar flat regions (`@region_id`, `@region_area`, `@region_max_plane_error`, `@region_rms_plane_error`, `@region_planarity`, 2D OBB `@region_size`, `@region_orient`, `max_plane_distance`, `frame_alignment`, optional `emit_centers`).",
             { "op": "segment_regions", "mode": "planar", "angle_threshold_deg": 5.0, "min_area": 0.05 }
         ),
         entry!(
@@ -317,7 +317,7 @@ pub fn operator_catalog() -> Vec<OperatorCatalogEntry> {
         ),
         entry!(
             "for_each", ["for_each_piece", "map_pieces", "apply_per_region"], "composition", "1+", ["partitioned_geometry", "optional_context_inputs..."],
-            "Partition input 0 by `piece_attrib` (`@region_id`, `@part_id`, or `\"__prim\"`), run a subgraph per piece (with optional `align_to_local_frame` OBB normalization and Detail metadata injection), and merge outputs deterministically.",
+            "Partition input 0 by `piece_attrib` (`@region_id`, `@part_id`, or `\"__prim\"`), run a subgraph per piece (with optional `align_to_local_frame`, `frame_alignment`, `on_error`, `on_empty`, and Detail telemetry), and merge outputs deterministically.",
             { "op": "for_each", "piece_attrib": "region_id", "subgraph": "panel_detail", "align_to_local_frame": true }
         ),
     ]

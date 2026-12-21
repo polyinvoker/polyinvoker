@@ -1272,6 +1272,18 @@ fn cap_closed_polylines_for_extrude(
     let mut capped_mask: Vec<bool> = Vec::new();
     let mut converted_any = false;
 
+    // Pre-collect selected closed polylines so coplanar nested loops (e.g. a perforated face's
+    // outer + hole boundaries from `extract_curves`) are paired as outer + holes instead of
+    // capping the hole as an overlapping solid disc.
+    struct ClosedPolyCandidate {
+        prim_idx: usize,
+        ring: Vec<u32>,
+        plane_n: Vec3,
+        origin: Vec3,
+        diag: f32,
+    }
+    let mut closed_cands: Vec<ClosedPolyCandidate> = Vec::new();
+    let mut prim_to_cand: HashMap<usize, usize> = HashMap::new();
     for (p_idx, &sel) in selected_prims.iter().enumerate() {
         let kind = input.topology.prim_kind(p_idx);
         let pts = input.topology.prim_points(p_idx);
@@ -1301,31 +1313,163 @@ fn cap_closed_polylines_for_extrude(
                 if ring.len() >= 3 {
                     let n_raw = crate::normals::polygon_newell_twice_area_vec(positions, &ring)
                         .normalize_or_zero();
-                    let pref = if fixed_dir.dot(n_raw).abs() > 1e-4 {
-                        fixed_dir
-                    } else if n_raw.z.abs() > 1e-4 {
-                        Vec3::Z
-                    } else if n_raw.y.abs() > 1e-4 {
-                        Vec3::Y
-                    } else {
-                        Vec3::X
-                    };
-                    if n_raw.dot(pref) < 0.0 {
-                        ring.reverse();
-                    }
-                    let tris = crate::loft_thicken::triangulate_planar_loop_3d(positions, &ring);
-                    if !tris.is_empty() {
-                        converted_any = true;
-                        for tri in tris {
-                            new_v2p.extend_from_slice(&tri);
-                            new_offsets.push(new_v2p.len() as u32);
-                            new_kinds.push(PrimKind::Polygon);
-                            prim_gather.push(p_idx);
-                            capped_mask.push(true);
+                    if n_raw != Vec3::ZERO {
+                        let pref = if fixed_dir.dot(n_raw).abs() > 1e-4 {
+                            fixed_dir
+                        } else if n_raw.z.abs() > 1e-4 {
+                            Vec3::Z
+                        } else if n_raw.y.abs() > 1e-4 {
+                            Vec3::Y
+                        } else {
+                            Vec3::X
+                        };
+                        let plane_n = if n_raw.dot(pref) < 0.0 {
+                            ring.reverse();
+                            -n_raw
+                        } else {
+                            n_raw
+                        };
+                        let mut lo = Vec3::splat(f32::INFINITY);
+                        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+                        for &idx in &ring {
+                            let p = positions[idx as usize];
+                            lo = lo.min(p);
+                            hi = hi.max(p);
                         }
-                        continue;
+                        let diag = (hi - lo).length().max(1e-4);
+                        let c_idx = closed_cands.len();
+                        prim_to_cand.insert(p_idx, c_idx);
+                        closed_cands.push(ClosedPolyCandidate {
+                            prim_idx: p_idx,
+                            origin: positions[ring[0] as usize],
+                            ring,
+                            plane_n,
+                            diag,
+                        });
                     }
                 }
+            }
+        }
+    }
+
+    // Detect coplanar nesting among closed polyline candidates (`cand_holes[outer]` / `cand_is_hole`).
+    let mut cand_is_hole = vec![false; closed_cands.len()];
+    let mut cand_holes: Vec<Vec<usize>> = vec![Vec::new(); closed_cands.len()];
+    if closed_cands.len() >= 2 {
+        let mut visited = vec![false; closed_cands.len()];
+        for seed in 0..closed_cands.len() {
+            if visited[seed] {
+                continue;
+            }
+            let base_n = closed_cands[seed].plane_n;
+            let base_o = closed_cands[seed].origin;
+            let mut plane_group = vec![seed];
+            visited[seed] = true;
+            for other in (seed + 1)..closed_cands.len() {
+                if visited[other] {
+                    continue;
+                }
+                let c = &closed_cands[other];
+                let tol = (closed_cands[seed].diag.max(c.diag) * 1e-2).max(1e-3);
+                if base_n.dot(c.plane_n).abs() >= 0.999
+                    && (c.origin - base_o).dot(base_n).abs() <= tol
+                {
+                    visited[other] = true;
+                    plane_group.push(other);
+                }
+            }
+            if plane_group.len() < 2 {
+                continue;
+            }
+            let (u_ax, _, v_ax) = crate::geometry_driven::canonical_plane_basis(base_n);
+            let mut polys_2d: Vec<Vec<manifold_rust::linalg::Vec2>> =
+                Vec::with_capacity(plane_group.len());
+            for &ci in &plane_group {
+                let p2 = closed_cands[ci]
+                    .ring
+                    .iter()
+                    .map(|&pid| {
+                        let d = positions[pid as usize] - base_o;
+                        manifold_rust::linalg::Vec2::new(d.dot(u_ax) as f64, d.dot(v_ax) as f64)
+                    })
+                    .collect();
+                polys_2d.push(p2);
+            }
+            let abs_areas: Vec<f64> = polys_2d
+                .iter()
+                .map(|p| crate::geometry_driven::signed_area_2d(p).abs())
+                .collect();
+            let mut depths = vec![0usize; plane_group.len()];
+            for i in 0..plane_group.len() {
+                let sample = polys_2d[i][0];
+                let mut d = 0usize;
+                for j in 0..plane_group.len() {
+                    if i == j || abs_areas[j] <= abs_areas[i] + 1e-12 {
+                        continue;
+                    }
+                    if crate::geometry_driven::point_in_poly_2d(sample, &polys_2d[j]) {
+                        d += 1;
+                    }
+                }
+                depths[i] = d;
+            }
+            for i in 0..plane_group.len() {
+                if depths[i] % 2 == 1 {
+                    // Find smallest enclosing outer loop at depth `depths[i] - 1`.
+                    let sample = polys_2d[i][0];
+                    let mut best_parent: Option<(usize, f64)> = None;
+                    for j in 0..plane_group.len() {
+                        if depths[j] + 1 == depths[i]
+                            && abs_areas[j] > abs_areas[i] + 1e-12
+                            && crate::geometry_driven::point_in_poly_2d(sample, &polys_2d[j])
+                            && best_parent.is_none_or(|(_, ba)| abs_areas[j] < ba)
+                        {
+                            best_parent = Some((j, abs_areas[j]));
+                        }
+                    }
+                    if let Some((parent_local, _)) = best_parent {
+                        cand_is_hole[plane_group[i]] = true;
+                        cand_holes[plane_group[parent_local]].push(plane_group[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    for p_idx in 0..prim_count {
+        let kind = input.topology.prim_kind(p_idx);
+        let pts = input.topology.prim_points(p_idx);
+        if let Some(&c_idx) = prim_to_cand.get(&p_idx) {
+            if cand_is_hole[c_idx] {
+                // Hole loop is triangulated together with its enclosing outer loop.
+                converted_any = true;
+                continue;
+            }
+            let cand = &closed_cands[c_idx];
+            let tris = if cand_holes[c_idx].is_empty() {
+                crate::loft_thicken::triangulate_planar_loop_3d(positions, &cand.ring)
+            } else {
+                let hole_rings: Vec<Vec<u32>> = cand_holes[c_idx]
+                    .iter()
+                    .map(|&hi| closed_cands[hi].ring.clone())
+                    .collect();
+                crate::loft_thicken::triangulate_planar_loop_with_holes_3d(
+                    positions,
+                    &cand.ring,
+                    &hole_rings,
+                    cand.plane_n,
+                )?
+            };
+            if !tris.is_empty() {
+                converted_any = true;
+                for tri in tris {
+                    new_v2p.extend_from_slice(&tri);
+                    new_offsets.push(new_v2p.len() as u32);
+                    new_kinds.push(PrimKind::Polygon);
+                    prim_gather.push(cand.prim_idx);
+                    capped_mask.push(true);
+                }
+                continue;
             }
         }
         new_v2p.extend_from_slice(pts);
@@ -1469,26 +1613,47 @@ pub fn eval_extrude_with_holes(
     };
 
     let outer_loops = extract_closed_polyline_loops(inputs[0]);
-    if outer_loops.len() != 1 {
+    if outer_loops.is_empty() {
         return Err(OpError::InvalidParam {
             op: "extrude",
             param: "inputs",
-            reason: format!(
-                "multi-input extrude with holes expects input 0 to contain exactly 1 closed outer profile curve (found {})",
-                outer_loops.len()
-            ),
+            reason: "multi-input extrude with holes expects input 0 to contain at least 1 closed outer profile curve (found 0)".to_string(),
         });
     }
 
-    let mut positions: Vec<Vec3> = Vec::new();
-    let mut outer_ring: Vec<u32> = Vec::with_capacity(outer_loops[0].len());
-    for &p in &outer_loops[0] {
-        outer_ring.push(positions.len() as u32);
-        positions.push(p);
+    // Collect non-empty hole curve sets from `inputs[1..]`.
+    let mut extra_hole_sets: Vec<Vec<Vec<Vec3>>> = Vec::new();
+    for hole_geo in &inputs[1..] {
+        if hole_geo.point_count() == 0 && hole_geo.prim_count() == 0 {
+            // Collapsed inset/boolean hole yields an empty geometry -> extrude solid blank plate.
+            continue;
+        }
+        let loops = extract_closed_polyline_loops(hole_geo);
+        if loops.is_empty() {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "hole input contains no closed polyline curves".to_string(),
+            });
+        }
+        extra_hole_sets.push(loops);
     }
 
-    let n_raw =
-        crate::normals::polygon_newell_twice_area_vec(&positions, &outer_ring).normalize_or_zero();
+    // Pick reference plane from the largest-area closed loop in `inputs[0]`.
+    let mut ref_idx = 0usize;
+    let mut best_area2 = -1.0f32;
+    let mut ref_n_raw = Vec3::ZERO;
+    for (li, loop_pts) in outer_loops.iter().enumerate() {
+        let ring: Vec<u32> = (0..loop_pts.len() as u32).collect();
+        let n_vec = crate::normals::polygon_newell_twice_area_vec(loop_pts, &ring);
+        let a2 = n_vec.length();
+        if a2.is_finite() && a2 > best_area2 {
+            best_area2 = a2;
+            ref_idx = li;
+            ref_n_raw = n_vec;
+        }
+    }
+    let n_raw = ref_n_raw.normalize_or_zero();
     if n_raw == Vec3::ZERO {
         return Err(OpError::InvalidParam {
             op: "extrude",
@@ -1505,54 +1670,37 @@ pub fn eval_extrude_with_holes(
     } else {
         Vec3::X
     };
-    let plane_n = if n_raw.dot(pref) < 0.0 {
-        outer_ring.reverse();
-        -n_raw
-    } else {
-        n_raw
-    };
-    let plane_origin = positions[outer_ring[0] as usize];
+    let plane_n = if n_raw.dot(pref) < 0.0 { -n_raw } else { n_raw };
+    let plane_origin = outer_loops[ref_idx][0];
     let outer_diag = {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
-        for &idx in &outer_ring {
-            let p = positions[idx as usize];
-            lo = lo.min(p);
-            hi = hi.max(p);
+        for loop_pts in &outer_loops {
+            for &p in loop_pts {
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
         }
         (hi - lo).length().max(1e-4)
     };
     let plane_tol = (outer_diag * 1e-2).max(1e-3);
-    for &idx in &outer_ring {
-        let d = (positions[idx as usize] - plane_origin).dot(plane_n).abs();
-        if d > plane_tol {
-            return Err(OpError::InvalidParam {
-                op: "extrude",
-                param: "inputs",
-                reason: format!(
-                    "outer profile curve is non-planar (deviation {d:.4}m exceeds tolerance {plane_tol:.4}m)"
-                ),
-            });
+    for loop_pts in &outer_loops {
+        for &p in loop_pts {
+            let d = (p - plane_origin).dot(plane_n).abs();
+            if d > plane_tol {
+                return Err(OpError::InvalidParam {
+                    op: "extrude",
+                    param: "inputs",
+                    reason: format!(
+                        "outer profile curve is non-planar (deviation {d:.4}m exceeds tolerance {plane_tol:.4}m)"
+                    ),
+                });
+            }
         }
     }
-
-    let mut hole_rings: Vec<Vec<u32>> = Vec::new();
-    for hole_geo in &inputs[1..] {
-        if hole_geo.point_count() == 0 && hole_geo.prim_count() == 0 {
-            // Collapsed inset/boolean hole yields an empty geometry -> extrude solid blank plate.
-            continue;
-        }
-        let loops = extract_closed_polyline_loops(hole_geo);
-        if loops.is_empty() {
-            return Err(OpError::InvalidParam {
-                op: "extrude",
-                param: "inputs",
-                reason: "hole input contains no closed polyline curves".to_string(),
-            });
-        }
-        for loop_pts in loops {
-            let mut ring = Vec::with_capacity(loop_pts.len());
-            for p in loop_pts {
+    for hole_set in &extra_hole_sets {
+        for loop_pts in hole_set {
+            for &p in loop_pts {
                 let signed_d = (p - plane_origin).dot(plane_n);
                 if signed_d.abs() > plane_tol {
                     return Err(OpError::InvalidParam {
@@ -1565,20 +1713,163 @@ pub fn eval_extrude_with_holes(
                         ),
                     });
                 }
-                let projected = p - plane_n * signed_d;
-                ring.push(positions.len() as u32);
-                positions.push(projected);
             }
-            hole_rings.push(ring);
         }
     }
 
-    let tris = crate::loft_thicken::triangulate_planar_loop_with_holes_3d(
-        &positions,
-        &outer_ring,
-        &hole_rings,
-        plane_n,
-    )?;
+    // Check whether any extra hole set itself contains nested loops (e.g. `offset_curve` of a
+    // perforated face), which requires exact 2D boolean subtraction via Clipper2.
+    let (u_ax, _, v_ax) = crate::geometry_driven::canonical_plane_basis(plane_n);
+    let has_nested_holes = extra_hole_sets.iter().any(|hset| {
+        if hset.len() <= 1 {
+            return false;
+        }
+        let p2s: Vec<Vec<manifold_rust::linalg::Vec2>> = hset
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .map(|&p| {
+                        let d = p - plane_origin;
+                        manifold_rust::linalg::Vec2::new(d.dot(u_ax) as f64, d.dot(v_ax) as f64)
+                    })
+                    .collect()
+            })
+            .collect();
+        crate::geometry_driven::classify_loop_holes_2d(&p2s)
+            .into_iter()
+            .any(|is_h| is_h)
+    });
+
+    let (positions, tris) = if outer_loops.len() == 1 && !has_nested_holes {
+        // Fast bit-exact path for single outer loop + simple disjoint hole loops.
+        let mut positions: Vec<Vec3> = Vec::new();
+        let mut outer_ring: Vec<u32> = Vec::with_capacity(outer_loops[0].len());
+        for &p in &outer_loops[0] {
+            outer_ring.push(positions.len() as u32);
+            positions.push(p);
+        }
+        if n_raw.dot(pref) < 0.0 {
+            outer_ring.reverse();
+        }
+        let mut hole_rings: Vec<Vec<u32>> = Vec::new();
+        for hole_set in &extra_hole_sets {
+            for loop_pts in hole_set {
+                let mut ring = Vec::with_capacity(loop_pts.len());
+                for &p in loop_pts {
+                    let signed_d = (p - plane_origin).dot(plane_n);
+                    let projected = p - plane_n * signed_d;
+                    ring.push(positions.len() as u32);
+                    positions.push(projected);
+                }
+                hole_rings.push(ring);
+            }
+        }
+        let tris = crate::loft_thicken::triangulate_planar_loop_with_holes_3d(
+            &positions,
+            &outer_ring,
+            &hole_rings,
+            plane_n,
+        )?;
+        (positions, tris)
+    } else {
+        // Multi-loop / perforated-face path: evaluate exact 2D boolean difference
+        // `(inputs[0] \ union(inputs[1..]))` via pure-Rust Clipper2, then triangulate every
+        // resulting outer loop together with its immediate enclosed hole loops.
+        let mut cs_result =
+            crate::geometry_driven::loops_to_cross_section(&outer_loops, plane_origin, u_ax, v_ax);
+        for hole_set in &extra_hole_sets {
+            let cs_hole =
+                crate::geometry_driven::loops_to_cross_section(hole_set, plane_origin, u_ax, v_ax);
+            cs_result = cs_result.difference(&cs_hole);
+        }
+        let result_polys: Vec<Vec<manifold_rust::linalg::Vec2>> = cs_result
+            .to_polygons()
+            .into_iter()
+            .filter(|p| p.len() >= 3 && crate::geometry_driven::signed_area_2d(p).abs() > 1e-10)
+            .collect();
+        if result_polys.is_empty() {
+            return Err(OpError::InvalidParam {
+                op: "extrude",
+                param: "inputs",
+                reason: "perforated profile collapsed to empty area after subtracting hole curves"
+                    .to_string(),
+            });
+        }
+        let abs_areas: Vec<f64> = result_polys
+            .iter()
+            .map(|p| crate::geometry_driven::signed_area_2d(p).abs())
+            .collect();
+        let mut depths = vec![0usize; result_polys.len()];
+        for i in 0..result_polys.len() {
+            let sample = result_polys[i][0];
+            let mut d = 0usize;
+            for j in 0..result_polys.len() {
+                if i == j || abs_areas[j] <= abs_areas[i] + 1e-12 {
+                    continue;
+                }
+                if crate::geometry_driven::point_in_poly_2d(sample, &result_polys[j]) {
+                    d += 1;
+                }
+            }
+            depths[i] = d;
+        }
+        let mut child_holes: Vec<Vec<usize>> = vec![Vec::new(); result_polys.len()];
+        for i in 0..result_polys.len() {
+            if depths[i] % 2 == 1 {
+                let sample = result_polys[i][0];
+                let mut best_parent: Option<(usize, f64)> = None;
+                for j in 0..result_polys.len() {
+                    if depths[j] + 1 == depths[i]
+                        && abs_areas[j] > abs_areas[i] + 1e-12
+                        && crate::geometry_driven::point_in_poly_2d(sample, &result_polys[j])
+                        && best_parent.is_none_or(|(_, ba)| abs_areas[j] < ba)
+                    {
+                        best_parent = Some((j, abs_areas[j]));
+                    }
+                }
+                if let Some((p_idx, _)) = best_parent {
+                    child_holes[p_idx].push(i);
+                }
+            }
+        }
+
+        let mut positions: Vec<Vec3> = Vec::new();
+        let mut rings_3d: Vec<Vec<u32>> = Vec::with_capacity(result_polys.len());
+        for poly in &result_polys {
+            let mut ring = Vec::with_capacity(poly.len());
+            for pt in poly {
+                let p3 = plane_origin + u_ax * (pt.x as f32) + v_ax * (pt.y as f32);
+                ring.push(positions.len() as u32);
+                positions.push(p3);
+            }
+            rings_3d.push(ring);
+        }
+
+        let mut all_tris: Vec<[u32; 3]> = Vec::new();
+        for i in 0..result_polys.len() {
+            if !depths[i].is_multiple_of(2) {
+                continue;
+            }
+            let mut outer_ring = rings_3d[i].clone();
+            let rn = crate::normals::polygon_newell_twice_area_vec(&positions, &outer_ring)
+                .normalize_or_zero();
+            if rn != Vec3::ZERO && rn.dot(plane_n) < 0.0 {
+                outer_ring.reverse();
+            }
+            let hole_rings: Vec<Vec<u32>> = child_holes[i]
+                .iter()
+                .map(|&hi| rings_3d[hi].clone())
+                .collect();
+            let sub_tris = crate::loft_thicken::triangulate_planar_loop_with_holes_3d(
+                &positions,
+                &outer_ring,
+                &hole_rings,
+                plane_n,
+            )?;
+            all_tris.extend(sub_tris);
+        }
+        (positions, all_tris)
+    };
     if tris.is_empty() {
         return Err(OpError::InvalidParam {
             op: "extrude",
