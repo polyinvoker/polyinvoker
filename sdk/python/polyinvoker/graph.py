@@ -139,6 +139,21 @@ def assert_group_distance(
     return f"group_distance({ga}, {gb}) {op} {value}"
 
 
+def assert_group_count(
+    group_name: str,
+    op: str = ">",
+    value: int = 0,
+) -> str:
+    """Assertion checking the number of selected elements in a named geometry group (0 if absent)."""
+    g = json.dumps(str(group_name))
+    return f"group_count({g}) {op} {int(value)}"
+
+
+def assert_no_skipped_assembly_checks() -> str:
+    """Assertion verifying floating & intersection assembly checks actually ran (never skipped)."""
+    return "assembly_checks_skipped == false"
+
+
 def default_solid_assertions() -> list[str]:
     return [
         assert_no_nan(),
@@ -214,6 +229,7 @@ class Inspection:
     ground_tolerance: float | None = None
     min_triangle_area: float | None = None
     detect_intersections: bool = False
+    allow_intersect_pairs: list[tuple[str, str]] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -228,6 +244,10 @@ class Inspection:
             out["min_triangle_area"] = self.min_triangle_area
         if self.detect_intersections:
             out["detect_intersections"] = True
+        if self.allow_intersect_pairs:
+            out["allow_intersect_pairs"] = [
+                [str(a), str(b)] for a, b in self.allow_intersect_pairs
+            ]
         return out
 
 
@@ -401,6 +421,28 @@ class NodeRef:
             domain=domain,
             attr_name="allow_intersect",
             value=bool(value),
+            group=group,
+            name=name,
+        )
+
+    def allow_intersect_with(
+        self,
+        targets: str | Sequence[str],
+        *,
+        domain: str = "primitive",
+        group: str | None = None,
+        name: str | None = None,
+    ) -> "NodeRef":
+        """Marks geometry with a scoped `@allow_intersect_with` waiver targeting specific partner groups/materials."""
+        target_str = (
+            targets
+            if isinstance(targets, str)
+            else ",".join(str(t).strip() for t in targets if str(t).strip())
+        )
+        return self.attrib_create(
+            domain=domain,
+            attr_name="allow_intersect_with",
+            value=target_str,
             group=group,
             name=name,
         )
@@ -599,9 +641,12 @@ class NodeRef:
         piece_attrib: str | None = None,
         group: str | None = None,
         align_to_local_frame: bool | None = None,
+        frame_alignment: str | None = None,
         keep_unselected: bool | None = None,
         max_pieces: int | None = None,
         tag_piece_index: bool | None = None,
+        on_error: str | None = None,
+        on_empty: str | None = None,
         args: Mapping[str, Any] | None = None,
         name: str | None = None,
         external: bool = False,
@@ -614,9 +659,12 @@ class NodeRef:
             piece_attrib=piece_attrib,
             group=group,
             align_to_local_frame=align_to_local_frame,
+            frame_alignment=frame_alignment,
             keep_unselected=keep_unselected,
             max_pieces=max_pieces,
             tag_piece_index=tag_piece_index,
+            on_error=on_error,
+            on_empty=on_empty,
             args=args,
             name=name,
             external=external,
@@ -1601,9 +1649,12 @@ class _GraphBuilder:
         piece_attrib: str | None = None,
         group: str | None = None,
         align_to_local_frame: bool | None = None,
+        frame_alignment: str | None = None,
         keep_unselected: bool | None = None,
         max_pieces: int | None = None,
         tag_piece_index: bool | None = None,
+        on_error: str | None = None,
+        on_empty: str | None = None,
         args: Mapping[str, Any] | None = None,
         name: str | None = None,
         external: bool = False,
@@ -1640,9 +1691,12 @@ class _GraphBuilder:
             piece_attrib=piece_attrib,
             group=group,
             align_to_local_frame=align_to_local_frame,
+            frame_alignment=frame_alignment,
             keep_unselected=keep_unselected,
             max_pieces=max_pieces,
             tag_piece_index=tag_piece_index,
+            on_error=on_error,
+            on_empty=on_empty,
             args=dict(args) if args else None,
             **extra_kw,
         )

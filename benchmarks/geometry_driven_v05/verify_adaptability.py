@@ -342,6 +342,7 @@ op = "segment_regions"
 inputs = ["hull_grp"]
 mode = "planar"
 angle_threshold_deg = 8.0
+max_plane_distance = 0.0005
 min_area = 0.08
 
 [nodes.usable_facets]
@@ -349,7 +350,7 @@ op = "group_by_expr"
 inputs = ["hull_regions"]
 domain = "primitive"
 group_name = "usable_panels"
-expr = "@N.y > -0.20 && @N.y < 0.72 && @region_area >= 0.16 && @region_u_len >= 0.36 && @region_v_len >= 0.36"
+expr = "@N.y > -0.20 && @N.y < 0.72 && @region_planarity >= 0.99 && @region_area >= 0.16 && @region_u_len >= 0.36 && @region_v_len >= 0.36"
 
 [nodes.mounted_vents]
 op = "for_each"
@@ -380,6 +381,8 @@ assertions = [
   "degenerate_faces == 0",
   "floating_components == 0",
   "intersecting_pairs == 0",
+  "assembly_checks_skipped == false",
+  "group_count(\\"vent_bezel\\") > 0",
   "group_contacts(\\"vent_bezel\\", \\"hull_body\\") == true",
   "group_contacts(\\"vent_louvers\\", \\"vent_bezel\\") == true",
   "group_contacts(\\"vent_bolts\\", \\"vent_bezel\\") == true",
@@ -895,7 +898,7 @@ def main() -> int:
         )
 
         # ------------------------------------------------------------------
-        # Stage 4: 3 Unseen External Binary `.glb` Hulls
+        # Stage 4: 4 Unseen External Binary `.glb` Hulls
         # ------------------------------------------------------------------
         s4_cases: list[dict[str, Any]] = []
         for glb_path in required_glbs:

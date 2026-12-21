@@ -140,12 +140,12 @@ op = "extrude"
 inputs = ["ribs_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.002, (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - 0.0022) * 0.42))"
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.42)"
 
 [nodes.ribs_placed]
 op = "transform"
 inputs = ["ribs_ext"]
-translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + 0.001)", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + frame_depth * 0.03)", 0.0]
 
 [nodes.ribs_grp]
 op = "group_by_expr"
@@ -201,12 +201,12 @@ op = "extrude"
 inputs = ["louvers_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.0025, (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - 0.0022) * 0.58))"
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.54)"
 
 [nodes.louvers_placed]
 op = "transform"
 inputs = ["louvers_ext"]
-translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + 0.00108 + max(0.002, (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - 0.0022) * 0.42))", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + frame_depth * 0.036 + (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.42)", 0.0]
 
 [nodes.louvers_grp]
 op = "group_by_expr"
@@ -246,7 +246,7 @@ segment_length = "$bolt_pitch"
 [nodes.bolt_pts_top]
 op = "transform"
 inputs = ["bolt_pts"]
-translate = [0.0, "$eval(frame_depth + 0.00008)", 0.0]
+translate = [0.0, "$eval(frame_depth + min(0.00008, frame_depth * 0.003))", 0.0]
 
 [nodes.bolt_frames]
 op = "orient_frame"
@@ -256,10 +256,10 @@ use_parallel_transport = false
 
 [nodes.bolt_proto]
 op = "cylinder"
-radius = "$eval(min(bolt_radius, max(0.0025, (frame_width - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25))) * 0.44)))"
-height = 0.006
+radius = "$eval(min(bolt_radius, (frame_width - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25))) * 0.40))"
+height = "$eval(min(0.006, frame_depth * 0.26))"
 segments = 6
-center = [0.0, 0.003, 0.0]
+center = [0.0, "$eval(min(0.006, frame_depth * 0.26) * 0.5)", 0.0]
 
 [nodes.bolts_placed]
 op = "copy_to_points"

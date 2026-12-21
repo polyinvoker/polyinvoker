@@ -9,21 +9,21 @@
 
 | Stage | Description | Pass Rate | Key Anti-Cheat & Performance Metrics |
 | --- | --- | :---: | --- |
-| **Stage 1** | Standard rectangular panel (`0.60m × 0.40m`) | 100% (1/1) | Overhang `0.0 mm`, `2.38 ms` |
+| **Stage 1** | Standard rectangular panel (`0.60m × 0.40m`) | 100% (1/1) | Overhang `0.0 mm`, `2.66 ms` |
 | **Stage 2** | Extreme parameter sweeps (`+80% W / -30% H`, `4:1`, `1:2.5`) | 100.0% (6/6) | Adaptive louver/rib/bolt scaling verified: `True` |
 | **Stage 3** | Topology mutations + off-origin + 3.2m large + narrow blanking | 100.0% (8/8) | **0.0% core rewrite**, max dense overhang `0.0005 mm` |
 | **Stage 4** | 4 unseen external `.glb` hulls (incl. off-origin rotated concave L-bunker) | 100.0% (4/4) | Max bezel base gap `0.0012 mm` (`<= 0.5 mm`), max overhang `0.0 mm` |
-| **Stage 5** | 100-variant batch (persistent MCP, cold per-variant DAG) | 100.0% (100/100) | Mean `4.89 ms`, P95 `8.16 ms`, 100/100 checked overhang `0.0005 mm` |
-| **Stage 5b** | Genuine Warm-DAG cache reuse (fixed L-notch + downstream edits) | 100.0% (10/10 exact hits) | Cold `3.74 ms` → partial upstream hit `2.33 ms` → exact cache hit `0.93 ms` |
+| **Stage 5** | 100-variant batch (persistent MCP, cold per-variant DAG) | 100.0% (100/100) | Mean `4.5 ms`, P95 `5.9 ms`, 100/100 checked overhang `0.0005 mm` |
+| **Stage 5b** | Genuine Warm-DAG cache reuse (fixed L-notch + downstream edits) | 100.0% (10/10 exact hits) | Cold `4.02 ms` → partial upstream hit `2.32 ms` → exact cache hit `0.95 ms` |
 
 ## Stage 4 External `.glb` Hull Audit
 
 | Hull Fixture | Mounted Panels | Unmatched | Floating | Intersections | Max Bezel Base Gap (mm) | Max Planar Overhang (mm) | Eval Time (ms) | Status |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `hull_01_beveled_pod` | 4 | 0 | 0 | 0 | 0.0005 | 0.0 | 30.79 | PASS |
-| `hull_02_hex_turret` | 6 | 0 | 0 | 0 | 0.0007 | 0.0 | 38.77 | PASS |
-| `hull_03_nacelle_chassis` | 4 | 0 | 0 | 0 | 0.0003 | 0.0 | 30.01 | PASS |
-| `hull_04_offorigin_l_bunker` | 6 | 0 | 0 | 0 | 0.0012 | 0.0 | 44.88 | PASS |
+| `hull_01_beveled_pod` | 4 | 0 | 0 | 0 | 0.0005 | 0.0 | 29.18 | PASS |
+| `hull_02_hex_turret` | 6 | 0 | 0 | 0 | 0.0007 | 0.0 | 40.88 | PASS |
+| `hull_03_nacelle_chassis` | 4 | 0 | 0 | 0 | 0.0003 | 0.0 | 30.52 | PASS |
+| `hull_04_offorigin_l_bunker` | 6 | 0 | 0 | 0 | 0.0012 | 0.0 | 45.77 | PASS |
 
 ## Stage 5 Batch Breakdown by Input Topology
 

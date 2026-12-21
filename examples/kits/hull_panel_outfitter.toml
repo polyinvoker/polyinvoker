@@ -140,7 +140,7 @@ mode = "boundary"
 op = "offset_curve"
 inputs = ["face_boundary"]
 mode = "offset"
-distance = "$eval(-edge_margin)"
+distance = "$eval(-min(edge_margin, min(piece_u_len, piece_v_len) * 0.09))"
 join_type = "miter"
 miter_limit = 3.0
 plane_normal = [0.0, 1.0, 0.0]
@@ -149,7 +149,7 @@ plane_normal = [0.0, 1.0, 0.0]
 op = "offset_curve"
 inputs = ["outer_contour"]
 mode = "offset"
-distance = "$eval(-frame_width)"
+distance = "$eval(-min(frame_width, min(piece_u_len, piece_v_len) * 0.075))"
 join_type = "miter"
 miter_limit = 3.0
 plane_normal = [0.0, 1.0, 0.0]
@@ -159,7 +159,7 @@ op = "extrude"
 inputs = ["outer_contour", "inner_aperture"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$frame_depth"
+distance = "$eval(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065))"
 
 [subgraphs.region_vent_panel.nodes.bezel_caps_grp]
 op = "group_by_expr"
@@ -172,7 +172,7 @@ expr = "abs(@N.y) > 0.5"
 op = "bevel"
 inputs = ["bezel_caps_grp"]
 group = "bezel_caps"
-width = "$bevel_width"
+width = "$eval(min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)))"
 segments = 1
 angle_threshold_deg = 35.0
 
@@ -196,29 +196,29 @@ inputs = ["bezel_mat"]
 domain = "point"
 expr = "@Cd = vec4(0.14, 0.16, 0.19, 1.0);"
 
-# Stiffening ribs clipped cleanly to inner_aperture
+# Stiffening ribs clipped cleanly to inner_aperture (scale-proportional to facet span)
 [subgraphs.region_vent_panel.nodes.rib_proto]
 op = "curve"
 mode = "polyline"
 closed = true
 points = [
-  ["$eval(-rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval(-piece_v_len * 0.65 - 0.3)"],
-  ["$eval( rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval(-piece_v_len * 0.65 - 0.3)"],
-  ["$eval( rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval( piece_v_len * 0.65 + 0.3)"],
-  ["$eval(-rib_width * 0.5 - floor(max(1.0, piece_u_len / rib_spacing) * 0.5) * rib_spacing)", 0.0, "$eval( piece_v_len * 0.65 + 0.3)"],
+  ["$eval(-min(rib_width, min(min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38) * 0.12, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.45)) * 0.5 - floor(max(1.0, piece_u_len / min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38)) * 0.5) * min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38))", 0.0, "$eval(-piece_v_len * 0.65 - min(piece_u_len, piece_v_len) * 0.25)"],
+  ["$eval( min(rib_width, min(min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38) * 0.12, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.45)) * 0.5 - floor(max(1.0, piece_u_len / min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38)) * 0.5) * min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38))", 0.0, "$eval(-piece_v_len * 0.65 - min(piece_u_len, piece_v_len) * 0.25)"],
+  ["$eval( min(rib_width, min(min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38) * 0.12, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.45)) * 0.5 - floor(max(1.0, piece_u_len / min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38)) * 0.5) * min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38))", 0.0, "$eval( piece_v_len * 0.65 + min(piece_u_len, piece_v_len) * 0.25)"],
+  ["$eval(-min(rib_width, min(min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38) * 0.12, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.45)) * 0.5 - floor(max(1.0, piece_u_len / min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38)) * 0.5) * min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38))", 0.0, "$eval( piece_v_len * 0.65 + min(piece_u_len, piece_v_len) * 0.25)"],
 ]
 
 [subgraphs.region_vent_panel.nodes.rib_strips]
 op = "array"
 inputs = ["rib_proto"]
-count = "$eval(min(13, int(floor(max(1.0, piece_u_len / rib_spacing) * 0.5)) * 2 + 1))"
-translate = ["$rib_spacing", 0.0, 0.0]
+count = "$eval(min(13, int(floor(max(1.0, piece_u_len / min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38)) * 0.5)) * 2 + 1))"
+translate = ["$eval(min(rib_spacing, min(piece_u_len, piece_v_len) * 0.38))", 0.0, 0.0]
 
 [subgraphs.region_vent_panel.nodes.ribs_2d]
 op = "offset_curve"
 inputs = ["rib_strips", "inner_aperture"]
 mode = "intersect"
-distance = -0.00008
+distance = "$eval(-min(0.00008, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.004))"
 plane_normal = [0.0, 1.0, 0.0]
 
 [subgraphs.region_vent_panel.nodes.ribs_ext]
@@ -226,12 +226,12 @@ op = "extrude"
 inputs = ["ribs_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.002, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.42))"
+distance = "$eval((min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) - 2.0 * min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)) - min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.07) * 0.42)"
 
 [subgraphs.region_vent_panel.nodes.ribs_placed]
 op = "transform"
 inputs = ["ribs_ext"]
-translate = [0.0, "$eval(bevel_width + 0.001)", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)) + min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.03)", 0.0]
 
 [subgraphs.region_vent_panel.nodes.ribs_grp]
 op = "group_by_expr"
@@ -253,29 +253,29 @@ inputs = ["ribs_mat"]
 domain = "point"
 expr = "@Cd = vec4(0.05, 0.06, 0.07, 1.0);"
 
-# Louver slats clipped cleanly to inner_aperture
+# Louver slats clipped cleanly to inner_aperture (scale-proportional to facet span)
 [subgraphs.region_vent_panel.nodes.louver_proto]
 op = "curve"
 mode = "polyline"
 closed = true
 points = [
-  ["$eval(-piece_u_len * 0.65 - 0.3)", 0.0, "$eval(-louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
-  ["$eval( piece_u_len * 0.65 + 0.3)", 0.0, "$eval(-louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
-  ["$eval( piece_u_len * 0.65 + 0.3)", 0.0, "$eval( louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
-  ["$eval(-piece_u_len * 0.65 - 0.3)", 0.0, "$eval( louver_thick * 0.5 - floor(max(1.0, piece_v_len / louver_pitch) * 0.55) * louver_pitch)"],
+  ["$eval(-piece_u_len * 0.65 - min(piece_u_len, piece_v_len) * 0.25)", 0.0, "$eval(-min(louver_thick, min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10) * 0.32) * 0.5 - floor(max(1.0, piece_v_len / min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10)) * 0.55) * min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10))"],
+  ["$eval( piece_u_len * 0.65 + min(piece_u_len, piece_v_len) * 0.25)", 0.0, "$eval(-min(louver_thick, min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10) * 0.32) * 0.5 - floor(max(1.0, piece_v_len / min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10)) * 0.55) * min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10))"],
+  ["$eval( piece_u_len * 0.65 + min(piece_u_len, piece_v_len) * 0.25)", 0.0, "$eval( min(louver_thick, min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10) * 0.32) * 0.5 - floor(max(1.0, piece_v_len / min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10)) * 0.55) * min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10))"],
+  ["$eval(-piece_u_len * 0.65 - min(piece_u_len, piece_v_len) * 0.25)", 0.0, "$eval( min(louver_thick, min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10) * 0.32) * 0.5 - floor(max(1.0, piece_v_len / min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10)) * 0.55) * min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10))"],
 ]
 
 [subgraphs.region_vent_panel.nodes.louver_strips]
 op = "array"
 inputs = ["louver_proto"]
-count = "$eval(min(45, int(floor(max(1.0, piece_v_len / louver_pitch) * 0.55)) * 2 + 1))"
-translate = [0.0, 0.0, "$louver_pitch"]
+count = "$eval(min(45, int(floor(max(1.0, piece_v_len / min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10)) * 0.55)) * 2 + 1))"
+translate = [0.0, 0.0, "$eval(min(louver_pitch, min(piece_u_len, piece_v_len) * 0.10))"]
 
 [subgraphs.region_vent_panel.nodes.louvers_2d]
 op = "offset_curve"
 inputs = ["louver_strips", "inner_aperture"]
 mode = "intersect"
-distance = -0.00008
+distance = "$eval(-min(0.00008, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.004))"
 plane_normal = [0.0, 1.0, 0.0]
 
 [subgraphs.region_vent_panel.nodes.louvers_ext]
@@ -283,12 +283,12 @@ op = "extrude"
 inputs = ["louvers_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.0025, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.58))"
+distance = "$eval((min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) - 2.0 * min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)) - min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.07) * 0.54)"
 
 [subgraphs.region_vent_panel.nodes.louvers_placed]
 op = "transform"
 inputs = ["louvers_ext"]
-translate = [0.0, "$eval(bevel_width + 0.00108 + max(0.002, (frame_depth - 2.0 * bevel_width - 0.0022) * 0.42))", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)) + min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.036 + (min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) - 2.0 * min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18)) - min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.07) * 0.42)", 0.0]
 
 [subgraphs.region_vent_panel.nodes.louvers_grp]
 op = "group_by_expr"
@@ -310,12 +310,12 @@ inputs = ["louvers_mat"]
 domain = "point"
 expr = "@Cd = vec4(0.38, 0.42, 0.46, 1.0);"
 
-# Perimeter mounting bolts seated flush on top of the bezel
+# Perimeter mounting bolts seated flush on top of the bezel (strictly inside flat bezel land)
 [subgraphs.region_vent_panel.nodes.bolt_loop]
 op = "offset_curve"
 inputs = ["outer_contour"]
 mode = "offset"
-distance = "$eval(-frame_width * 0.5)"
+distance = "$eval(-min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.5)"
 join_type = "miter"
 miter_limit = 3.0
 plane_normal = [0.0, 1.0, 0.0]
@@ -323,12 +323,12 @@ plane_normal = [0.0, 1.0, 0.0]
 [subgraphs.region_vent_panel.nodes.bolt_pts]
 op = "resample"
 inputs = ["bolt_loop"]
-segment_length = "$bolt_pitch"
+segment_length = "$eval(min(bolt_pitch, min(piece_u_len, piece_v_len) * 0.24))"
 
 [subgraphs.region_vent_panel.nodes.bolt_pts_top]
 op = "transform"
 inputs = ["bolt_pts"]
-translate = [0.0, "$eval(frame_depth + 0.00008)", 0.0]
+translate = [0.0, "$eval(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) + min(0.00008, min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.003))", 0.0]
 
 [subgraphs.region_vent_panel.nodes.bolt_frames]
 op = "orient_frame"
@@ -338,10 +338,10 @@ use_parallel_transport = false
 
 [subgraphs.region_vent_panel.nodes.bolt_proto]
 op = "cylinder"
-radius = "$bolt_radius"
-height = 0.006
+radius = "$eval(min(bolt_radius, (min(frame_width, min(piece_u_len, piece_v_len) * 0.075) - 2.0 * min(bevel_width, min(min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.16, min(frame_width, min(piece_u_len, piece_v_len) * 0.075) * 0.18))) * 0.38))"
+height = "$eval(min(0.006, min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.26))"
 segments = 6
-center = [0.0, 0.003, 0.0]
+center = [0.0, "$eval(min(0.006, min(frame_depth, min(piece_u_len, piece_v_len) * 0.065) * 0.26) * 0.5)", 0.0]
 
 [subgraphs.region_vent_panel.nodes.bolts_placed]
 op = "copy_to_points"
@@ -408,7 +408,10 @@ expr = "@N.y > 0.9"
 op = "extrude"
 inputs = ["hull_cap_grp"]
 group = "hull_top"
-steps = [[0.10, 0.08], [0.06, 0.03]]
+steps = [
+  ["$eval(hull_radius * 0.105)", "$eval(hull_height * 0.098)"],
+  ["$eval(hull_radius * 0.063)", "$eval(hull_height * 0.036)"],
+]
 
 [nodes.hull_body_grp]
 op = "group_by_expr"
@@ -438,14 +441,15 @@ op = "segment_regions"
 inputs = ["hull_cd"]
 mode = "planar"
 angle_threshold_deg = 8.0
-min_area = 0.08
+max_plane_distance = "$eval(max(0.00005, min(hull_radius, hull_height) * 0.0006))"
+min_area = "$eval(hull_radius * hull_height * 0.08)"
 
 [nodes.usable_facets]
 op = "group_by_expr"
 inputs = ["hull_regions"]
 domain = "primitive"
 group_name = "usable_panels"
-expr = "@N.y > -0.2 && @N.y < 0.72 && @region_area >= 0.16 && @region_u_len >= 0.35 && @region_v_len >= 0.35"
+expr = "@N.y > -0.2 && @N.y < 0.72 && @region_planarity >= 0.99 && @region_area >= ${hull_radius} * ${hull_height} * 0.20 && @region_u_len >= min(${hull_radius}, ${hull_height}) * 0.38 && @region_v_len >= min(${hull_radius}, ${hull_height}) * 0.38"
 
 [nodes.mounted_vents]
 op = "for_each"
@@ -485,6 +489,10 @@ assertions = [
   "degenerate_faces == 0",
   "floating_components == 0",
   "intersecting_pairs == 0",
+  "assembly_checks_skipped == false",
+  "group_count(\"vent_bezel\") > 0",
+  "group_count(\"vent_louvers\") > 0",
+  "group_count(\"vent_bolts\") > 0",
   "group_contacts(\"vent_bezel\", \"hull_body\") == true",
   "group_contacts(\"vent_louvers\", \"vent_bezel\") == true",
   "group_contacts(\"vent_bolts\", \"vent_bezel\") == true",

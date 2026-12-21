@@ -179,7 +179,7 @@ expr = "abs(@N.y) > 0.5"
 op = "bevel"
 inputs = ["bezel_caps_grp"]
 group = "bezel_caps"
-width = "$bevel_width"
+width = "$eval(min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)))"
 segments = 1
 angle_threshold_deg = 35.0
 
@@ -233,12 +233,12 @@ op = "extrude"
 inputs = ["ribs_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.002, (frame_depth - 2.0 * bevel_width - 0.002) * 0.42))"
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)) - frame_depth * 0.07) * 0.42)"
 
 [subgraphs.vent_panel_from_curve.nodes.ribs_placed]
 op = "transform"
 inputs = ["ribs_ext"]
-translate = [0.0, "$eval(bevel_width + 0.001)", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)) + frame_depth * 0.03)", 0.0]
 
 [subgraphs.vent_panel_from_curve.nodes.ribs_grp]
 op = "group_by_expr"
@@ -290,12 +290,12 @@ op = "extrude"
 inputs = ["louvers_2d"]
 mode = "direction"
 direction = [0.0, 1.0, 0.0]
-distance = "$eval(max(0.0025, (frame_depth - 2.0 * bevel_width - 0.002) * 0.58))"
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)) - frame_depth * 0.07) * 0.54)"
 
 [subgraphs.vent_panel_from_curve.nodes.louvers_placed]
 op = "transform"
 inputs = ["louvers_ext"]
-translate = [0.0, "$eval(bevel_width + 0.001 + max(0.002, (frame_depth - 2.0 * bevel_width - 0.002) * 0.42))", 0.0]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)) + frame_depth * 0.036 + (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22)) - frame_depth * 0.07) * 0.42)", 0.0]
 
 [subgraphs.vent_panel_from_curve.nodes.louvers_grp]
 op = "group_by_expr"
@@ -345,10 +345,10 @@ use_parallel_transport = false
 
 [subgraphs.vent_panel_from_curve.nodes.bolt_proto]
 op = "cylinder"
-radius = "$eval(min(bolt_radius, max(0.0025, (frame_width - 2.0 * bevel_width) * 0.44)))"
-height = 0.006
+radius = "$eval(min(bolt_radius, (frame_width - 2.0 * min(bevel_width, min(frame_depth * 0.20, frame_width * 0.22))) * 0.40))"
+height = "$eval(min(0.006, frame_depth * 0.26))"
 segments = 6
-center = [0.0, 0.003, 0.0]
+center = [0.0, "$eval(min(0.006, frame_depth * 0.26) * 0.5)", 0.0]
 
 [subgraphs.vent_panel_from_curve.nodes.bolts_placed]
 op = "copy_to_points"
@@ -431,6 +431,8 @@ assertions = [
   "degenerate_faces == 0",
   "floating_components == 0",
   "intersecting_pairs == 0",
+  "assembly_checks_skipped == false",
+  "group_count(\"vent_bezel\") > 0",
   "group_contacts(\"vent_louvers\", \"vent_bezel\") == true",
   "group_contacts(\"vent_bolts\", \"vent_bezel\") == true",
   "group_contacts(\"vent_ribs\", \"vent_bezel\") == true",

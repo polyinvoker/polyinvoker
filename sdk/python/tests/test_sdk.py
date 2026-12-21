@@ -849,6 +849,75 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
             rep_sub = self.polyi.eval(sub_caller)
             self.assertTrue(rep_sub["topology_health"]["is_watertight"])
 
+    def test_v05_external_review_scoped_waivers_planarity_and_for_each_policies(self) -> None:
+        from polyinvoker import assert_group_count, assert_no_skipped_assembly_checks
+
+        with tempfile.TemporaryDirectory(prefix="polyi_v05_ext_") as tmp:
+            tmp_dir = Path(tmp)
+            g = Graph(
+                inspection=Inspection(
+                    profile="mechanical",
+                    detect_intersections=True,
+                    allow_intersect_pairs=[("posts", "stringers")],
+                )
+            )
+            stringer = g.box(size=[0.2, 0.3, 1.0], center=[0.1, 0.15, 0.5], name="stringer").group_by_expr(
+                group_name="stringers", domain="primitive", expr="1", name="stringer_g"
+            )
+            post = g.box(size=[0.1, 0.85, 0.1], center=[0.1, 0.575, 0.45], name="post").group_by_expr(
+                group_name="posts", domain="primitive", expr="1", name="post_g"
+            )
+            rail = g.box(size=[0.08, 0.08, 1.0], center=[0.1, 0.96, 0.5], name="rail").group_by_expr(
+                group_name="rails", domain="primitive", expr="1", name="rail_g"
+            )
+            post_scoped = post.allow_intersect_with(["rails"], name="post_scoped")
+            asm = g.merge(stringer, post_scoped, rail, name="asm")
+            g.set_output(
+                asm,
+                assertions=[
+                    "is_watertight == true",
+                    "floating_components == 0",
+                    "intersecting_pairs == 0",
+                    "waived_intersecting_pairs == 2",
+                    assert_group_count("posts", "==", 6),
+                    assert_no_skipped_assembly_checks(),
+                ],
+            )
+            p = tmp_dir / "scoped.toml"
+            g.save(p)
+            rep = self.polyi.eval(p)
+            self.assertTrue(rep["assertions_passed"], rep.get("assertion_results"))
+            self.assertEqual(rep["topology_health"]["waived_intersecting_pairs"], 2)
+            self.assertEqual(rep["topology_health"]["intersecting_pairs"], 0)
+
+            # Verify new `for_each` parameters (`frame_alignment`, `on_error`, `on_empty`) compile & run cleanly
+            sg = Subgraph("pass_thru", input_ports=["piece"])
+            sg.set_output(sg.transform(sg.input("piece"), translate=[0.0, 0.0, 0.0], name="noop"))
+            g2 = Graph()
+            b = g2.box(size=[0.6, 1.4, 0.6], center=[0.0, 0.7, 0.0], name="tall_box")
+            regs = g2.segment_regions(
+                b,
+                mode="planar",
+                angle_threshold_deg=8.0,
+                max_plane_distance=0.0005,
+                frame_alignment="world_up",
+                name="regs",
+            )
+            fe = regs.for_each(
+                sg,
+                piece_attrib="region_id",
+                align_to_local_frame=True,
+                frame_alignment="world_up",
+                on_error="skip",
+                on_empty="error",
+                name="fe",
+            )
+            g2.set_output(fe, assertions=["detail.for_each_piece_count == 6", "detail.for_each_skipped_count == 0"])
+            p2 = tmp_dir / "fe_policies.toml"
+            g2.save(p2)
+            rep2 = self.polyi.eval(p2)
+            self.assertTrue(rep2["assertions_passed"], rep2.get("assertion_results"))
+
 
 if __name__ == "__main__":
     unittest.main()
