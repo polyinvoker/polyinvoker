@@ -245,11 +245,11 @@ impl DagEngine {
             && (guard.report_entries.len() >= MAX_REPORT_CACHE_ENTRIES
                 || guard.report_bytes.saturating_add(estimated_bytes) > MAX_REPORT_CACHE_BYTES)
         {
-            let Some(&oldest_key) = guard
+            let Some(oldest_key) = guard
                 .report_entries
                 .iter()
                 .min_by_key(|(_, e)| e.last_used_seq)
-                .map(|(k, _)| k)
+                .map(|(k, _)| k.clone())
             else {
                 break;
             };

@@ -12,7 +12,9 @@ use glam::{Vec2, Vec3};
 use parry3d::math::Vector as PVec;
 use parry3d::query::{PointQuery, Ray, RayCast};
 use parry3d::shape::TriMesh;
-use polyinvoker_geo::{Aabb, AttributeDomain, AttributeType, ContentHash, Geometry, PrimKind};
+use polyinvoker_geo::{
+    Aabb, AttributeColumn, AttributeDomain, AttributeType, ContentHash, Geometry, PrimKind,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -151,7 +153,9 @@ pub fn effective_options_for_assertions(
                 "floating_components"
                 | "topology_health.floating_components"
                 | "waived_floating_components"
-                | "topology_health.waived_floating_components" => {
+                | "topology_health.waived_floating_components"
+                | "assembly_checks_skipped"
+                | "topology_health.assembly_checks_skipped" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
                 }
                 "intersecting_pairs"
@@ -159,7 +163,9 @@ pub fn effective_options_for_assertions(
                 | "waived_intersecting_pairs"
                 | "topology_health.waived_intersecting_pairs"
                 | "intersections_truncated"
-                | "topology_health.intersections_truncated" => {
+                | "topology_health.intersections_truncated"
+                | "waived_intersections_truncated"
+                | "topology_health.waived_intersections_truncated" => {
                     effective.level = effective.level.at_least(InspectionLevel::Standard);
                     effective.detect_intersections = true;
                 }
@@ -168,7 +174,8 @@ pub fn effective_options_for_assertions(
                 }
                 m if m.starts_with("attrib.")
                     || m.starts_with("attribute.")
-                    || m.starts_with("attribute_stats.") =>
+                    || m.starts_with("attribute_stats.")
+                    || m.starts_with("detail.") =>
                 {
                     effective.level = effective.level.at_least(InspectionLevel::Full);
                 }
@@ -215,6 +222,11 @@ pub struct InspectionOptions {
     /// Enable BVH inter-component mesh intersection detection (`intersecting_pairs`).
     #[serde(default)]
     pub detect_intersections: bool,
+    /// Optional surgical pairwise intersection waivers: each `[tag_a, tag_b]` waives intersections
+    /// ONLY between components matching `tag_a` (group/material/part tag) and components matching `tag_b`,
+    /// preserving full intersection checks against every other component in the assembly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_intersect_pairs: Vec<[String; 2]>,
 }
 
 /// Effective resolved inspection thresholds recorded inside [`GeoReport::inspection`].
@@ -230,7 +242,7 @@ pub struct ResolvedInspectionOptions {
 }
 
 /// Hashable canonical key for caching [`GeoReport`] values per `(ContentHash, InspectionOptions)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct InspectionCacheKey {
     profile: InspectionProfile,
     level: InspectionLevel,
@@ -238,6 +250,7 @@ pub struct InspectionCacheKey {
     ground_tolerance: Option<u32>,
     min_triangle_area: Option<u32>,
     detect_intersections: bool,
+    allow_intersect_pairs: Vec<(String, String)>,
 }
 
 fn canon_f32_bits(v: f32) -> u32 {
@@ -256,6 +269,7 @@ impl InspectionOptions {
             && self.ground_tolerance.is_none()
             && self.min_triangle_area.is_none()
             && !self.detect_intersections
+            && self.allow_intersect_pairs.is_empty()
     }
 
     pub fn validate(&self) -> Result<(), InspectError> {
@@ -280,10 +294,29 @@ impl InspectionOptions {
                 "min_triangle_area must be finite and >= 0 (got {v})"
             )));
         }
+        for pair in &self.allow_intersect_pairs {
+            if pair[0].trim().is_empty() || pair[1].trim().is_empty() {
+                return Err(InspectError::InvalidInspectionOption(
+                    "allow_intersect_pairs entries must contain two non-empty group/tag names"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
     pub fn cache_key(&self) -> InspectionCacheKey {
+        let mut pairs: Vec<(String, String)> = self
+            .allow_intersect_pairs
+            .iter()
+            .map(|[a, b]| {
+                let ta = a.trim().to_string();
+                let tb = b.trim().to_string();
+                if ta <= tb { (ta, tb) } else { (tb, ta) }
+            })
+            .collect();
+        pairs.sort();
+        pairs.dedup();
         InspectionCacheKey {
             profile: self.profile,
             level: self.level,
@@ -291,6 +324,7 @@ impl InspectionOptions {
             ground_tolerance: self.ground_tolerance.map(canon_f32_bits),
             min_triangle_area: self.min_triangle_area.map(canon_f32_bits),
             detect_intersections: self.detect_intersections,
+            allow_intersect_pairs: pairs,
         }
     }
 
@@ -412,6 +446,10 @@ pub struct TopologyHealth {
     pub intersecting_pairs: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub intersections_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waived_intersections_truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub assembly_checks_skipped: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub waived_floating_components: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
@@ -823,11 +861,36 @@ impl SegBvh {
                 indices: Vec::new(),
             };
         }
-        let mut entries: Vec<(usize, Vec3, Vec3, Vec3)> = segs
+        let entries: Vec<(usize, Vec3, Vec3, Vec3)> = segs
             .iter()
             .enumerate()
             .map(|(i, &(a, b))| (i, a.min(b), a.max(b), (a + b) * 0.5))
             .collect();
+        Self::build_from_entries(entries)
+    }
+
+    fn build_from_aabbs<I>(aabbs: I) -> Self
+    where
+        I: IntoIterator<Item = (usize, Aabb)>,
+    {
+        let entries: Vec<(usize, Vec3, Vec3, Vec3)> = aabbs
+            .into_iter()
+            .map(|(id, bb)| {
+                let lo = bb.min_vec();
+                let hi = bb.max_vec();
+                (id, lo, hi, (lo + hi) * 0.5)
+            })
+            .collect();
+        Self::build_from_entries(entries)
+    }
+
+    fn build_from_entries(mut entries: Vec<(usize, Vec3, Vec3, Vec3)>) -> Self {
+        if entries.is_empty() {
+            return Self {
+                nodes: Vec::new(),
+                indices: Vec::new(),
+            };
+        }
         let mut nodes = Vec::with_capacity(entries.len() * 2);
         let mut indices = Vec::with_capacity(entries.len());
         Self::build_rec(&mut entries, &mut nodes, &mut indices, 0);
@@ -905,15 +968,12 @@ impl SegBvh {
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = [0u32; 64];
-        let mut sp = 0usize;
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
         if Self::box_box_dist_sq(q_min, q_max, self.nodes[0].min, self.nodes[0].max) < *best_d2 {
-            stack[sp] = 0;
-            sp += 1;
+            stack.push(0);
         }
-        while sp > 0 {
-            sp -= 1;
-            let node = &self.nodes[stack[sp] as usize];
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
             if Self::box_box_dist_sq(q_min, q_max, node.min, node.max) >= *best_d2 {
                 continue;
             }
@@ -929,23 +989,59 @@ impl SegBvh {
                 let dl = Self::box_box_dist_sq(q_min, q_max, self.nodes[l].min, self.nodes[l].max);
                 let dr = Self::box_box_dist_sq(q_min, q_max, self.nodes[r].min, self.nodes[r].max);
                 if dl <= dr {
-                    if dr < *best_d2 && sp < stack.len() {
-                        stack[sp] = node.right;
-                        sp += 1;
+                    if dr < *best_d2 {
+                        stack.push(node.right);
                     }
-                    if dl < *best_d2 && sp < stack.len() {
-                        stack[sp] = node.left;
-                        sp += 1;
+                    if dl < *best_d2 {
+                        stack.push(node.left);
                     }
                 } else {
-                    if dl < *best_d2 && sp < stack.len() {
-                        stack[sp] = node.left;
-                        sp += 1;
+                    if dl < *best_d2 {
+                        stack.push(node.left);
                     }
-                    if dr < *best_d2 && sp < stack.len() {
-                        stack[sp] = node.right;
-                        sp += 1;
+                    if dr < *best_d2 {
+                        stack.push(node.right);
                     }
+                }
+            }
+        }
+    }
+
+    fn query_overlap<F>(&self, q_min: Vec3, q_max: Vec3, mut visit: F)
+    where
+        F: FnMut(usize),
+    {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let overlaps = |a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3| -> bool {
+            a_min.x <= b_max.x
+                && a_max.x >= b_min.x
+                && a_min.y <= b_max.y
+                && a_max.y >= b_min.y
+                && a_min.z <= b_max.z
+                && a_max.z >= b_min.z
+        };
+        let mut stack: Vec<u32> = Vec::with_capacity(64);
+        if overlaps(q_min, q_max, self.nodes[0].min, self.nodes[0].max) {
+            stack.push(0);
+        }
+        while let Some(ni) = stack.pop() {
+            let node = &self.nodes[ni as usize];
+            if node.count > 0 {
+                let start = node.left as usize;
+                let end = start + node.count as usize;
+                for &id in &self.indices[start..end] {
+                    visit(id);
+                }
+            } else {
+                let l = node.left as usize;
+                let r = node.right as usize;
+                if overlaps(q_min, q_max, self.nodes[r].min, self.nodes[r].max) {
+                    stack.push(node.right);
+                }
+                if overlaps(q_min, q_max, self.nodes[l].min, self.nodes[l].max) {
+                    stack.push(node.left);
                 }
             }
         }
@@ -1306,12 +1402,56 @@ fn aabb_contains(outer: &Aabb, inner: &Aabb, eps: f32) -> bool {
         && imax.z <= omax.z + eps
 }
 
+struct ScopedIntersectionWaivers<'a> {
+    global_allow: &'a [bool],
+    allow_with: &'a [HashSet<String>],
+    comp_tags: &'a [HashSet<String>],
+    allow_pairs: &'a [[String; 2]],
+}
+
+impl ScopedIntersectionWaivers<'_> {
+    #[inline]
+    fn is_pair_waived(&self, i: usize, j: usize) -> bool {
+        if self.global_allow[i] || self.global_allow[j] {
+            return true;
+        }
+        if !self.allow_with[i].is_empty()
+            && self.allow_with[i]
+                .iter()
+                .any(|t| self.comp_tags[j].contains(t))
+        {
+            return true;
+        }
+        if !self.allow_with[j].is_empty()
+            && self.allow_with[j]
+                .iter()
+                .any(|t| self.comp_tags[i].contains(t))
+        {
+            return true;
+        }
+        if !self.allow_pairs.is_empty() {
+            for [a, b] in self.allow_pairs {
+                let ta = a.trim();
+                let tb = b.trim();
+                if (self.comp_tags[i].contains(ta) && self.comp_tags[j].contains(tb))
+                    || (self.comp_tags[i].contains(tb) && self.comp_tags[j].contains(ta))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 fn detect_component_intersections(
     comps: &[CompGeometry],
-    comp_allow_intersect: &[bool],
+    comp_bvh: &SegBvh,
+    waivers: &ScopedIntersectionWaivers<'_>,
     resolved: ResolvedInspectionOptions,
-) -> (Vec<IntersectingPairReport>, bool, usize) {
+) -> (Vec<IntersectingPairReport>, bool, usize, bool) {
     const MAX_INTERSECTING_PAIRS: usize = 64;
+    const MAX_WAIVED_PAIRS: usize = 4096;
     const MAX_HITS_PER_EDGE: usize = 16;
     let ov_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
     let surface_eps = (resolved.contact_tolerance * 0.02).clamp(1e-7, 1e-5);
@@ -1320,7 +1460,9 @@ fn detect_component_intersections(
 
     let mut pairs = Vec::new();
     let mut waived_count = 0usize;
+    let mut waived_truncated = false;
     let n = comps.len();
+    let mut candidates: Vec<usize> = Vec::new();
     for i in 0..n {
         let Some(tm_i) = &comps[i].trimesh else {
             continue;
@@ -1328,7 +1470,16 @@ fn detect_component_intersections(
         let diag_i = (comps[i].aabb.max_vec() - comps[i].aabb.min_vec())
             .length()
             .max(1e-5);
-        for j in (i + 1)..n {
+        candidates.clear();
+        let qi_min = comps[i].aabb.min_vec();
+        let qi_max = comps[i].aabb.max_vec();
+        comp_bvh.query_overlap(qi_min, qi_max, |j| {
+            if j > i {
+                candidates.push(j);
+            }
+        });
+        candidates.sort_unstable();
+        for &j in &candidates {
             let Some(tm_j) = &comps[j].trimesh else {
                 continue;
             };
@@ -1344,8 +1495,9 @@ fn detect_component_intersections(
             }
             let ov_aabb = Aabb::new(ov_min, ov_max);
 
-            let pair_waived = comp_allow_intersect[i] || comp_allow_intersect[j];
-            if pair_waived && waived_count >= 256 {
+            let pair_waived = waivers.is_pair_waived(i, j);
+            if pair_waived && waived_count >= MAX_WAIVED_PAIRS {
+                waived_truncated = true;
                 continue;
             }
             let target_hits: usize = if pair_waived { 1 } else { 16 };
@@ -1548,12 +1700,12 @@ fn detect_component_intersections(
             }
 
             if hit_count > 0 && hit_min.is_finite() && hit_max.is_finite() {
-                if comp_allow_intersect[i] || comp_allow_intersect[j] {
+                if pair_waived {
                     waived_count += 1;
                     continue;
                 }
                 if pairs.len() >= MAX_INTERSECTING_PAIRS {
-                    return (pairs, true, waived_count);
+                    return (pairs, true, waived_count, waived_truncated);
                 }
                 let ib = BoundsReport {
                     min: hit_min.to_array(),
@@ -1572,7 +1724,7 @@ fn detect_component_intersections(
             }
         }
     }
-    (pairs, false, waived_count)
+    (pairs, false, waived_count, waived_truncated)
 }
 
 /// Resolves a semantic boolean attribute (e.g. `@allow_float`, `@allow_intersect`) across
@@ -2014,27 +2166,216 @@ pub fn compute_group_distance(
     Ok(dist)
 }
 
-type FloatingAndIntersectionOutcome = (
-    Vec<FloatingComponentReport>,
-    Vec<IntersectingPairReport>,
-    bool,
-    usize,
-    usize,
-);
+const MAX_ASSEMBLY_COMPONENTS: usize = 65_536;
+
+#[derive(Default)]
+struct FloatingAndIntersectionOutcome {
+    floating: Vec<FloatingComponentReport>,
+    intersecting_pairs: Vec<IntersectingPairReport>,
+    intersections_truncated: bool,
+    waived_intersections_truncated: bool,
+    assembly_checks_skipped: bool,
+    waived_floating_components: usize,
+    waived_intersecting_pairs: usize,
+}
+
+fn parse_waiver_tag_list(s: &str) -> HashSet<String> {
+    s.split([',', ';', '|'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn collect_component_tags_and_scoped_waivers(
+    geo: &Geometry,
+    pt_comp_id: &[Option<usize>],
+    comp_count: usize,
+    comp_prims: &[usize],
+) -> (Vec<HashSet<String>>, Vec<HashSet<String>>) {
+    let mut comp_tags: Vec<HashSet<String>> = vec![HashSet::new(); comp_count];
+    let mut comp_allow_with: Vec<Option<HashSet<String>>> = vec![None; comp_count];
+
+    let has_scoped_attr = geo
+        .get_attrib(AttributeDomain::Primitive, "allow_intersect_with")
+        .is_some()
+        || geo
+            .get_attrib(AttributeDomain::Point, "allow_intersect_with")
+            .is_some()
+        || geo
+            .get_attrib(AttributeDomain::Detail, "allow_intersect_with")
+            .is_some();
+
+    // 1. Collect per-component Primitive & Point group membership (a component matches a group
+    //    when all of its primitives / points belong to that group).
+    if !geo.groups.is_empty() {
+        let mut comp_pt_counts = vec![0usize; comp_count];
+        for &cid_opt in pt_comp_id {
+            if let Some(cid) = cid_opt {
+                comp_pt_counts[cid] += 1;
+            }
+        }
+        for (gname, grp) in &geo.groups {
+            match grp.domain {
+                AttributeDomain::Primitive => {
+                    let mut hits = vec![0usize; comp_count];
+                    for p in 0..geo.prim_count() {
+                        if !grp.contains(p)
+                            || matches!(geo.topology.prim_kind(p), PrimKind::Instance { .. })
+                        {
+                            continue;
+                        }
+                        if let Some(&first_pt) = geo.topology.prim_points(p).first()
+                            && let Some(cid) = pt_comp_id[first_pt as usize]
+                        {
+                            hits[cid] += 1;
+                        }
+                    }
+                    for cid in 0..comp_count {
+                        if comp_prims[cid] > 0 && hits[cid] == comp_prims[cid] {
+                            comp_tags[cid].insert(gname.clone());
+                        }
+                    }
+                }
+                AttributeDomain::Point => {
+                    let mut hits = vec![0usize; comp_count];
+                    for (pt_idx, &cid_opt) in pt_comp_id.iter().enumerate() {
+                        if grp.contains(pt_idx)
+                            && let Some(cid) = cid_opt
+                        {
+                            hits[cid] += 1;
+                        }
+                    }
+                    for cid in 0..comp_count {
+                        if comp_pt_counts[cid] > 0 && hits[cid] == comp_pt_counts[cid] {
+                            comp_tags[cid].insert(gname.clone());
+                        }
+                    }
+                }
+                AttributeDomain::Vertex | AttributeDomain::Detail => {}
+            }
+        }
+    }
+
+    // 2. Collect uniform string identity tags (`material`, `assembly_part`, `part_tag`, `part_type`, `node_name`).
+    for attr_name in [
+        "material",
+        "assembly_part",
+        "part_tag",
+        "part_type",
+        "node_name",
+    ] {
+        if let Some(vals) = geo
+            .get_attrib(AttributeDomain::Primitive, attr_name)
+            .and_then(AttributeColumn::as_strings)
+        {
+            let mut uniform: Vec<Option<Option<&str>>> = vec![None; comp_count];
+            for (p, s) in vals.iter().enumerate() {
+                if matches!(geo.topology.prim_kind(p), PrimKind::Instance { .. }) {
+                    continue;
+                }
+                if let Some(&first_pt) = geo.topology.prim_points(p).first()
+                    && let Some(cid) = pt_comp_id[first_pt as usize]
+                {
+                    let trimmed = s.trim();
+                    match uniform[cid] {
+                        None => {
+                            uniform[cid] = Some((!trimmed.is_empty()).then_some(trimmed));
+                        }
+                        Some(Some(prev)) if prev == trimmed => {}
+                        _ => {
+                            uniform[cid] = Some(None);
+                        }
+                    }
+                }
+            }
+            for (cid, entry) in uniform.into_iter().enumerate() {
+                if let Some(Some(tag)) = entry {
+                    comp_tags[cid].insert(tag.to_string());
+                }
+            }
+        }
+    }
+
+    // 3. Resolve `@allow_intersect_with` across Primitive (or Point/Detail) via per-component intersection.
+    if has_scoped_attr {
+        let prim_col = geo
+            .get_attrib(AttributeDomain::Primitive, "allow_intersect_with")
+            .and_then(AttributeColumn::as_strings);
+        let pt_col = geo
+            .get_attrib(AttributeDomain::Point, "allow_intersect_with")
+            .and_then(AttributeColumn::as_strings);
+        let detail_tags = geo
+            .get_attrib(AttributeDomain::Detail, "allow_intersect_with")
+            .and_then(AttributeColumn::as_strings)
+            .and_then(|v| v.first())
+            .map(|s| parse_waiver_tag_list(s))
+            .unwrap_or_default();
+
+        for p in 0..geo.prim_count() {
+            if matches!(geo.topology.prim_kind(p), PrimKind::Instance { .. }) {
+                continue;
+            }
+            let pts = geo.topology.prim_points(p);
+            let Some(&first_pt) = pts.first() else {
+                continue;
+            };
+            let Some(cid) = pt_comp_id[first_pt as usize] else {
+                continue;
+            };
+            let mut p_tags = detail_tags.clone();
+            if let Some(pc) = prim_col
+                && let Some(s) = pc.get(p)
+            {
+                p_tags.extend(parse_waiver_tag_list(s));
+            }
+            if let Some(ptc) = pt_col {
+                let mut pt_inter: Option<HashSet<String>> = None;
+                for &pt in pts {
+                    let tset = ptc
+                        .get(pt as usize)
+                        .map(|s| parse_waiver_tag_list(s))
+                        .unwrap_or_default();
+                    pt_inter = Some(match pt_inter {
+                        None => tset,
+                        Some(prev) => prev.intersection(&tset).cloned().collect(),
+                    });
+                }
+                if let Some(pi) = pt_inter {
+                    p_tags.extend(pi);
+                }
+            }
+            comp_allow_with[cid] = Some(match comp_allow_with[cid].take() {
+                None => p_tags,
+                Some(prev) => prev.intersection(&p_tags).cloned().collect(),
+            });
+        }
+    }
+
+    let final_allow_with = comp_allow_with
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    (comp_tags, final_allow_with)
+}
 
 fn detect_floating_and_intersections(
     geo: &Geometry,
     pt_comp_id: &[Option<usize>],
     comp_count: usize,
     resolved: ResolvedInspectionOptions,
+    allow_intersect_pairs: &[[String; 2]],
     run_floating: bool,
     run_intersections: bool,
 ) -> FloatingAndIntersectionOutcome {
-    if !(2..=2048).contains(&comp_count)
-        || geo.has_nan_or_inf()
-        || (!run_floating && !run_intersections)
-    {
-        return (Vec::new(), Vec::new(), false, 0, 0);
+    if comp_count < 2 || geo.has_nan_or_inf() || (!run_floating && !run_intersections) {
+        return FloatingAndIntersectionOutcome::default();
+    }
+    if comp_count > MAX_ASSEMBLY_COMPONENTS {
+        return FloatingAndIntersectionOutcome {
+            assembly_checks_skipped: true,
+            ..Default::default()
+        };
     }
 
     let allow_float_mask = resolve_prim_semantic_flag(geo, "allow_float");
@@ -2188,29 +2529,73 @@ fn detect_floating_and_intersections(
         }
     }
 
-    let (intersecting_pairs, intersections_truncated, waived_intersecting_pairs) =
-        if run_intersections {
-            detect_component_intersections(&comps, &comp_allow_intersect, resolved)
+    // Build O(N log N) AABB BVH over all components so assemblies with 3,500..65,536 components
+    // never suffer quadratic blowup and never silently skip verification!
+    let comp_bvh = SegBvh::build_from_aabbs(comps.iter().enumerate().map(|(id, c)| (id, c.aabb)));
+
+    let (
+        intersecting_pairs,
+        intersections_truncated,
+        waived_intersecting_pairs,
+        waived_intersections_truncated,
+    ) = if run_intersections {
+        let need_scoped = !allow_intersect_pairs.is_empty()
+            || geo
+                .get_attrib(AttributeDomain::Primitive, "allow_intersect_with")
+                .is_some()
+            || geo
+                .get_attrib(AttributeDomain::Point, "allow_intersect_with")
+                .is_some()
+            || geo
+                .get_attrib(AttributeDomain::Detail, "allow_intersect_with")
+                .is_some();
+        let (comp_tags, comp_allow_with) = if need_scoped {
+            collect_component_tags_and_scoped_waivers(geo, pt_comp_id, comp_count, &comp_prims)
         } else {
-            (Vec::new(), false, 0)
+            (
+                vec![HashSet::new(); comp_count],
+                vec![HashSet::new(); comp_count],
+            )
         };
+        let waivers = ScopedIntersectionWaivers {
+            global_allow: &comp_allow_intersect,
+            allow_with: &comp_allow_with,
+            comp_tags: &comp_tags,
+            allow_pairs: allow_intersect_pairs,
+        };
+        detect_component_intersections(&comps, &comp_bvh, &waivers, resolved)
+    } else {
+        (Vec::new(), false, 0, false)
+    };
     if !run_floating {
-        return (
-            Vec::new(),
+        return FloatingAndIntersectionOutcome {
+            floating: Vec::new(),
             intersecting_pairs,
             intersections_truncated,
-            0,
+            waived_intersections_truncated,
+            assembly_checks_skipped: false,
+            waived_floating_components: 0,
             waived_intersecting_pairs,
-        );
+        };
     }
 
     let contact_tol = resolved.contact_tolerance.max(0.0);
     let ground_tol = resolved.ground_tolerance.max(0.0);
     let mut contact_dsu = DisjointSet::new(comp_count);
 
-    // Phase 1: Union touching/intersecting components using exact AABB lower-bound + DSU pruning!
+    // Phase 1: Union touching/intersecting components using O(N log N) AABB BVH broadphase + DSU pruning!
+    let pad_tol = Vec3::splat(contact_tol);
+    let mut nbr_cands: Vec<usize> = Vec::new();
     for i in 0..comp_count {
-        for j in (i + 1)..comp_count {
+        nbr_cands.clear();
+        let q_min = comps[i].aabb.min_vec() - pad_tol;
+        let q_max = comps[i].aabb.max_vec() + pad_tol;
+        comp_bvh.query_overlap(q_min, q_max, |j| {
+            if j > i {
+                nbr_cands.push(j);
+            }
+        });
+        for &j in &nbr_cands {
             if contact_dsu.find(i) == contact_dsu.find(j) {
                 continue;
             }
@@ -2231,13 +2616,15 @@ fn detect_floating_and_intersections(
         cluster_members.entry(root).or_default().push(i);
     }
     if cluster_members.len() <= 1 {
-        return (
-            Vec::new(),
+        return FloatingAndIntersectionOutcome {
+            floating: Vec::new(),
             intersecting_pairs,
             intersections_truncated,
-            0,
+            waived_intersections_truncated,
+            assembly_checks_skipped: false,
+            waived_floating_components: 0,
             waived_intersecting_pairs,
-        );
+        };
     }
 
     let overall_min_y = comps
@@ -2281,16 +2668,19 @@ fn detect_floating_and_intersections(
                 ))
             })
     else {
-        return (
-            Vec::new(),
+        return FloatingAndIntersectionOutcome {
+            floating: Vec::new(),
             intersecting_pairs,
             intersections_truncated,
-            0,
+            waived_intersections_truncated,
+            assembly_checks_skipped: false,
+            waived_floating_components: 0,
             waived_intersecting_pairs,
-        );
+        };
     };
 
     let main_set = &cluster_members[&main_root];
+    let main_bvh = SegBvh::build_from_aabbs(main_set.iter().map(|&m| (m, comps[m].aabb)));
     let mut floating = Vec::new();
     let mut waived_floating_components = 0usize;
     for cid in 0..comp_count {
@@ -2307,20 +2697,19 @@ fn detect_floating_and_intersections(
             waived_floating_components += 1;
             continue;
         }
-        // Sort main_set candidates by AABB lower bound so exact BVH distance prunes distant parts
-        let mut candidates: Vec<(f32, usize)> = main_set
-            .iter()
-            .map(|&m| (aabb_distance(&comps[cid].aabb, &comps[m].aabb), m))
-            .collect();
-        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        let mut nearest = f32::INFINITY;
-        for (lb, m) in candidates {
-            if lb >= nearest {
-                break;
+        // O(log N) best-first AABB BVH query against `main_set` so 3,500+ component assemblies stay fast.
+        let mut best_d2 = f32::INFINITY;
+        let q_min = comps[cid].aabb.min_vec();
+        let q_max = comps[cid].aabb.max_vec();
+        main_bvh.query_box(q_min, q_max, &mut best_d2, |m, cur_d2| {
+            let cur_best = cur_d2.sqrt();
+            let d = pairwise_component_distance(&comps[cid], &comps[m], cur_best);
+            let d2 = d * d;
+            if d2 < *cur_d2 {
+                *cur_d2 = d2;
             }
-            nearest = nearest.min(pairwise_component_distance(&comps[cid], &comps[m], nearest));
-        }
+        });
+        let nearest = best_d2.sqrt();
         let comp_bounds = bounds_from_aabb(&comps[cid].aabb);
         let focus = padded_focus_bounds(
             comps[cid].aabb.min_vec(),
@@ -2338,13 +2727,15 @@ fn detect_floating_and_intersections(
         });
     }
 
-    (
+    FloatingAndIntersectionOutcome {
         floating,
         intersecting_pairs,
         intersections_truncated,
+        waived_intersections_truncated,
+        assembly_checks_skipped: false,
         waived_floating_components,
         waived_intersecting_pairs,
-    )
+    }
 }
 
 pub fn analyze_topology_health_with_details(
@@ -2355,7 +2746,7 @@ pub fn analyze_topology_health_with_details(
         .filter(Aabb::is_finite)
         .map(|b| bounds_from_aabb(&b));
     let resolved = InspectionOptions::default().resolve(bounds.as_ref());
-    let (h, f, _, _) = analyze_topology_health_resolved(geo, resolved);
+    let (h, f, _, _) = analyze_topology_health_resolved(geo, resolved, &[]);
     (h, f)
 }
 
@@ -2368,13 +2759,15 @@ pub fn analyze_topology_health_with_options(
         .filter(Aabb::is_finite)
         .map(|b| bounds_from_aabb(&b));
     let resolved = options.resolve(bounds.as_ref());
-    let (h, f, _, _) = analyze_topology_health_resolved(geo, resolved);
+    let (h, f, _, _) =
+        analyze_topology_health_resolved(geo, resolved, &options.allow_intersect_pairs);
     (h, f)
 }
 
 fn analyze_topology_health_resolved(
     geo: &Geometry,
     resolved: ResolvedInspectionOptions,
+    allow_intersect_pairs: &[[String; 2]],
 ) -> (
     TopologyHealth,
     Vec<FloatingComponentReport>,
@@ -2580,23 +2973,18 @@ fn analyze_topology_health_resolved(
     });
 
     let run_floating = resolved.level != InspectionLevel::Fast;
-    let (
-        floating_details,
-        intersecting_pairs,
-        intersections_truncated,
-        waived_floating_components,
-        waived_intersecting_pairs,
-    ) = if run_floating || resolved.detect_intersections {
+    let outcome = if run_floating || resolved.detect_intersections {
         detect_floating_and_intersections(
             geo,
             &pt_comp_id,
             connected_components,
             resolved,
+            allow_intersect_pairs,
             run_floating,
             resolved.detect_intersections,
         )
     } else {
-        (Vec::new(), Vec::new(), false, 0, 0)
+        FloatingAndIntersectionOutcome::default()
     };
 
     let is_manifold = polygon_count > 0
@@ -2615,16 +3003,18 @@ fn analyze_topology_health_resolved(
         non_manifold_edges,
         non_manifold_vertices,
         boundary_edges,
-        floating_components: floating_details.len(),
-        intersecting_pairs: intersecting_pairs.len(),
-        intersections_truncated,
-        waived_floating_components,
-        waived_intersecting_pairs,
+        floating_components: outcome.floating.len(),
+        intersecting_pairs: outcome.intersecting_pairs.len(),
+        intersections_truncated: outcome.intersections_truncated,
+        waived_intersections_truncated: outcome.waived_intersections_truncated,
+        assembly_checks_skipped: outcome.assembly_checks_skipped,
+        waived_floating_components: outcome.waived_floating_components,
+        waived_intersecting_pairs: outcome.waived_intersecting_pairs,
     };
     (
         health,
-        floating_details,
-        intersecting_pairs,
+        outcome.floating,
+        outcome.intersecting_pairs,
         topology_focus_bounds,
     )
 }
@@ -3155,6 +3545,47 @@ fn compute_craft_hints(
                 focus_bounds: None,
             });
         }
+    }
+
+    // 6. Upstream `for_each` empty-selection or partial-skip diagnostics (never silently drop all panels!).
+    if let Some(empty_node) = geo
+        .get_attrib(AttributeDomain::Detail, "for_each_empty_node")
+        .and_then(AttributeColumn::as_strings)
+        .and_then(|v| v.first())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let empty_group = geo
+            .get_attrib(AttributeDomain::Detail, "for_each_empty_group")
+            .and_then(AttributeColumn::as_strings)
+            .and_then(|v| v.first())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::as_str);
+        let group_note = empty_group
+            .map(|g| format!(" (group '{g}' matched 0 elements)"))
+            .unwrap_or_default();
+        hints.push(CraftHint {
+            code: "no_eligible_regions".to_string(),
+            message: format!(
+                "for_each node '{empty_node}' matched 0 eligible pieces{group_note}; no sub-assemblies were generated"
+            ),
+            suggestion: "Relax upstream region/group filters (e.g. min area/span or max_plane_distance), use a smaller kit, or set on_empty = \"error\" on for_each.".to_string(),
+            focus_bounds: None,
+        });
+    }
+    if let Some(skipped) = geo
+        .get_attrib(AttributeDomain::Detail, "for_each_skipped_count")
+        .and_then(AttributeColumn::as_i32)
+        .and_then(|v| v.first().copied())
+        .filter(|&n| n > 0)
+    {
+        hints.push(CraftHint {
+            code: "for_each_skipped_pieces".to_string(),
+            message: format!(
+                "for_each skipped {skipped} failing piece(s) under on_error = \"skip\""
+            ),
+            suggestion: "Inspect failed piece IDs or switch on_error = \"abort\" to debug individual failing facets.".to_string(),
+            focus_bounds: None,
+        });
     }
 
     hints
@@ -3966,6 +4397,23 @@ pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
             suggested_focus_bounds: Some(p.suggested_focus_bounds),
         });
     }
+    if h.assembly_checks_skipped {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "assembly_checks_skipped".to_string(),
+            message: format!(
+                "assembly floating & intersection checks were skipped because connected_components ({}) exceeds safety limit ({MAX_ASSEMBLY_COMPONENTS})",
+                h.connected_components
+            ),
+            suggestion: "Pack repeated identical details with copy_to_points(pack_instances=true), boolean-union sub-assemblies, or inspect sub-modules individually so checks are never skipped."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
     if h.intersections_truncated {
         warnings.push(ValidationIssue {
             severity: ValidationSeverity::Warning,
@@ -3975,6 +4423,23 @@ pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
                 h.intersecting_pairs
             ),
             suggestion: "Resolve the reported component intersections and re-validate to inspect remaining pairs."
+                .to_string(),
+            component_index: None,
+            nearest_distance: None,
+            bounds: report.bounds,
+            centroid: report.bounds.map(|b| b.centroid),
+            suggested_focus_bounds: None,
+        });
+    }
+    if h.waived_intersections_truncated {
+        warnings.push(ValidationIssue {
+            severity: ValidationSeverity::Warning,
+            code: "waived_intersections_truncated".to_string(),
+            message: format!(
+                "more than {} waived intersecting component pairs exist (waived pair count truncated at cap)",
+                h.waived_intersecting_pairs
+            ),
+            suggestion: "Prefer scoped @allow_intersect_with / [inspection].allow_intersect_pairs or reduce excess overlapping clusters."
                 .to_string(),
             component_index: None,
             nearest_distance: None,
@@ -4022,7 +4487,9 @@ pub fn build_validation_report(report: &GeoReport) -> ValidationReport {
         match hint.code.as_str() {
             "coplanar_overlapping_faces"
             | "stale_or_inverted_normals"
-            | "collapsed_instance_prototype" => {
+            | "collapsed_instance_prototype"
+            | "no_eligible_regions"
+            | "for_each_skipped_pieces" => {
                 warnings.push(ValidationIssue {
                     severity: ValidationSeverity::Warning,
                     code: hint.code.clone(),
@@ -4237,6 +4704,8 @@ pub fn inspect_geometry_with_options(
                 floating_components: 0,
                 intersecting_pairs: 0,
                 intersections_truncated: false,
+                waived_intersections_truncated: false,
+                assembly_checks_skipped: false,
                 waived_floating_components: 0,
                 waived_intersecting_pairs: 0,
             };
@@ -4251,8 +4720,11 @@ pub fn inspect_geometry_with_options(
             )
         }
         InspectionLevel::Fast => {
-            let (health, floating, inters, topo_fb) =
-                analyze_topology_health_resolved(geo, resolved);
+            let (health, floating, inters, topo_fb) = analyze_topology_health_resolved(
+                geo,
+                resolved,
+                &effective_options.allow_intersect_pairs,
+            );
             (
                 health,
                 floating,
@@ -4264,8 +4736,11 @@ pub fn inspect_geometry_with_options(
             )
         }
         InspectionLevel::Standard => {
-            let (health, floating, inters, topo_fb) =
-                analyze_topology_health_resolved(geo, resolved);
+            let (health, floating, inters, topo_fb) = analyze_topology_health_resolved(
+                geo,
+                resolved,
+                &effective_options.allow_intersect_pairs,
+            );
             let uv = analyze_uv_stats(geo);
             let attr_stats = BTreeMap::new();
             let hints = compute_craft_hints(
@@ -4279,8 +4754,11 @@ pub fn inspect_geometry_with_options(
             (health, floating, inters, topo_fb, uv, attr_stats, hints)
         }
         InspectionLevel::Full => {
-            let (health, floating, inters, topo_fb) =
-                analyze_topology_health_resolved(geo, resolved);
+            let (health, floating, inters, topo_fb) = analyze_topology_health_resolved(
+                geo,
+                resolved,
+                &effective_options.allow_intersect_pairs,
+            );
             let uv = analyze_uv_stats(geo);
             let attr_stats = collect_attribute_stats(geo);
             let hints = compute_craft_hints(
@@ -6234,6 +6712,254 @@ mod tests {
         assert_eq!(
             rep_w.topology_health.floating_components, 1,
             "non-waived airborne box must still be flagged as floating"
+        );
+    }
+
+    #[test]
+    fn external_review_large_assembly_bvh_and_scoped_waivers() {
+        use polyinvoker_geo::ElementGroup;
+        let box_mesh = |lo: Vec3, hi: Vec3| -> (Vec<Vec3>, Vec<Vec<u32>>) {
+            let p = vec![
+                Vec3::new(lo.x, lo.y, lo.z),
+                Vec3::new(hi.x, lo.y, lo.z),
+                Vec3::new(hi.x, hi.y, lo.z),
+                Vec3::new(lo.x, hi.y, lo.z),
+                Vec3::new(lo.x, lo.y, hi.z),
+                Vec3::new(hi.x, lo.y, hi.z),
+                Vec3::new(hi.x, hi.y, hi.z),
+                Vec3::new(lo.x, hi.y, hi.z),
+            ];
+            let f = vec![
+                vec![0, 3, 2, 1],
+                vec![4, 5, 6, 7],
+                vec![0, 1, 5, 4],
+                vec![3, 7, 6, 2],
+                vec![0, 4, 7, 3],
+                vec![1, 2, 6, 5],
+            ];
+            (p, f)
+        };
+
+        // 1. Over-2048 component assembly (3,603 components): buried 1 floating + 1 intersecting
+        //    box must BOTH be detected (no silent skip at >2048 components!).
+        let mut pts: Vec<Vec3> = Vec::new();
+        let mut faces: Vec<Vec<u32>> = Vec::new();
+        let mut push_box = |lo: Vec3, hi: Vec3| {
+            let base = pts.len() as u32;
+            let (bp, bf) = box_mesh(lo, hi);
+            pts.extend(bp);
+            for f in bf {
+                faces.push(f.into_iter().map(|v| v + base).collect());
+            }
+        };
+        // Grounded base slab [0..60, 0..0.1, 0..60]
+        push_box(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 0.1, 60.0));
+        // 60 x 60 = 3,600 small cubes seated flush on top of the slab (Y in [0.1, 0.3])
+        for ix in 0..60 {
+            for iz in 0..60 {
+                let x0 = ix as f32 + 0.2;
+                let z0 = iz as f32 + 0.2;
+                push_box(Vec3::new(x0, 0.1, z0), Vec3::new(x0 + 0.4, 0.3, z0 + 0.4));
+            }
+        }
+        // 1 genuinely floating cube high above the slab
+        push_box(Vec3::new(30.2, 2.5, 30.2), Vec3::new(30.6, 2.9, 30.6));
+        // 1 genuinely intersecting cube penetrating deep into the slab (and clear of all grid cubes)
+        push_box(Vec3::new(15.7, 0.04, 15.7), Vec3::new(15.9, 0.24, 15.9));
+
+        let geo_big = Geometry::from_points_and_polygons(pts, &faces).unwrap();
+        let opts_big = InspectionOptions {
+            detect_intersections: true,
+            ..Default::default()
+        };
+        let rep_big = inspect_geometry_with_options(
+            "assembly_3603",
+            &geo_big,
+            None,
+            0.0,
+            false,
+            &[
+                "assembly_checks_skipped == false".to_string(),
+                "floating_components == 0".to_string(),
+                "intersecting_pairs == 0".to_string(),
+            ],
+            &opts_big,
+        )
+        .unwrap();
+        assert_eq!(rep_big.topology_health.connected_components, 3603);
+        assert!(
+            !rep_big.topology_health.assembly_checks_skipped,
+            "3,603-component assembly must NOT skip assembly checks"
+        );
+        assert_eq!(
+            rep_big.topology_health.floating_components, 1,
+            "buried floating box must be caught in 3,603-component assembly"
+        );
+        assert_eq!(
+            rep_big.topology_health.intersecting_pairs, 1,
+            "buried intersecting box must be caught in 3,603-component assembly"
+        );
+        assert!(rep_big.assertion_results[0].passed);
+        assert!(!rep_big.assertion_results[1].passed);
+        assert!(!rep_big.assertion_results[2].passed);
+
+        // 2. Surgical scoped intersection waivers: `@allow_intersect_with` & `allow_intersect_pairs`
+        let mut s_pts: Vec<Vec3> = Vec::new();
+        let mut s_faces: Vec<Vec<u32>> = Vec::new();
+        let mut add_part = |lo: Vec3, hi: Vec3| -> std::ops::Range<usize> {
+            let start = s_faces.len();
+            let base = s_pts.len() as u32;
+            let (bp, bf) = box_mesh(lo, hi);
+            s_pts.extend(bp);
+            for f in bf {
+                s_faces.push(f.into_iter().map(|v| v + base).collect());
+            }
+            start..s_faces.len()
+        };
+        // stringer on ground
+        let r_stringer = add_part(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.2, 0.3, 1.0));
+        // post penetrates stringer (intentional mortise) AND penetrates tread (accidental bug!)
+        let r_post = add_part(Vec3::new(0.05, 0.15, 0.4), Vec3::new(0.15, 1.0, 0.5));
+        // tread grounded via stringer contact, accidentally overlapping post at X in [0.10, 0.15]
+        let r_tread = add_part(Vec3::new(0.10, 0.40, 0.3), Vec3::new(1.0, 0.50, 0.6));
+
+        let mut geo_scoped = Geometry::from_points_and_polygons(s_pts, &s_faces).unwrap();
+        let n_prims = geo_scoped.prim_count();
+        let make_mask = |r: &std::ops::Range<usize>| -> Vec<bool> {
+            (0..n_prims).map(|i| r.contains(&i)).collect()
+        };
+        geo_scoped.groups.insert(
+            "stringers".to_string(),
+            ElementGroup::new(AttributeDomain::Primitive, make_mask(&r_stringer)),
+        );
+        geo_scoped.groups.insert(
+            "posts".to_string(),
+            ElementGroup::new(AttributeDomain::Primitive, make_mask(&r_post)),
+        );
+        geo_scoped.groups.insert(
+            "treads".to_string(),
+            ElementGroup::new(AttributeDomain::Primitive, make_mask(&r_tread)),
+        );
+
+        // 2a. Scoped via `[inspection].allow_intersect_pairs = [["posts", "stringers"]]`
+        let opts_pair = InspectionOptions {
+            detect_intersections: true,
+            allow_intersect_pairs: vec![["posts".to_string(), "stringers".to_string()]],
+            ..Default::default()
+        };
+        let rep_pair = inspect_geometry_with_options(
+            "scoped_pair",
+            &geo_scoped,
+            None,
+            0.0,
+            false,
+            &[
+                "group_count(\"posts\") == 6".to_string(),
+                "group_count(\"nonexistent_group\") == 0".to_string(),
+            ],
+            &opts_pair,
+        )
+        .unwrap();
+        assert!(
+            rep_pair.assertions_passed,
+            "{:?}",
+            rep_pair.assertion_results
+        );
+        assert_eq!(rep_pair.topology_health.waived_intersecting_pairs, 1);
+        assert_eq!(
+            rep_pair.topology_health.intersecting_pairs, 1,
+            "posts <-> treads collision MUST still be caught when only posts <-> stringers is waived"
+        );
+
+        // 2b. Scoped via `@allow_intersect_with = "stringers"` on `posts`
+        let mut with_col = vec![String::new(); n_prims];
+        for i in r_post.clone() {
+            with_col[i] = "stringers".to_string();
+        }
+        geo_scoped
+            .insert_attrib(
+                AttributeDomain::Primitive,
+                "allow_intersect_with",
+                AttributeColumn::from_strings(with_col),
+            )
+            .unwrap();
+        let rep_attr = inspect_geometry_with_options(
+            "scoped_attr",
+            &geo_scoped,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts_big,
+        )
+        .unwrap();
+        assert_eq!(rep_attr.topology_health.waived_intersecting_pairs, 1);
+        assert_eq!(
+            rep_attr.topology_health.intersecting_pairs, 1,
+            "@allow_intersect_with = \"stringers\" must waive posts<->stringers while still catching posts<->treads"
+        );
+
+        // 2c. Waiving both pairs clears intersecting_pairs cleanly
+        let opts_both = InspectionOptions {
+            detect_intersections: true,
+            allow_intersect_pairs: vec![["posts".to_string(), "treads".to_string()]],
+            ..Default::default()
+        };
+        let rep_both = inspect_geometry_with_options(
+            "scoped_both",
+            &geo_scoped,
+            None,
+            0.0,
+            false,
+            &[],
+            &opts_both,
+        )
+        .unwrap();
+        assert_eq!(rep_both.topology_health.waived_intersecting_pairs, 2);
+        assert_eq!(rep_both.topology_health.intersecting_pairs, 0);
+
+        // 3. `detail.*` assertion & `no_eligible_regions` warning emission
+        let mut geo_empty_fe = geo_scoped.clone();
+        geo_empty_fe
+            .insert_attrib(
+                AttributeDomain::Detail,
+                "for_each_piece_count",
+                AttributeColumn::from_i32(vec![0]),
+            )
+            .unwrap();
+        geo_empty_fe
+            .insert_attrib(
+                AttributeDomain::Detail,
+                "for_each_empty_node",
+                AttributeColumn::from_strings(vec!["mounted_vents".to_string()]),
+            )
+            .unwrap();
+        geo_empty_fe
+            .insert_attrib(
+                AttributeDomain::Detail,
+                "for_each_empty_group",
+                AttributeColumn::from_strings(vec!["usable_panels".to_string()]),
+            )
+            .unwrap();
+        let rep_fe = inspect_geometry_with_options(
+            "empty_fe",
+            &geo_empty_fe,
+            None,
+            0.0,
+            false,
+            &["detail.for_each_piece_count == 0".to_string()],
+            &InspectionOptions::default(),
+        )
+        .unwrap();
+        assert!(rep_fe.assertions_passed);
+        let val_fe = build_validation_report(&rep_fe);
+        assert!(
+            val_fe
+                .warnings
+                .iter()
+                .any(|w| w.code == "no_eligible_regions"),
+            "expected no_eligible_regions warning, got: {:?}",
+            val_fe.warnings
         );
     }
 }

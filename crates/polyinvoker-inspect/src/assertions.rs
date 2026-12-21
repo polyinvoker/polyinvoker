@@ -253,13 +253,37 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
             Ok(Val::Num(report.topology_health.connected_components as f64))
         }
         "floating_components" | "topology_health.floating_components" => {
+            if report.topology_health.assembly_checks_skipped {
+                return Err(InspectError::AssertionSyntax {
+                    expr: expr.to_string(),
+                    reason: format!(
+                        "floating_components cannot be verified because assembly checks were skipped (connected_components={} exceeds limit)",
+                        report.topology_health.connected_components
+                    ),
+                });
+            }
             Ok(Val::Num(report.topology_health.floating_components as f64))
         }
         "intersecting_pairs" | "topology_health.intersecting_pairs" => {
+            if report.topology_health.assembly_checks_skipped {
+                return Err(InspectError::AssertionSyntax {
+                    expr: expr.to_string(),
+                    reason: format!(
+                        "intersecting_pairs cannot be verified because assembly checks were skipped (connected_components={} exceeds limit)",
+                        report.topology_health.connected_components
+                    ),
+                });
+            }
             Ok(Val::Num(report.topology_health.intersecting_pairs as f64))
         }
         "intersections_truncated" | "topology_health.intersections_truncated" => {
             Ok(Val::Bool(report.topology_health.intersections_truncated))
+        }
+        "waived_intersections_truncated" | "topology_health.waived_intersections_truncated" => Ok(
+            Val::Bool(report.topology_health.waived_intersections_truncated),
+        ),
+        "assembly_checks_skipped" | "topology_health.assembly_checks_skipped" => {
+            Ok(Val::Bool(report.topology_health.assembly_checks_skipped))
         }
         "waived_floating_components" | "topology_health.waived_floating_components" => Ok(
             Val::Num(report.topology_health.waived_floating_components as f64),
@@ -344,6 +368,17 @@ fn resolve_metric(report: &GeoReport, path: &str, expr: &str) -> Result<Val, Ins
                         metric: path.to_string(),
                     }),
                 };
+            }
+
+            if parts.len() == 2 && parts[0] == "detail" {
+                let full_key = format!("detail.{}", parts[1]);
+                if let Some(st) = report.attribute_stats.get(&full_key) {
+                    return Ok(Val::Num(st.min));
+                }
+                return Err(InspectError::UnknownMetric {
+                    expr: expr.to_string(),
+                    metric: format!("detail attribute '{}' not present in geometry", parts[1]),
+                });
             }
 
             if (parts.len() == 3 || parts.len() == 4)
@@ -663,7 +698,7 @@ impl<'a> Parser<'a> {
             }
 
             let expected_arity = match name {
-                "abs" | "floor" | "ceil" | "round" | "sqrt" => Some((1usize, 1usize)),
+                "abs" | "floor" | "ceil" | "round" | "sqrt" | "group_count" => Some((1usize, 1usize)),
                 "min" | "max" => Some((2usize, usize::MAX)),
                 "group_distance" | "group_contacts" | "contacts" => Some((2usize, 2usize)),
                 _ => None,
@@ -691,6 +726,22 @@ impl<'a> Parser<'a> {
             if !eval_enabled || args.iter().any(|v| matches!(v, Val::Skip)) {
                 return Ok(Val::Skip);
             }
+            if name == "group_count" {
+                let Val::Str(gname) = &args[0] else {
+                    return Err(InspectError::AssertionSyntax {
+                        expr: preview_expr(p.raw_expr),
+                        reason: "'group_count()' expects a string group name".to_string(),
+                    });
+                };
+                let cnt = p
+                    .report
+                    .groups
+                    .get(gname)
+                    .map_or(0usize, |g| g.selected_count);
+                p.observations
+                    .push(format!("group_count(\"{gname}\")={cnt}"));
+                return Ok(Val::Num(cnt as f64));
+            }
             if matches!(name, "group_distance" | "group_contacts" | "contacts") {
                 let (Val::Str(ga), Val::Str(gb)) = (&args[0], &args[1]) else {
                     return Err(InspectError::AssertionSyntax {
@@ -706,7 +757,42 @@ impl<'a> Parser<'a> {
                         ),
                     });
                 };
-                let dist = crate::compute_group_distance(geo, ga, gb)? as f64;
+                let dist = match crate::compute_group_distance(geo, ga, gb) {
+                    Ok(d) => d as f64,
+                    Err(InspectError::UnknownMetric { metric, .. }) => {
+                        if let Some(empty_node) = geo
+                            .get_attrib(
+                                polyinvoker_geo::AttributeDomain::Detail,
+                                "for_each_empty_node",
+                            )
+                            .and_then(polyinvoker_geo::AttributeColumn::as_strings)
+                            .and_then(|v| v.first())
+                            .filter(|s| !s.trim().is_empty())
+                        {
+                            let empty_grp = geo
+                                .get_attrib(
+                                    polyinvoker_geo::AttributeDomain::Detail,
+                                    "for_each_empty_group",
+                                )
+                                .and_then(polyinvoker_geo::AttributeColumn::as_strings)
+                                .and_then(|v| v.first())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|g| format!(" (group '{g}' matched 0 elements)"))
+                                .unwrap_or_default();
+                            return Err(InspectError::AssertionSyntax {
+                                expr: preview_expr(p.raw_expr),
+                                reason: format!(
+                                    "no_eligible_regions: {metric} was never produced because upstream for_each node '{empty_node}' matched 0 eligible pieces{empty_grp}; relax region filters or use a smaller kit"
+                                ),
+                            });
+                        }
+                        return Err(InspectError::UnknownMetric {
+                            metric,
+                            expr: preview_expr(p.raw_expr),
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
                 if dist.is_nan() {
                     return Err(InspectError::AssertionSyntax {
                         expr: preview_expr(p.raw_expr),
