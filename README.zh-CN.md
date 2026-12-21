@@ -4,6 +4,7 @@
 *一次编写声明式 `.toml` 节点图，毫秒级产出无限差异化 3D 变体、几何智能遮罩旧化细节与凸包物理碰撞体——导出紧凑共享 `.glb` 压缩包或直接运行零胶水纯 Rust WebAssembly 内核，告别重型桌面 DCC 依赖。*
 
 [![CI](https://github.com/polyinvoker/polyinvoker/actions/workflows/ci.yml/badge.svg)](https://github.com/polyinvoker/polyinvoker/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/polyinvoker?color=cb3837)](https://www.npmjs.com/package/polyinvoker)
 [![Rust](https://img.shields.io/badge/rust-1.90%2B-informational)](#30-秒快速上手)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#开源许可)
 [![Pure Rust](https://img.shields.io/badge/FFI-Zero%20C%2FC%2B%2B%20Deps-orange)](docs/zh-CN/architecture.md)

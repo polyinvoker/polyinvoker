@@ -4,6 +4,7 @@
 *Author a single declarative `.toml` graph once — generate unlimited differentiated 3D variants, smart-masked weathering, and convex physics colliders compiled in milliseconds to compact `.glb` packs or a zero-glue WebAssembly runtime, without desktop DCC overhead.*
 
 [![CI](https://github.com/polyinvoker/polyinvoker/actions/workflows/ci.yml/badge.svg)](https://github.com/polyinvoker/polyinvoker/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/polyinvoker?color=cb3837)](https://www.npmjs.com/package/polyinvoker)
 [![Rust](https://img.shields.io/badge/rust-1.90%2B-informational)](#30-second-quickstart)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green)](#license)
 [![Pure Rust](https://img.shields.io/badge/FFI-Zero%20C%2FC%2B%2B%20Deps-orange)](docs/architecture.md)
