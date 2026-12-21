@@ -986,3 +986,57 @@ pub fn eval_import_glb(params: &ImportGlbParams) -> Result<Geometry, OpError> {
     )?;
     Ok(geo)
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportObjParams {
+    pub path: String,
+    /// Optional explicit vertex weld distance in meters. When omitted and `auto_weld = true`, uses scale-adaptive auto-welding.
+    #[serde(default)]
+    pub weld_distance: Option<f32>,
+    /// Enable scale-adaptive vertex welding when `weld_distance` is omitted (`default = true`).
+    #[serde(default = "default_true")]
+    pub auto_weld: bool,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn eval_import_obj(_params: &ImportObjParams) -> Result<Geometry, OpError> {
+    Err(OpError::InvalidParam {
+        op: "import_obj",
+        param: "path",
+        reason: "import_obj is unavailable in wasm32 builds (no local filesystem)".to_string(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn eval_import_obj(params: &ImportObjParams) -> Result<Geometry, OpError> {
+    if params.path.trim().is_empty() {
+        return Err(OpError::InvalidParam {
+            op: "import_obj",
+            param: "path",
+            reason: "path must not be empty".to_string(),
+        });
+    }
+    let geo = if let Some(wd) = params.weld_distance {
+        crate::limits::EvalLimits::require_finite_f32("import_obj", "weld_distance", wd)?;
+        if wd < 0.0 {
+            return Err(OpError::InvalidParam {
+                op: "import_obj",
+                param: "weld_distance",
+                reason: format!("weld_distance must be >= 0, got {wd}"),
+            });
+        }
+        polyinvoker_io::import_obj_file_with_weld(&params.path, wd)?
+    } else if params.auto_weld {
+        polyinvoker_io::import_obj_file_auto_weld(&params.path)?
+    } else {
+        polyinvoker_io::import_obj_file_with_weld(&params.path, 0.0)?
+    };
+    crate::limits::EvalLimits::check_output_budget(
+        "import_obj",
+        "path",
+        geo.point_count(),
+        geo.prim_count(),
+    )?;
+    Ok(geo)
+}

@@ -229,7 +229,7 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
 
     def test_all_live_catalog_operators_have_builder_methods(self) -> None:
         catalog = self.polyi.schema_list()
-        self.assertGreaterEqual(len(catalog), 48)
+        self.assertGreaterEqual(len(catalog), 55)
         g = Graph()
         missing = [item["op"] for item in catalog if not hasattr(g, item["op"])]
         self.assertEqual(missing, [], f"Missing Python SDK methods for operators: {missing}")
@@ -641,6 +641,282 @@ class TestCliAndMcpEndToEnd(unittest.TestCase):
                 self.assertIn("bounds.min.y", str(err_ctx.exception))
 
                 mcp.close_session()
+
+    def test_v05_inspector_diff_and_regression_e2e(self) -> None:
+        g = Graph(inspection=Inspection(profile="standard", detect_intersections=True))
+        base = g.box([1.0, 0.2, 1.0], grounded=True, name="base")
+        tagged = base.group_by_expr(group_name="top_zone", domain="primitive", expr="@N.y > 0.9", name="tagged")
+        beveled = tagged.bevel(width=0.02, segments=1, name="beveled")
+        floater = g.box([0.2, 0.2, 0.2], center=[0.0, 1.2, 0.0], name="floater")
+        merged = beveled.merge(floater, source_attrib="source_id", name="bad_merge")
+        final = merged.move(0.05, 0.0, 0.0, name="final")
+        g.set_output(final)
+
+        diff_cli = self.polyi.diff(g, beveled, merged)
+        self.assertTrue(diff_cli["regressed"])
+        self.assertEqual(diff_cli["new_floating_components"], 1)
+        self.assertEqual(diff_cli.get("lost_groups", []), [])
+        self.assertIsNotNone(diff_cli.get("affected_region"))
+
+        reg_cli = self.polyi.inspect(g, find_regression=True, watch_groups=["top_zone"], strict=True)
+        self.assertTrue(reg_cli["regressed"])
+        self.assertEqual(reg_cli["first_regression_node"], "bad_merge")
+
+        with tempfile.TemporaryDirectory(prefix="polyi_diff_mcp_") as tmp:
+            with McpClient(root=tmp, binary=self.polyi.binary) as mcp:
+                mcp.eval_graph(g, graph_id="diff_sess", compact_report=True)
+                diff_mcp = mcp.compare_nodes(
+                    beveled,
+                    merged,
+                    graph_id="diff_sess",
+                    auto_focus_path="diff_focus.png",
+                    overwrite=True,
+                )
+                self.assertTrue(diff_mcp["diff"]["regressed"])
+                self.assertTrue((Path(tmp) / "diff_focus.png").is_file())
+
+                reg_mcp = mcp.find_first_regression(
+                    final,
+                    graph_id="diff_sess",
+                    watch_groups=["top_zone"],
+                    strict=True,
+                )
+                self.assertTrue(reg_mcp["regression"]["regressed"])
+                self.assertEqual(reg_mcp["regression"]["first_regression_node"], "bad_merge")
+                mcp.close_session(all_sessions=True)
+
+    def test_v05_hda_kit_info_and_verify_e2e(self) -> None:
+        from polyinvoker import (
+            KitMeta,
+            ParamSpec,
+            assert_group_contacts,
+            assert_group_distance,
+        )
+
+        g = Graph(
+            meta=KitMeta(
+                name="SDK Test Kit",
+                version="0.5.0",
+                description="Built purely via Python SDK HDA API",
+                tags=["test", "hda"],
+                author="SDK",
+            )
+        )
+        w = g.param("w", 1.0, min=0.5, max=2.0, step=0.25, description="Width")
+        mat = g.param("mat", ParamSpec(default="steel", choices=["steel", "brass"], description="Finish"))
+        g.preset("narrow", w=0.5, mat="brass")
+
+        b = g.box(size=[w, 0.5, 0.5], center=[0.0, 0.25, 0.0], name="b").tag_material(mat)
+        g.set_output(b, assertions=["is_manifold == true", "is_watertight == true"])
+
+        with tempfile.TemporaryDirectory(prefix="polyi_kit_sdk_") as tmp:
+            kit_path = Path(tmp) / "test_kit.toml"
+            g.save(kit_path)
+
+            info = self.polyi.kit_info(kit_path)
+            self.assertEqual(info["meta"]["name"], "SDK Test Kit")
+            self.assertEqual(info["params"]["w"]["min"], 0.5)
+            self.assertEqual(info["params"]["mat"]["choices"], ["steel", "brass"])
+            self.assertIn("narrow", info["presets"])
+
+            # Verify --preset and --allow-out-of-range CLI wrappers
+            ev_preset = self.polyi.eval(kit_path, preset="narrow")
+            self.assertAlmostEqual(ev_preset["bounds"]["size"][0], 0.5, places=4)
+            ev_oor = self.polyi.eval(kit_path, params={"w": 2.5}, allow_out_of_range=True)
+            self.assertAlmostEqual(ev_oor["bounds"]["size"][0], 2.5, places=4)
+            val_preset = self.polyi.validate(kit_path, preset="narrow", strict=True)
+            self.assertTrue(val_preset["strict_passed"])
+
+            ver = self.polyi.kit_verify(kit_path, extremes=True, random=2, strict=True, detect_intersections=True)
+            self.assertTrue(ver["passed"])
+
+            # Verify McpClient.compare_nodes and find_first_regression accept Graph & Path directly
+            g_reg = Graph()
+            base = g_reg.box(size=[1.0, 0.2, 1.0], center=[0.0, 0.1, 0.0], name="base")
+            floater = g_reg.box(size=[0.2, 0.2, 0.2], center=[0.0, 1.5, 0.0], name="floater")
+            bad = g_reg.merge(base, floater, name="bad_merge")
+            g_reg.set_output(bad)
+            with McpClient(root=tmp, binary=self.polyi.binary) as mcp:
+                mver = mcp.verify_kit(path=Path("test_kit.toml"), extremes=True, strict=True, detect_intersections=True)
+                self.assertTrue(mver["passed"])
+                cmp_res = mcp.compare_nodes(
+                    "base",
+                    "bad_merge",
+                    graph=g_reg,
+                    auto_focus_path=Path("cmp_focus.png"),
+                )
+                self.assertTrue(cmp_res["diff"]["regressed"])
+                self.assertTrue((Path(tmp) / "cmp_focus.png").is_file())
+                reg_res = mcp.find_first_regression(
+                    "bad_merge",
+                    graph=g_reg,
+                    strict=True,
+                    auto_focus_path=Path("reg_focus.png"),
+                )
+                self.assertTrue(reg_res["regression"]["regressed"])
+                self.assertEqual(reg_res["regression"]["first_regression_node"], "bad_merge")
+                self.assertTrue((Path(tmp) / "reg_focus.png").is_file())
+                mcp.close_session(all_sessions=True)
+
+        # Verify v0.5.0 assertion helpers formatting
+        self.assertEqual(assert_group_contacts("a", "b"), 'group_contacts("a", "b") == true')
+        self.assertEqual(assert_group_distance("a", "b", "<=", 0.005), 'group_distance("a", "b") <= 0.005')
+
+    def test_v05_all_seven_geometry_driven_operators_and_waivers_e2e(self) -> None:
+        from polyinvoker import assert_group_contacts, assert_group_distance
+
+        with tempfile.TemporaryDirectory(prefix="polyi_v05_ops_") as tmp:
+            tmp_dir = Path(tmp)
+            # 1. Export a clean box to .obj so we exercise `import_obj` live!
+            g_host = Graph()
+            host_box = g_host.box(size=[1.2, 0.8, 1.0], center=[0.0, 0.4, 0.0], name="host")
+            g_host.set_output(host_box)
+            obj_path = tmp_dir / "host.obj"
+            self.polyi.eval(g_host, out=obj_path)
+            self.assertTrue(obj_path.is_file())
+
+            # 2. Build a reusable external subgraph invoked via `for_each` + `subgraph("*.toml")`
+            sg = Subgraph("facet_plate", input_ports=["piece"])
+            bnd = sg.extract_curves(sg.input("piece"), mode="boundary", name="bnd")
+            inset = sg.offset_curve(bnd, mode="offset", distance=-0.06, plane_normal=[0.0, 1.0, 0.0], name="inset")
+            framed = sg.orient_frame(inset, up_axis=[0.0, 1.0, 0.0], name="framed")
+            plate = sg.extrude(framed, mode="direction", direction=[0.0, 1.0, 0.0], distance=0.025, name="plate")
+            plate_g = sg.group_by_expr(plate, domain="primitive", group_name="mounted_plates", expr="1", name="plate_g")
+            sg.set_output(plate_g)
+            sg_path = tmp_dir / "facet_plate.toml"
+            sg.save(sg_path)
+
+            # 3. Main geometry-driven graph exercising import_obj, segment_regions, for_each,
+            #    extract_curves, offset_curve, orient_frame, surface_sample, and allow_float/allow_intersect!
+            g = Graph(inspection=Inspection(profile="mechanical", detect_intersections=True))
+            imported = g.import_obj(path=str(obj_path), name="imported")
+            host_g = g.group_by_expr(imported, domain="primitive", group_name="host_hull", expr="1", name="host_g")
+            regs = g.segment_regions(host_g, mode="planar", angle_threshold_deg=15.0, min_area=0.1, name="regs")
+            side_g = g.group_by_expr(
+                regs,
+                domain="primitive",
+                group_name="side_walls",
+                expr="abs(@N.y) < 0.2 && @region_area > 0.2",
+                name="side_g",
+            )
+            mounted = g.for_each(
+                sg_path.name,
+                side_g,
+                piece_attrib="region_id",
+                group="side_walls",
+                align_to_local_frame=True,
+                name="mounted",
+            )
+            # Surface sample points from top of host + verify semantic waivers
+            probe = g.grid(size=[0.2, 0.2], rows=2, cols=2, name="probe").move(0.0, 1.2, 0.0)
+            sampled = g.surface_sample(probe, host_g, snap_position=True, align_normal=True, name="sampled")
+            marker = g.box(size=[0.08, 0.08, 0.08], center=[0.0, 0.04, 0.0], name="marker")
+            studs = g.copy_to_points(marker, points=sampled, name="studs")
+            drone = g.box(size=[0.1, 0.1, 0.1], center=[0.0, 1.6, 0.0], name="drone").allow_float()
+            pin = g.box(size=[0.06, 0.3, 0.06], center=[0.0, 0.8, 0.0], name="pin").allow_intersect()
+            asm = g.merge(host_g, mounted, studs, drone, pin, name="asm")
+            g.set_output(
+                asm,
+                assertions=[
+                    "has_nan == false",
+                    "is_manifold == true",
+                    "is_watertight == true",
+                    "floating_components == 0",
+                    "waived_floating_components == 1",
+                    "intersecting_pairs == 0",
+                    "waived_intersecting_pairs >= 1",
+                    assert_group_contacts("mounted_plates", "host_hull"),
+                    assert_group_distance("mounted_plates", "host_hull", "<=", 0.001),
+                ],
+            )
+            main_path = tmp_dir / "main.toml"
+            g.save(main_path)
+            rep = self.polyi.eval(main_path)
+            self.assertTrue(rep["assertions_passed"], rep.get("assertion_results"))
+            self.assertEqual(rep["topology_health"]["floating_components"], 0)
+            self.assertEqual(rep["topology_health"]["waived_floating_components"], 1)
+            self.assertEqual(rep["topology_health"]["intersecting_pairs"], 0)
+            self.assertGreaterEqual(rep["topology_health"]["waived_intersecting_pairs"], 1)
+
+            # Also verify Graph.subgraph("facet_plate.toml", ...) auto-detects external .toml path!
+            g_sub = Graph()
+            rect = g_sub.grid(size=[0.6, 0.4], rows=2, cols=2, name="rect")
+            out_sub = g_sub.subgraph("facet_plate.toml", rect, name="called")
+            self.assertIn("path", g_sub.to_dict()["nodes"][out_sub.name])
+            g_sub.set_output(out_sub)
+            sub_caller = tmp_dir / "sub_caller.toml"
+            g_sub.save(sub_caller)
+            rep_sub = self.polyi.eval(sub_caller)
+            self.assertTrue(rep_sub["topology_health"]["is_watertight"])
+
+    def test_v05_external_review_scoped_waivers_planarity_and_for_each_policies(self) -> None:
+        from polyinvoker import assert_group_count, assert_no_skipped_assembly_checks
+
+        with tempfile.TemporaryDirectory(prefix="polyi_v05_ext_") as tmp:
+            tmp_dir = Path(tmp)
+            g = Graph(
+                inspection=Inspection(
+                    profile="mechanical",
+                    detect_intersections=True,
+                    allow_intersect_pairs=[("posts", "stringers")],
+                )
+            )
+            stringer = g.box(size=[0.2, 0.3, 1.0], center=[0.1, 0.15, 0.5], name="stringer").group_by_expr(
+                group_name="stringers", domain="primitive", expr="1", name="stringer_g"
+            )
+            post = g.box(size=[0.1, 0.85, 0.1], center=[0.1, 0.575, 0.45], name="post").group_by_expr(
+                group_name="posts", domain="primitive", expr="1", name="post_g"
+            )
+            rail = g.box(size=[0.08, 0.08, 1.0], center=[0.1, 0.96, 0.5], name="rail").group_by_expr(
+                group_name="rails", domain="primitive", expr="1", name="rail_g"
+            )
+            post_scoped = post.allow_intersect_with(["rails"], name="post_scoped")
+            asm = g.merge(stringer, post_scoped, rail, name="asm")
+            g.set_output(
+                asm,
+                assertions=[
+                    "is_watertight == true",
+                    "floating_components == 0",
+                    "intersecting_pairs == 0",
+                    "waived_intersecting_pairs == 2",
+                    assert_group_count("posts", "==", 6),
+                    assert_no_skipped_assembly_checks(),
+                ],
+            )
+            p = tmp_dir / "scoped.toml"
+            g.save(p)
+            rep = self.polyi.eval(p)
+            self.assertTrue(rep["assertions_passed"], rep.get("assertion_results"))
+            self.assertEqual(rep["topology_health"]["waived_intersecting_pairs"], 2)
+            self.assertEqual(rep["topology_health"]["intersecting_pairs"], 0)
+
+            # Verify new `for_each` parameters (`frame_alignment`, `on_error`, `on_empty`) compile & run cleanly
+            sg = Subgraph("pass_thru", input_ports=["piece"])
+            sg.set_output(sg.transform(sg.input("piece"), translate=[0.0, 0.0, 0.0], name="noop"))
+            g2 = Graph()
+            b = g2.box(size=[0.6, 1.4, 0.6], center=[0.0, 0.7, 0.0], name="tall_box")
+            regs = g2.segment_regions(
+                b,
+                mode="planar",
+                angle_threshold_deg=8.0,
+                max_plane_distance=0.0005,
+                frame_alignment="world_up",
+                name="regs",
+            )
+            fe = regs.for_each(
+                sg,
+                piece_attrib="region_id",
+                align_to_local_frame=True,
+                frame_alignment="world_up",
+                on_error="skip",
+                on_empty="error",
+                name="fe",
+            )
+            g2.set_output(fe, assertions=["detail.for_each_piece_count == 6", "detail.for_each_skipped_count == 0"])
+            p2 = tmp_dir / "fe_policies.toml"
+            g2.save(p2)
+            rep2 = self.polyi.eval(p2)
+            self.assertTrue(rep2["assertions_passed"], rep2.get("assertion_results"))
 
 
 if __name__ == "__main__":

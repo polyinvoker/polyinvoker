@@ -33,6 +33,7 @@ impl EvalLimits {
     pub const MAX_VHACD_HULLS: u32 = 64;
     pub const MAX_VHACD_VERTS_PER_HULL: u32 = 256;
     pub const MAX_NOISE_OCTAVES: u32 = 12;
+    pub const MAX_FOR_EACH_PIECES: usize = 1_024;
 
     /// Ensures an integer parameter falls within `[min, max]` without silent clamping.
     pub fn require_range_u32(

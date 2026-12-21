@@ -618,3 +618,110 @@ fn serve_builtin_demos_evaluate_and_accept_live_param_overrides() {
         srv.stop();
     }
 }
+
+#[test]
+fn serve_exposes_hda_meta_param_specs_and_applies_presets() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("polyinvoker_serve_hda_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let kit_path = tmp_dir.join("hda_box.toml");
+    fs::write(
+        &kit_path,
+        r#"
+[meta]
+name = "Studio Box Kit"
+version = "0.5.0"
+
+[params.width]
+default = 1.0
+min = 0.5
+max = 2.5
+step = 0.25
+description = "Box width"
+
+[presets.wide]
+width = 2.25
+
+[nodes.b]
+op = "box"
+size = ["$width", 0.5, 0.5]
+
+[output]
+target = "b"
+"#,
+    )
+    .unwrap();
+
+    let mut srv = RunningPreviewServer::start(ServeOptions {
+        input: kit_path.clone(),
+        demo: None,
+        node: None,
+        params: vec![],
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        renderer: PreviewRenderer::Offline,
+        open: false,
+        root: Some(tmp_dir.clone()),
+    })
+    .unwrap();
+
+    let (st, state_bytes) = http_request(srv.port, "GET", "/api/state", None);
+    assert_eq!(st, 200);
+    let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert_eq!(state_json["meta"]["name"], "Studio Box Kit");
+    assert_eq!(state_json["param_specs"]["width"]["min"], 0.5);
+    assert_eq!(state_json["param_specs"]["width"]["max"], 2.5);
+    assert_eq!(state_json["param_types"]["width"], "float");
+    assert_eq!(state_json["presets"]["wide"]["width"], 2.25);
+
+    let (st_eval, eval_bytes) =
+        http_request(srv.port, "POST", "/api/eval", Some(br#"{"preset":"wide"}"#));
+    assert_eq!(st_eval, 200);
+    let eval_json: Value = serde_json::from_slice(&eval_bytes).unwrap();
+    assert_eq!(eval_json["ok"], true);
+    assert_eq!(eval_json["params"]["width"], 2.25);
+    assert!((eval_json["report"]["bounds"]["size"][0].as_f64().unwrap() - 2.25).abs() < 1e-4);
+
+    // P1-B1: verify_kit --random must never panic with % 0 or overflow on extreme numeric ranges
+    let extreme_kit_src = r#"
+[params.huge_float]
+default = 1.0
+min = 0.0
+max = 1e30
+step = 1e-10
+
+[params.huge_int]
+default = 0
+min = -1e20
+max = 1e20
+
+[nodes.b]
+op = "box"
+size = [1.0, 1.0, 1.0]
+
+[output]
+target = "b"
+"#;
+    let extreme_ir = polyinvoker_dag::GraphIr::from_toml_str(extreme_kit_src).unwrap();
+    let kit_rep = crate::kit_cmd::verify_kit_with_engine(
+        &polyinvoker_dag::DagEngine::new(),
+        &extreme_ir,
+        "extreme_test",
+        &crate::kit_cmd::KitVerifyOptions {
+            extremes: true,
+            random: 5,
+            seed: 42,
+            strict: false,
+            allow_out_of_range: false,
+            node: None,
+            inspection: Default::default(),
+        },
+    )
+    .expect("extreme bounds random sampling must not panic");
+    assert!(kit_rep.passed);
+
+    srv.stop();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

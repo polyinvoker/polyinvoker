@@ -43,12 +43,18 @@ Any tolerance can also be overridden explicitly via `--contact-tolerance`, `--gr
 
 - **Errors (`passed = false`)**: `empty_geometry`, `nan_coordinates`, `degenerate_faces`, `non_manifold_edges`, `non_manifold_vertices`, `failed_assertion`.
 - **Warnings (`strict_passed = false`)**:
-  - `floating_component`: disconnected shells hovering beyond `contact_tolerance` / `ground_tolerance` (with localized `suggested_focus_bounds`).
-  - `component_intersection`: BVH-accelerated interior edge-triangle penetrations between separate components while ignoring flush surface contact (`intersections_truncated` warning emitted if > 64 pairs exist).
+  - `floating_component`: disconnected shells hovering beyond `contact_tolerance` / `ground_tolerance` (with localized `suggested_focus_bounds`; BVH-accelerated up to `65,536` components, emitting `assembly_checks_skipped` if ever exceeded rather than passing silently).
+  - `component_intersection`: BVH-accelerated interior edge-triangle penetrations between separate components while ignoring flush surface contact (`intersections_truncated` emitted if > 64 unwaived pairs exist; `waived_intersections_truncated` if > 4,096 waived pairs exist).
+  - `no_eligible_regions` / `for_each_skipped_pieces`: emitted when an upstream `for_each` matched 0 regions or skipped faulty pieces (`on_error = "skip"`).
   - `open_boundary_edges`: non-watertight boundary edges on closed-solid targets.
   - `uv_flipped_faces`: inverted UV winding when UV attributes are present.
   - `coplanar_overlapping_faces`, `stale_or_inverted_normals`, `collapsed_instance_prototype`: critical craft anomalies promoted to warnings so `--strict` catches them.
 - **Hints**: advisory craft diagnostics (`micro_floating_gap` when not already reported as `floating_component`, `unbeveled_sharp_box`, `heavy_instance_prototype`, etc.).
+- **Semantic Waivers (`v0.5+`)**: Tag intentionally hovering parts with `@allow_float = 1`, intentionally overlapping stylized clumps with `@allow_intersect = 1`, or **surgically waive specific pairs** via `@allow_intersect_with = "stringers,rails"` (Primitive/Point string attribute) or `[inspection].allow_intersect_pairs = [["posts", "stringers"], ...]` so strict validation still catches unexpected collisions against every other group (waived counts are tracked in `waived_floating_components` / `waived_intersecting_pairs`).
+- **Node Diffing & First-Regression Localization (`v0.5+`)**:
+  - Compare any two DAG nodes via `polyi diff graph.toml --before panel_extrude --after panel_bevel` (or MCP `compare_nodes`) to get exact element/topology deltas, `lost_groups`, `lost_attributes`, and localized `affected_region` + `suggested_focus_bounds`.
+  - Automatically walk DAG ancestors via `polyi inspect graph.toml --find-regression --watch-group top_zone --strict` (or MCP `find_first_regression`) to pinpoint the exact earliest node introducing a defect or dropping a watched semantic group.
+  - Assert inter-group contact and non-empty selections directly in `[output].assertions` via `group_count("vent_bezel") > 0`, `group_distance("vent_bezel", "hull_body") <= 0.0005`, `group_contacts("vent_louvers", "vent_bezel") == true`, or `detail.for_each_skipped_count == 0`.
 
 ## Reusable GitHub Action (`action.yml`)
 
@@ -66,7 +72,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-      - uses: polyinvoker/polyinvoker@v0.4.1
+      - uses: polyinvoker/polyinvoker@v0.5.0
         with:
           paths: assets/
           glob: "*.glb"

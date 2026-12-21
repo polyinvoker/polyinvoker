@@ -575,6 +575,30 @@ impl ServeState {
             SourceKind::BuiltinDemo => "builtin_demo",
             SourceKind::StaticGlb { .. } => "static_glb",
         };
+        let meta = self.template_ir.as_ref().and_then(|ir| ir.meta.as_ref());
+        let param_specs = self.template_ir.as_ref().map(|ir| &ir.param_specs);
+        let presets = self.template_ir.as_ref().map(|ir| &ir.presets);
+        let param_types: BTreeMap<&str, &'static str> = self
+            .default_params
+            .iter()
+            .map(|(k, v)| {
+                let ty = match v {
+                    Value::Null => "null",
+                    Value::Bool(_) => "bool",
+                    Value::Number(n) => {
+                        if n.is_i64() || n.is_u64() {
+                            "int"
+                        } else {
+                            "float"
+                        }
+                    }
+                    Value::String(_) => "string",
+                    Value::Array(_) => "array",
+                    Value::Object(_) => "object",
+                };
+                (k.as_str(), ty)
+            })
+            .collect();
         json!({
             "revision": self.revision,
             "title": self.title,
@@ -582,7 +606,11 @@ impl ServeState {
             "default_renderer": self.default_renderer.as_str(),
             "target": self.active_target,
             "available_nodes": self.available_nodes,
+            "meta": meta,
             "default_params": self.default_params,
+            "param_types": param_types,
+            "param_specs": param_specs,
+            "presets": presets,
             "params": self.active_params,
             "report": self.current_report,
             "glb_bytes": self.current_glb_bytes.len(),
@@ -595,6 +623,8 @@ impl ServeState {
 struct EvalRequest {
     #[serde(default)]
     params: Option<BTreeMap<String, Value>>,
+    #[serde(default)]
+    preset: Option<String>,
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
@@ -641,9 +671,29 @@ fn try_reload_from_disk_lockfree(state: &Arc<Mutex<ServeState>>, update_lock: &A
             last_mtime,
             ..
         } => {
+            if let Some(ref root) = sandbox_root {
+                let Ok(canon_root) = fs::canonicalize(root) else {
+                    return;
+                };
+                let Ok(canon_file) = fs::canonicalize(&path) else {
+                    return;
+                };
+                if !canon_file.starts_with(&canon_root) {
+                    let mut st = lock_state(state);
+                    st.last_error = Some(format!(
+                        "refusing to reload '{}': path escapes sandbox root",
+                        path.display()
+                    ));
+                    st.revision += 1;
+                    return;
+                }
+            }
             let Ok(meta) = fs::metadata(&path) else {
                 return;
             };
+            if !meta.is_file() {
+                return;
+            }
             if meta.len() > MAX_SERVE_GLB_FILE_BYTES {
                 let mut st = lock_state(state);
                 st.last_error = Some(format!(
@@ -698,9 +748,29 @@ fn try_reload_from_disk_lockfree(state: &Arc<Mutex<ServeState>>, update_lock: &A
             last_bytes,
             ..
         } => {
+            if let Some(ref root) = sandbox_root {
+                let Ok(canon_root) = fs::canonicalize(root) else {
+                    return;
+                };
+                let Ok(canon_file) = fs::canonicalize(&path) else {
+                    return;
+                };
+                if !canon_file.starts_with(&canon_root) {
+                    let mut st = lock_state(state);
+                    st.last_error = Some(format!(
+                        "refusing to reload '{}': path escapes sandbox root",
+                        path.display()
+                    ));
+                    st.revision += 1;
+                    return;
+                }
+            }
             let Ok(meta) = fs::metadata(&path) else {
                 return;
             };
+            if !meta.is_file() {
+                return;
+            }
             if meta.len() > MAX_SERVE_GRAPH_FILE_BYTES {
                 let mut st = lock_state(state);
                 st.last_error = Some(format!(
@@ -780,6 +850,10 @@ fn try_reload_from_disk_lockfree(state: &Arc<Mutex<ServeState>>, update_lock: &A
             for (k, new_def) in &new_defaults {
                 if prev_defaults.get(k) == Some(new_def)
                     && let Some(cur_val) = prev_active.get(k)
+                    && parsed
+                        .param_specs
+                        .get(k)
+                        .is_none_or(|sp| sp.validate_value(k, cur_val).is_ok())
                 {
                     next_active.insert(k.clone(), cur_val.clone());
                 }
@@ -820,10 +894,18 @@ fn try_reload_from_disk_lockfree(state: &Arc<Mutex<ServeState>>, update_lock: &A
                     st.revision += 1;
                 }
                 Err(e) => {
+                    let fallback_target = next_target.or_else(|| {
+                        parsed
+                            .output
+                            .as_ref()
+                            .map(|o| o.target.clone())
+                            .filter(|t| parsed.nodes.contains_key(t))
+                    });
                     st.template_ir = Some(parsed);
-                    st.default_params = new_defaults;
-                    st.active_params = next_active;
+                    st.default_params = new_defaults.clone();
+                    st.active_params = new_defaults;
                     st.available_nodes = avail;
+                    st.active_target = fallback_target;
                     st.last_error = Some(format!("{e:#}"));
                     st.revision += 1;
                 }
@@ -854,11 +936,22 @@ fn apply_eval_request_lockfree(
         )
     };
 
-    let mut next_params = if req.reset_params {
+    let mut next_params = if req.reset_params || req.preset.is_some() {
         default_params
     } else {
         active_params
     };
+    if let Some(ref preset_name) = req.preset {
+        let preset_vals = ir.presets.get(preset_name).ok_or_else(|| {
+            anyhow!(
+                "unknown preset '{preset_name}' (available: {:?})",
+                ir.presets.keys().collect::<Vec<_>>()
+            )
+        })?;
+        for (k, v) in preset_vals {
+            next_params.insert(k.clone(), v.clone());
+        }
+    }
     if let Some(patch) = req.params {
         for (k, v) in patch {
             next_params.insert(k, v);
@@ -1267,11 +1360,7 @@ fn dispatch_http_request(
                 }
                 Err(e) => {
                     let err_msg = format!("{e:#}");
-                    let rev = {
-                        let mut st = lock_state(state);
-                        st.last_error = Some(err_msg.clone());
-                        st.revision
-                    };
+                    let rev = lock_state(state).revision;
                     let payload = serde_json::to_vec(&json!({
                         "ok": false,
                         "revision": rev,

@@ -253,6 +253,58 @@ fn geometry_to_manifold(
     }
 }
 
+fn empty_with_csg_metadata(
+    source_geos: &[&Geometry],
+    extra_prim_groups: &[&str],
+) -> Result<Geometry, OpError> {
+    let mut empty = Geometry::new();
+    for g in source_geos {
+        for (name, col) in &g.detail_attribs {
+            empty
+                .detail_attribs
+                .entry(name.clone())
+                .or_insert_with(|| col.clone());
+        }
+    }
+    let mut group_domains: BTreeMap<String, AttributeDomain> = BTreeMap::new();
+    for g in source_geos {
+        for (gname, grp) in &g.groups {
+            if extra_prim_groups.contains(&gname.as_str()) {
+                continue;
+            }
+            if let Some(&existing) = group_domains.get(gname) {
+                if existing != grp.domain {
+                    return Err(OpError::GroupDomainConflict {
+                        name: gname.clone(),
+                        first: existing,
+                        second: grp.domain,
+                    });
+                }
+            } else {
+                group_domains.insert(gname.clone(), grp.domain);
+            }
+        }
+    }
+    for (gname, domain) in group_domains {
+        let mask = match domain {
+            AttributeDomain::Detail => {
+                let any_sel = source_geos.iter().any(|g| {
+                    g.groups
+                        .get(&gname)
+                        .is_some_and(|grp| grp.domain == AttributeDomain::Detail && grp.contains(0))
+                });
+                vec![any_sel]
+            }
+            _ => Vec::new(),
+        };
+        empty.insert_group(gname, domain, mask)?;
+    }
+    for &gname in extra_prim_groups {
+        empty.insert_group(gname.to_string(), AttributeDomain::Primitive, Vec::new())?;
+    }
+    Ok(empty)
+}
+
 pub fn eval_boolean(inputs: &[&Geometry], params: &BooleanParams) -> Result<Geometry, OpError> {
     crate::limits::EvalLimits::require_range_f32(
         "boolean",
@@ -296,10 +348,7 @@ pub fn eval_boolean(inputs: &[&Geometry], params: &BooleanParams) -> Result<Geom
     }
 
     if result.is_empty() {
-        let mut empty = Geometry::new();
-        empty.insert_group("boolean_cut", AttributeDomain::Primitive, Vec::new())?;
-        empty.insert_group("boolean_keep", AttributeDomain::Primitive, Vec::new())?;
-        return Ok(empty);
+        return empty_with_csg_metadata(inputs, &["boolean_cut", "boolean_keep"]);
     }
 
     // Collapse sub-f32-epsilon sliver/collinear triangles inside Manifold's topology-preserving simplifier
@@ -528,21 +577,101 @@ fn manifold_to_geometry_with_provenance(
         out_geo.insert_attrib(AttributeDomain::Primitive, attr_name, col)?;
     }
 
+    // Propagate upstream Detail attributes (first-wins across source_geos, matching `merge`).
+    for g in source_geos {
+        for (name, col) in &g.detail_attribs {
+            out_geo
+                .detail_attribs
+                .entry(name.clone())
+                .or_insert_with(|| col.clone());
+        }
+    }
+
+    // Propagate upstream Primitive, Vertex & Detail groups across CSG topology via exact `tri_provenance`.
+    let mut group_domains: BTreeMap<String, AttributeDomain> = BTreeMap::new();
+    for g in source_geos {
+        for (gname, grp) in &g.groups {
+            if gname == cut_group_name || keep_group_name == Some(gname.as_str()) {
+                continue;
+            }
+            if let Some(&existing) = group_domains.get(gname) {
+                if existing != grp.domain {
+                    return Err(OpError::GroupDomainConflict {
+                        name: gname.clone(),
+                        first: existing,
+                        second: grp.domain,
+                    });
+                }
+            } else {
+                group_domains.insert(gname.clone(), grp.domain);
+            }
+        }
+    }
+    for (gname, domain) in &group_domains {
+        match domain {
+            AttributeDomain::Primitive => {
+                let mut mask = vec![false; out_tris.len()];
+                for (t_idx, &(inp_idx, src_prim)) in tri_provenance.iter().enumerate() {
+                    if let Some(src_geo) = source_geos.get(inp_idx)
+                        && let Some(src_grp) = src_geo.groups.get(gname)
+                        && src_grp.domain == AttributeDomain::Primitive
+                        && src_grp.contains(src_prim)
+                    {
+                        mask[t_idx] = true;
+                    }
+                }
+                out_geo.insert_group(gname.clone(), AttributeDomain::Primitive, mask)?;
+            }
+            AttributeDomain::Vertex => {
+                let mut vmask = vec![false; out_tris.len() * 3];
+                for (t_idx, &(inp_idx, src_prim)) in tri_provenance.iter().enumerate() {
+                    if let Some(src_geo) = source_geos.get(inp_idx)
+                        && let Some(src_grp) = src_geo.groups.get(gname)
+                        && src_grp.domain == AttributeDomain::Vertex
+                    {
+                        let r = src_geo.topology.prim_vertex_range(src_prim);
+                        let src_any = r.clone().any(|vi| src_grp.contains(vi));
+                        if src_any {
+                            vmask[t_idx * 3] = true;
+                            vmask[t_idx * 3 + 1] = true;
+                            vmask[t_idx * 3 + 2] = true;
+                        }
+                    }
+                }
+                out_geo.insert_group(gname.clone(), AttributeDomain::Vertex, vmask)?;
+            }
+            AttributeDomain::Detail => {
+                let any_sel = source_geos.iter().any(|g| {
+                    g.groups
+                        .get(gname)
+                        .is_some_and(|grp| grp.domain == AttributeDomain::Detail && grp.contains(0))
+                });
+                out_geo.insert_group(gname.clone(), AttributeDomain::Detail, vec![any_sel])?;
+            }
+            AttributeDomain::Point => {}
+        }
+    }
+
     out_geo.insert_group(cut_group_name, AttributeDomain::Primitive, is_cut_mask)?;
     if let Some(keep_name) = keep_group_name {
         out_geo.insert_group(keep_name, AttributeDomain::Primitive, is_keep_mask)?;
     }
 
-    // Reconstruct union of all Point domain attributes (e.g. @Cd, @ao, @wear) across source geometries
-    // via per-triangle provenance barycentric interpolation + deterministic wave BFS across cut caps.
-    let transferred_point_attribs = transfer_point_attribs_by_provenance(
-        out_geo.positions(),
-        &out_tris,
-        &tri_provenance,
-        source_geos,
-    );
+    // Reconstruct union of all Point domain attributes (e.g. @Cd, @ao, @wear) and Point groups
+    // across source geometries via per-triangle provenance barycentric interpolation + wave BFS.
+    let (transferred_point_attribs, transferred_point_groups) =
+        transfer_point_attribs_and_groups_by_provenance(
+            out_geo.positions(),
+            &out_tris,
+            &tri_provenance,
+            source_geos,
+            &group_domains,
+        );
     for (attr_name, col) in transferred_point_attribs {
         out_geo.insert_attrib(AttributeDomain::Point, attr_name, col)?;
+    }
+    for (gname, mask) in transferred_point_groups {
+        out_geo.insert_group(gname, AttributeDomain::Point, mask)?;
     }
 
     // Weld any sub-epsilon rounding duplicates produced when Manifold exports f64 -> f32 MeshGL
@@ -747,6 +876,9 @@ fn repair_degenerate_triangles_manifold(
                         }
                         tris[t_idx] = t1;
                         tris[t_opp] = t2;
+                        if opp_da > area_eps {
+                            provenance[t_idx] = provenance[t_opp];
+                        }
                         fixed = true;
                         break;
                     }
@@ -1229,12 +1361,15 @@ fn propagate_wave_bfs<T, F>(
     }
 }
 
-fn transfer_point_attribs_by_provenance(
+type TransferredPointData = (Vec<(String, AttributeColumn)>, Vec<(String, Vec<bool>)>);
+
+fn transfer_point_attribs_and_groups_by_provenance(
     out_positions: &[Vec3],
     out_tris: &[[u32; 3]],
     tri_provenance: &[(usize, usize)],
     source_geos: &[&Geometry],
-) -> Vec<(String, AttributeColumn)> {
+    group_domains: &BTreeMap<String, AttributeDomain>,
+) -> TransferredPointData {
     let mut point_schema: BTreeMap<String, AttributeType> = BTreeMap::new();
     for g in source_geos {
         for (k, col) in &g.point_attribs {
@@ -1252,8 +1387,17 @@ fn transfer_point_attribs_by_provenance(
                 .or_insert(dt);
         }
     }
-    if point_schema.is_empty() || out_positions.is_empty() {
-        return Vec::new();
+    let point_group_names: Vec<String> = group_domains
+        .iter()
+        .filter(|&(_, dom)| *dom == AttributeDomain::Point)
+        .map(|(name, _)| name.clone())
+        .collect();
+    if (point_schema.is_empty() && point_group_names.is_empty()) || out_positions.is_empty() {
+        let empty_groups = point_group_names
+            .into_iter()
+            .map(|n| (n, vec![false; out_positions.len()]))
+            .collect();
+        return (Vec::new(), empty_groups);
     }
 
     let num_vert = out_positions.len();
@@ -1593,7 +1737,66 @@ fn transfer_point_attribs_by_provenance(
         out_cols.push((attr_name, col));
     }
 
-    out_cols
+    let mut out_groups: Vec<(String, Vec<bool>)> = Vec::with_capacity(point_group_names.len());
+    for gname in point_group_names {
+        let mut mask = vec![false; num_vert];
+        let mut resolved = vec![false; num_vert];
+        let mut any_resolved = false;
+        let mut any_unresolved = false;
+        for (v, slot) in mask.iter_mut().enumerate() {
+            let mut best: Option<VertBaryHit> = None;
+            let mut consider = |h: VertBaryHit| {
+                let Some(grp) = source_geos[h.inp_idx].groups.get(&gname) else {
+                    return;
+                };
+                if grp.domain != AttributeDomain::Point {
+                    return;
+                }
+                match best {
+                    None => best = Some(h),
+                    Some(prev) => {
+                        let diff = h.dist_sq - prev.dist_sq;
+                        if diff < -1e-8 || (diff.abs() <= 1e-8 && h.inp_idx < prev.inp_idx) {
+                            best = Some(h);
+                        }
+                    }
+                }
+            };
+            if let Some(h) = primary_hit[v] {
+                consider(h);
+            }
+            if let Some(extras) = extra_hits.get(&v) {
+                for &h in extras {
+                    consider(h);
+                }
+            }
+            if let Some(h) = best
+                && let Some(grp) = source_geos[h.inp_idx].groups.get(&gname)
+            {
+                let mut sel_w = 0.0f32;
+                for c in 0..3 {
+                    if grp.contains(h.pts[c]) {
+                        sel_w += h.weights[c];
+                    }
+                }
+                *slot = sel_w >= 0.5 || grp.contains(dominant_corner(h.pts, h.weights));
+                resolved[v] = true;
+                any_resolved = true;
+            } else {
+                any_unresolved = true;
+            }
+        }
+        if any_resolved && any_unresolved {
+            let adj = adj_cache.get_or_insert_with(|| build_vertex_adjacency(num_vert, out_tris));
+            propagate_wave_bfs(&mut mask, &mut resolved, adj, |nbrs, cur| {
+                let ones = nbrs.iter().filter(|&&i| cur[i]).count();
+                ones * 2 >= nbrs.len()
+            });
+        }
+        out_groups.push((gname, mask));
+    }
+
+    (out_cols, out_groups)
 }
 
 // ============================================================================
@@ -2177,9 +2380,7 @@ fn try_partitioned_halfspace_clip(
     // neighbors into `straddle` only if their AABBs intersect within `band` of the plane — wait: since
     // `min_d > band` on untouched components, their AABBs CANNOT overlap ANY point within `[-band, +band]`!).
     if n_straddle == 0 && n_untouched == 0 {
-        let mut empty = Geometry::new();
-        empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
-        return Ok(Some(empty));
+        return Ok(Some(empty_with_csg_metadata(&[input], &["clip_cut"])?));
     }
 
     if n_straddle == 0 && n_discard == 0 {
@@ -2236,9 +2437,7 @@ fn try_partitioned_halfspace_clip(
     }
 
     if pieces.is_empty() {
-        let mut empty = Geometry::new();
-        empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
-        Ok(Some(empty))
+        Ok(Some(empty_with_csg_metadata(&[input], &["clip_cut"])?))
     } else if pieces.len() == 1 {
         Ok(Some(pieces.into_iter().next().unwrap()))
     } else {
@@ -2265,9 +2464,7 @@ fn eval_clip_manifold_core(
 
     let extract_half = |m: Manifold| -> Result<Geometry, OpError> {
         if m.is_empty() {
-            let mut empty = Geometry::new();
-            empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
-            return Ok(empty);
+            return empty_with_csg_metadata(&[input], &["clip_cut"]);
         }
         manifold_to_geometry_with_provenance(
             m,
@@ -2308,9 +2505,7 @@ fn eval_clip_manifold_core(
                     }
                 }
                 if pieces.is_empty() {
-                    let mut empty = Geometry::new();
-                    empty.insert_group("clip_cut", AttributeDomain::Primitive, Vec::new())?;
-                    empty
+                    empty_with_csg_metadata(&[input], &["clip_cut"])?
                 } else if pieces.len() == 1 {
                     pieces[0].clone()
                 } else {
@@ -3034,9 +3229,7 @@ pub fn eval_voronoi_fracture(
     }
 
     if piece_geos.is_empty() {
-        let mut empty = Geometry::new();
-        empty.insert_group("fracture_interior", AttributeDomain::Primitive, Vec::new())?;
-        return Ok(empty);
+        return empty_with_csg_metadata(inputs, &["fracture_interior"]);
     }
     let refs: Vec<&Geometry> = piece_geos.iter().collect();
     crate::modeling::eval_merge(&refs)

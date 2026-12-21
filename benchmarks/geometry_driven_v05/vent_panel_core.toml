@@ -1,0 +1,295 @@
+# Reusable Geometry-Driven Vent Panel Core Subgraph (v0.5.0 Benchmark Module)
+#
+# Shared UNMODIFIED across all 5 stages of the v0.5.0 Adaptability Benchmark:
+#   - Stage 1: Standard rectangular contour (0.60m x 0.40m)
+#   - Stage 2: Extreme parameter sweeps (+80% width / -30% height, 4:1, 1:2.5)
+#   - Stage 3: Topology mutations (Trapezoid, Regular/Irregular Hexagon, Concave L-Notch, Octagon)
+#   - Stage 4: Unseen external .glb hulls (invoked per planar facet via `for_each`)
+#   - Stage 5: 100-variant randomized batch production
+#
+# Input port `$contour`: ANY closed coplanar polyline curve on the XZ plane (Y = 0, normal +Y).
+
+input_ports = ["contour"]
+
+[params]
+edge_margin = 0.0
+span_x = 1.60
+span_z = 1.20
+frame_width = 0.040
+frame_depth = 0.028
+louver_pitch = 0.042
+louver_thick = 0.014
+rib_width = 0.014
+rib_spacing = 0.28
+bolt_pitch = 0.14
+bolt_radius = 0.0065
+bevel_width = 0.004
+
+# 1. Outer bezel contour (optionally inset by edge_margin for host-hull mounting) + inner aperture
+[nodes.outer_contour]
+op = "offset_curve"
+inputs = ["$contour"]
+mode = "offset"
+distance = "$eval(-edge_margin)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[nodes.inner_aperture]
+op = "offset_curve"
+inputs = ["outer_contour"]
+mode = "offset"
+distance = "$eval(-frame_width)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[nodes.bezel_raw]
+op = "extrude"
+inputs = ["outer_contour", "inner_aperture"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$frame_depth"
+
+[nodes.bezel_caps_grp]
+op = "group_by_expr"
+inputs = ["bezel_raw"]
+domain = "primitive"
+group_name = "bezel_caps"
+expr = "abs(@N.y) > 0.5"
+
+[nodes.bezel_beveled]
+op = "bevel"
+inputs = ["bezel_caps_grp"]
+group = "bezel_caps"
+width = "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)))"
+segments = 1
+angle_threshold_deg = 35.0
+
+[nodes.bezel_grp]
+op = "group_by_expr"
+inputs = ["bezel_beveled"]
+domain = "primitive"
+group_name = "vent_bezel"
+expr = "1"
+
+[nodes.bezel_mat]
+op = "tag"
+inputs = ["bezel_grp"]
+domain = "primitive"
+name = "material"
+value = "bezel_steel"
+
+[nodes.bezel_cd]
+op = "attrib_expr"
+inputs = ["bezel_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.15, 0.17, 0.20, 1.0);"
+
+# Derive exact XZ bounding-box center of ANY arbitrary (even off-origin) input contour
+[nodes.contour_center_attr]
+op = "attrib_expr"
+inputs = ["outer_contour"]
+domain = "point"
+expr = "@c_center = vec3(@bbox_center.x, 0.0, @bbox_center.z);"
+
+[nodes.contour_center_one]
+op = "blast"
+inputs = ["contour_center_attr"]
+domain = "point"
+expr = "@ptnum == 0"
+keep_selected = true
+
+[nodes.contour_center_pt]
+op = "attrib_expr"
+inputs = ["contour_center_one"]
+domain = "point"
+expr = "@P = @c_center; @N = vec3(0.0, 1.0, 0.0);"
+
+# 2. Adaptive vertical stiffening ribs clipped via Clipper2 to arbitrary inner_aperture
+[nodes.rib_proto]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  ["$eval(-rib_width * 0.5 - floor(max(1.0, span_x / rib_spacing) * 0.55) * rib_spacing)", 0.0, "$eval(-span_z * 0.70 - 0.5)"],
+  ["$eval( rib_width * 0.5 - floor(max(1.0, span_x / rib_spacing) * 0.55) * rib_spacing)", 0.0, "$eval(-span_z * 0.70 - 0.5)"],
+  ["$eval( rib_width * 0.5 - floor(max(1.0, span_x / rib_spacing) * 0.55) * rib_spacing)", 0.0, "$eval( span_z * 0.70 + 0.5)"],
+  ["$eval(-rib_width * 0.5 - floor(max(1.0, span_x / rib_spacing) * 0.55) * rib_spacing)", 0.0, "$eval( span_z * 0.70 + 0.5)"],
+]
+
+[nodes.rib_strips_local]
+op = "array"
+inputs = ["rib_proto"]
+count = "$eval(min(129, int(floor(max(1.0, span_x / rib_spacing) * 0.55)) * 2 + 1))"
+translate = ["$rib_spacing", 0.0, 0.0]
+
+[nodes.rib_strips]
+op = "copy_to_points"
+inputs = ["rib_strips_local", "contour_center_pt"]
+
+[nodes.ribs_2d]
+op = "offset_curve"
+inputs = ["rib_strips", "inner_aperture"]
+mode = "intersect"
+distance = -0.00008
+plane_normal = [0.0, 1.0, 0.0]
+
+[nodes.ribs_ext]
+op = "extrude"
+inputs = ["ribs_2d"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.42)"
+
+[nodes.ribs_placed]
+op = "transform"
+inputs = ["ribs_ext"]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + frame_depth * 0.03)", 0.0]
+
+[nodes.ribs_grp]
+op = "group_by_expr"
+inputs = ["ribs_placed"]
+domain = "primitive"
+group_name = "vent_ribs"
+expr = "1"
+
+[nodes.ribs_mat]
+op = "tag"
+inputs = ["ribs_grp"]
+domain = "primitive"
+name = "material"
+value = "dark_chassis"
+
+[nodes.ribs_cd]
+op = "attrib_expr"
+inputs = ["ribs_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.06, 0.07, 0.08, 1.0);"
+
+# 3. Adaptive horizontal louver slats clipped via Clipper2 to arbitrary inner_aperture
+[nodes.louver_proto]
+op = "curve"
+mode = "polyline"
+closed = true
+points = [
+  ["$eval(-span_x * 0.70 - 0.5)", 0.0, "$eval(-min(louver_thick, louver_pitch * 0.48) * 0.5 - floor(max(1.0, span_z / louver_pitch) * 0.60) * louver_pitch)"],
+  ["$eval( span_x * 0.70 + 0.5)", 0.0, "$eval(-min(louver_thick, louver_pitch * 0.48) * 0.5 - floor(max(1.0, span_z / louver_pitch) * 0.60) * louver_pitch)"],
+  ["$eval( span_x * 0.70 + 0.5)", 0.0, "$eval( min(louver_thick, louver_pitch * 0.48) * 0.5 - floor(max(1.0, span_z / louver_pitch) * 0.60) * louver_pitch)"],
+  ["$eval(-span_x * 0.70 - 0.5)", 0.0, "$eval( min(louver_thick, louver_pitch * 0.48) * 0.5 - floor(max(1.0, span_z / louver_pitch) * 0.60) * louver_pitch)"],
+]
+
+[nodes.louver_strips_local]
+op = "array"
+inputs = ["louver_proto"]
+count = "$eval(min(257, int(floor(max(1.0, span_z / louver_pitch) * 0.60)) * 2 + 1))"
+translate = [0.0, 0.0, "$louver_pitch"]
+
+[nodes.louver_strips]
+op = "copy_to_points"
+inputs = ["louver_strips_local", "contour_center_pt"]
+
+[nodes.louvers_2d]
+op = "offset_curve"
+inputs = ["louver_strips", "inner_aperture"]
+mode = "intersect"
+distance = -0.00008
+plane_normal = [0.0, 1.0, 0.0]
+
+[nodes.louvers_ext]
+op = "extrude"
+inputs = ["louvers_2d"]
+mode = "direction"
+direction = [0.0, 1.0, 0.0]
+distance = "$eval((frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.54)"
+
+[nodes.louvers_placed]
+op = "transform"
+inputs = ["louvers_ext"]
+translate = [0.0, "$eval(min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) + frame_depth * 0.036 + (frame_depth - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25)) - frame_depth * 0.07) * 0.42)", 0.0]
+
+[nodes.louvers_grp]
+op = "group_by_expr"
+inputs = ["louvers_placed"]
+domain = "primitive"
+group_name = "vent_louvers"
+expr = "1"
+
+[nodes.louvers_mat]
+op = "tag"
+inputs = ["louvers_grp"]
+domain = "primitive"
+name = "material"
+value = "anodized_louver"
+
+[nodes.louvers_cd]
+op = "attrib_expr"
+inputs = ["louvers_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.36, 0.40, 0.44, 1.0);"
+
+# 4. Uniform perimeter mounting bolts seated along bezel centerline
+[nodes.bolt_loop]
+op = "offset_curve"
+inputs = ["outer_contour"]
+mode = "offset"
+distance = "$eval(-frame_width * 0.5)"
+join_type = "miter"
+miter_limit = 3.0
+plane_normal = [0.0, 1.0, 0.0]
+
+[nodes.bolt_pts]
+op = "resample"
+inputs = ["bolt_loop"]
+segment_length = "$bolt_pitch"
+
+[nodes.bolt_pts_top]
+op = "transform"
+inputs = ["bolt_pts"]
+translate = [0.0, "$eval(frame_depth + min(0.00008, frame_depth * 0.003))", 0.0]
+
+[nodes.bolt_frames]
+op = "orient_frame"
+inputs = ["bolt_pts_top"]
+up_axis = [0.0, 1.0, 0.0]
+use_parallel_transport = false
+
+[nodes.bolt_proto]
+op = "cylinder"
+radius = "$eval(min(bolt_radius, (frame_width - 2.0 * min(bevel_width, min(frame_depth * 0.22, frame_width * 0.25))) * 0.40))"
+height = "$eval(min(0.006, frame_depth * 0.26))"
+segments = 6
+center = [0.0, "$eval(min(0.006, frame_depth * 0.26) * 0.5)", 0.0]
+
+[nodes.bolts_placed]
+op = "copy_to_points"
+inputs = ["bolt_proto", "bolt_frames"]
+align_to_normal = true
+
+[nodes.bolts_grp]
+op = "group_by_expr"
+inputs = ["bolts_placed"]
+domain = "primitive"
+group_name = "vent_bolts"
+expr = "1"
+
+[nodes.bolts_mat]
+op = "tag"
+inputs = ["bolts_grp"]
+domain = "primitive"
+name = "material"
+value = "stainless_bolt"
+
+[nodes.bolts_cd]
+op = "attrib_expr"
+inputs = ["bolts_mat"]
+domain = "point"
+expr = "@Cd = vec4(0.68, 0.72, 0.76, 1.0);"
+
+[nodes.panel_merged]
+op = "merge"
+inputs = ["bezel_cd", "ribs_cd", "louvers_cd", "bolts_cd"]
+source_attrib = "vent_part"
+
+[output]
+target = "panel_merged"

@@ -5,7 +5,7 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use polyinvoker_inspect::InspectionOptions;
-use polyinvoker_ops::{OperatorParams, SubgraphParams};
+use polyinvoker_ops::{ForEachParams, OperatorParams, SubgraphParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,6 +19,220 @@ pub struct NodeDef {
     pub inputs: Vec<String>,
     #[serde(flatten)]
     pub params: OperatorParams,
+}
+
+/// Optional declarative metadata block (`[meta]`) for reusable kits / HDA generators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GraphMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+/// Optional rich parameter specification declared via `[params.<name>]` tables in Graph IR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParamSpec {
+    pub default: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl ParamSpec {
+    fn json_kind_label(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    fn validate_bounds_only(&self, key: &str, val: &Value) -> Result<(), DagError> {
+        if let Some(num) = val.as_f64() {
+            if let Some(lo) = self.min
+                && num < lo - 1e-9
+            {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {num} is below declared min ({lo})"
+                )));
+            }
+            if let Some(hi) = self.max
+                && num > hi + 1e-9
+            {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {num} exceeds declared max ({hi})"
+                )));
+            }
+        } else if self.min.is_some() || self.max.is_some() {
+            return Err(DagError::Param(format!(
+                "parameter '{key}' expects a numeric value because min/max bounds are declared, got {val}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_spec(&self, key: &str) -> Result<(), DagError> {
+        if let Some(lo) = self.min
+            && !lo.is_finite()
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}].min must be finite"
+            )));
+        }
+        if let Some(hi) = self.max
+            && !hi.is_finite()
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}].max must be finite"
+            )));
+        }
+        if let (Some(lo), Some(hi)) = (self.min, self.max)
+            && lo > hi
+        {
+            return Err(DagError::Param(format!(
+                "[params.{key}] min ({lo}) must be <= max ({hi})"
+            )));
+        }
+        if let Some(st) = self.step {
+            if !st.is_finite() || st <= 0.0 {
+                return Err(DagError::Param(format!(
+                    "[params.{key}].step must be finite and > 0"
+                )));
+            }
+            if !self.default.is_number() {
+                return Err(DagError::Param(format!(
+                    "[params.{key}].step requires a numeric default value, got {}",
+                    self.default
+                )));
+            }
+        }
+        let expected_kind = Self::json_kind_label(&self.default);
+        for choice in &self.choices {
+            let choice_kind = Self::json_kind_label(choice);
+            if choice_kind != expected_kind {
+                return Err(DagError::Param(format!(
+                    "[params.{key}].choices entry {choice} ({choice_kind}) does not match default type ({expected_kind})"
+                )));
+            }
+            self.validate_bounds_only(key, choice)?;
+        }
+        self.validate_value(key, &self.default)
+    }
+
+    pub fn validate_value(&self, key: &str, val: &Value) -> Result<(), DagError> {
+        self.validate_bounds_only(key, val)?;
+        if !self.choices.is_empty() {
+            let matched = self.choices.iter().any(|c| {
+                c == val
+                    || match (c.as_f64(), val.as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() <= 1e-9,
+                        _ => false,
+                    }
+            });
+            if !matched {
+                return Err(DagError::Param(format!(
+                    "parameter '{key}' value {val} is not in declared choices {:?}",
+                    self.choices
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+type SplitParams = (BTreeMap<String, Value>, BTreeMap<String, ParamSpec>);
+
+fn is_param_spec_meta_key(k: &str) -> bool {
+    matches!(k, "min" | "max" | "step" | "choices" | "description")
+}
+
+fn split_rich_params(raw_params: BTreeMap<String, Value>) -> Result<SplitParams, DagError> {
+    let mut flat = BTreeMap::new();
+    let mut specs = BTreeMap::new();
+    for (k, v) in raw_params {
+        if let Some(obj) = v.as_object() {
+            if obj.contains_key("default") {
+                let spec: ParamSpec = serde_json::from_value(v).map_err(|e| {
+                    DagError::Param(format!("failed to parse [params.{k}] specification: {e}"))
+                })?;
+                spec.validate_spec(&k)?;
+                flat.insert(k.clone(), spec.default.clone());
+                specs.insert(k, spec);
+                continue;
+            }
+            if !obj.is_empty() && obj.keys().all(|mk| is_param_spec_meta_key(mk)) {
+                return Err(DagError::Param(format!(
+                    "[params.{k}] declares parameter metadata ({:?}) but is missing required 'default' field",
+                    obj.keys().collect::<Vec<_>>()
+                )));
+            }
+        }
+        flat.insert(k, v);
+    }
+    Ok((flat, specs))
+}
+
+fn validate_presets_map(
+    presets: &BTreeMap<String, BTreeMap<String, Value>>,
+    flat_params: &BTreeMap<String, Value>,
+    param_specs: &BTreeMap<String, ParamSpec>,
+) -> Result<(), DagError> {
+    let declared_keys: Vec<&str> = flat_params.keys().map(String::as_str).collect();
+    for (preset_name, preset_vals) in presets {
+        for (pk, pv) in preset_vals {
+            if !flat_params.contains_key(pk) {
+                return Err(DagError::Param(format!(
+                    "preset '{preset_name}' references unknown {}",
+                    format_missing_key("parameter", pk, &declared_keys)
+                )));
+            }
+            if let Some(spec) = param_specs.get(pk) {
+                spec.validate_value(pk, pv)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serialize_ordered_params_map<S>(
+    params: &BTreeMap<String, Value>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(params.len()))?;
+    for (k, v) in params {
+        if !v.is_object() {
+            map.serialize_entry(k, v)?;
+        }
+    }
+    for (k, v) in params {
+        if v.is_object() {
+            map.serialize_entry(k, v)?;
+        }
+    }
+    map.end()
 }
 
 /// Target node, verification assertions, and optional glTF root `node.extras` for graph evaluation.
@@ -41,12 +255,22 @@ pub struct OutputSpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubgraphDef {
+    /// Optional metadata block when a standalone kit file is imported as an external subgraph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<GraphMeta>,
     /// Optional explicit input port names (defaults to `["in"]` when 1 input is supplied, plus positional `$0..$N`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_ports: Option<Vec<String>>,
-    /// Declared parameter table with default values.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// Declared parameter table with default values (supports plain values or `{ default, min, max, step, choices, description }`).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "serialize_ordered_params_map"
+    )]
     pub params: BTreeMap<String, Value>,
+    /// Optional named parameter presets (preserved when loading a standalone kit as a subgraph).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, Value>>,
     /// Nested inline subgraphs usable within this module.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subgraphs: BTreeMap<String, SubgraphDef>,
@@ -67,6 +291,8 @@ impl SubgraphDef {
                 source,
             })?;
         }
+        let (flat_params, param_specs) = split_rich_params(self.params.clone())?;
+        validate_presets_map(&self.presets, &flat_params, &param_specs)?;
         for (child_name, child_def) in &self.subgraphs {
             child_def.validate_inspection(&format!("{label}.{child_name}"))?;
         }
@@ -84,13 +310,41 @@ impl SubgraphDef {
     }
 }
 
+/// Captured lexical subgraph scope for an expanded `for_each` node so module-local
+/// `[subgraphs.*]` and `base_dir` survive `expand_subgraphs()` without parent shadowing.
+#[derive(Debug, Clone)]
+pub(crate) struct ForEachScope {
+    pub(crate) inline_subgraphs: BTreeMap<String, SubgraphDef>,
+    pub(crate) base_dir: Option<PathBuf>,
+}
+
+/// Pre-resolved `for_each` subgraph definition loaded once before the piece loop.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedForEachTarget {
+    pub(crate) sub_def: SubgraphDef,
+    pub(crate) sub_id: String,
+    pub(crate) next_dir: Option<PathBuf>,
+    pub(crate) scope_subgraphs: BTreeMap<String, SubgraphDef>,
+    pub(crate) scope_base_dir: Option<PathBuf>,
+    pub(crate) declared_params: BTreeMap<String, Value>,
+}
+
 /// Flat SSA-style declarative Graph IR serializable to/from TOML and JSON.
 #[derive(Debug, Clone, JsonSchema)]
 pub struct GraphIr {
+    /// Optional declarative kit metadata (`[meta]`: name, version, description, tags, author).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<GraphMeta>,
     /// Optional top-level parameters with default values. Referenced inside `[nodes.*]` and `[output]`
     /// as `"$name"` (typed replacement) or `"${name}"` (string/expression interpolation).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// Rich parameter specifications (`min`, `max`, `step`, `choices`, `description`) parsed from `[params.<name>]` tables.
+    #[serde(skip)]
+    pub param_specs: BTreeMap<String, ParamSpec>,
+    /// Named parameter presets (`[presets.<name>]`) for one-click studio switching and `polyi kit verify`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub presets: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub subgraphs: BTreeMap<String, SubgraphDef>,
     pub nodes: BTreeMap<String, NodeDef>,
@@ -102,6 +356,12 @@ pub struct GraphIr {
     pub base_dir: Option<PathBuf>,
     #[serde(skip)]
     pub sandbox_root: Option<PathBuf>,
+    #[serde(skip)]
+    default_params: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub(crate) is_expanded: bool,
+    #[serde(skip)]
+    pub(crate) for_each_scopes: BTreeMap<String, ForEachScope>,
     #[serde(skip)]
     raw_nodes: Option<BTreeMap<String, Value>>,
     #[serde(skip)]
@@ -122,10 +382,43 @@ enum OutputSerRef<'a> {
     Concrete(&'a OutputSpec),
 }
 
+struct OrderedParams(Vec<(String, Value)>);
+
+impl OrderedParams {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for OrderedParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (k, v) in &self.0 {
+            if !v.is_object() {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        for (k, v) in &self.0 {
+            if v.is_object() {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 struct GraphIrSer<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meta: Option<&'a GraphMeta>,
+    #[serde(skip_serializing_if = "OrderedParams::is_empty")]
+    params: OrderedParams,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    params: &'a BTreeMap<String, Value>,
+    presets: &'a BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     subgraphs: &'a BTreeMap<String, SubgraphDef>,
     nodes: NodesSerRef<'a>,
@@ -149,8 +442,22 @@ impl Serialize for GraphIr {
             (None, Some(out)) => Some(OutputSerRef::Concrete(out)),
             (None, None) => None,
         };
+        let mut ser_params = Vec::with_capacity(self.params.len());
+        for (k, v) in &self.params {
+            if let Some(spec) = self.param_specs.get(k) {
+                // Keep declared `spec.default` authoritative so runtime overrides (including
+                // `--allow-out-of-range`) never corrupt the kit schema or produce unparseable TOML.
+                if let Ok(sv) = serde_json::to_value(spec) {
+                    ser_params.push((k.clone(), sv));
+                    continue;
+                }
+            }
+            ser_params.push((k.clone(), v.clone()));
+        }
         GraphIrSer {
-            params: &self.params,
+            meta: self.meta.as_ref(),
+            params: OrderedParams(ser_params),
+            presets: &self.presets,
             subgraphs: &self.subgraphs,
             nodes,
             output,
@@ -162,7 +469,10 @@ impl Serialize for GraphIr {
 
 impl PartialEq for GraphIr {
     fn eq(&self, other: &Self) -> bool {
-        self.params == other.params
+        self.meta == other.meta
+            && self.params == other.params
+            && self.param_specs == other.param_specs
+            && self.presets == other.presets
             && self.subgraphs == other.subgraphs
             && self.nodes == other.nodes
             && self.output == other.output
@@ -176,7 +486,11 @@ impl PartialEq for GraphIr {
 #[serde(deny_unknown_fields)]
 struct GraphIrWire {
     #[serde(default)]
+    meta: Option<GraphMeta>,
+    #[serde(default)]
     params: BTreeMap<String, Value>,
+    #[serde(default)]
+    presets: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default)]
     subgraphs: BTreeMap<String, SubgraphDef>,
     nodes: BTreeMap<String, Value>,
@@ -201,20 +515,45 @@ const MAX_GRAPH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_INTERPOLATED_STRING_BYTES: usize = 64 * 1024;
 
 fn read_bounded_graph_file(p: &Path) -> Result<String, DagError> {
-    let file = fs::File::open(p).map_err(|source| DagError::Io {
+    let pre_meta = fs::metadata(p).map_err(|source| DagError::Io {
         path: p.to_path_buf(),
         source,
     })?;
-    if let Ok(meta) = file.metadata()
-        && meta.len() > MAX_GRAPH_FILE_BYTES
-    {
+    if !pre_meta.is_file() {
+        return Err(DagError::Io {
+            path: p.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("'{}' is not a regular file", p.display()),
+            ),
+        });
+    }
+    if pre_meta.len() > MAX_GRAPH_FILE_BYTES {
         return Err(DagError::Io {
             path: p.to_path_buf(),
             source: std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "graph file size ({} bytes) exceeds maximum limit ({MAX_GRAPH_FILE_BYTES} bytes)",
-                    meta.len()
+                    pre_meta.len()
+                ),
+            ),
+        });
+    }
+    let file = fs::File::open(p).map_err(|source| DagError::Io {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    if let Ok(meta) = file.metadata()
+        && (!meta.is_file() || meta.len() > MAX_GRAPH_FILE_BYTES)
+    {
+        return Err(DagError::Io {
+            path: p.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "graph file '{}' is not a regular file within size limit ({MAX_GRAPH_FILE_BYTES} bytes)",
+                    p.display()
                 ),
             ),
         });
@@ -378,19 +717,28 @@ impl GraphIr {
         for (sg_name, sg_def) in &wire.subgraphs {
             sg_def.validate_inspection(sg_name)?;
         }
-        let has_templates = !wire.params.is_empty()
+        let (flat_params, param_specs) = split_rich_params(wire.params)?;
+        // Validate every declared preset's keys & bounds upfront!
+        validate_presets_map(&wire.presets, &flat_params, &param_specs)?;
+        let has_templates = !flat_params.is_empty()
             || wire.nodes.values().any(value_uses_param_syntax)
             || wire.output.as_ref().is_some_and(value_uses_param_syntax);
         let (nodes, output) =
-            resolve_nodes_and_output_with_params(&wire.nodes, wire.output.as_ref(), &wire.params)?;
+            resolve_nodes_and_output_with_params(&wire.nodes, wire.output.as_ref(), &flat_params)?;
         Ok(Self {
-            params: wire.params,
+            meta: wire.meta,
+            default_params: flat_params.clone(),
+            params: flat_params,
+            param_specs,
+            presets: wire.presets,
             subgraphs: wire.subgraphs,
             nodes,
             output,
             inspection: wire.inspection,
             base_dir: None,
             sandbox_root: None,
+            is_expanded: false,
+            for_each_scopes: BTreeMap::new(),
             raw_nodes: has_templates.then_some(wire.nodes),
             raw_output: if has_templates { wire.output } else { None },
         })
@@ -451,12 +799,37 @@ impl GraphIr {
     }
 
     /// Mutates declared top-level `[params]` in place and re-resolves concrete node definitions.
+    /// Validates overrides against any declared `[params.<name>]` `min`/`max`/`choices` constraints.
     pub fn set_params(&mut self, overrides: &BTreeMap<String, Value>) -> Result<(), DagError> {
+        self.set_params_with_bounds(overrides, true)
+    }
+
+    /// Returns the original declared default values of all top-level `[params]`.
+    pub fn default_params(&self) -> &BTreeMap<String, Value> {
+        &self.default_params
+    }
+
+    /// Resets top-level `[params]` back to their originally declared default values and re-resolves nodes.
+    pub fn reset_params_to_defaults(&mut self) -> Result<(), DagError> {
+        if self.default_params.is_empty() || self.params == self.default_params {
+            return Ok(());
+        }
+        let defaults = self.default_params.clone();
+        self.set_params_with_bounds(&defaults, false)
+    }
+
+    /// Mutates declared top-level `[params]` in place, optionally bypassing `min`/`max`/`choices` checks.
+    /// Atomic: if template resolution fails, `self.params` and `self.nodes` remain unchanged.
+    pub fn set_params_with_bounds(
+        &mut self,
+        overrides: &BTreeMap<String, Value>,
+        enforce_bounds: bool,
+    ) -> Result<(), DagError> {
         if overrides.is_empty() {
             return Ok(());
         }
         let declared: Vec<&str> = self.params.keys().map(String::as_str).collect();
-        for k in overrides.keys() {
+        for (k, v) in overrides {
             if !self.params.contains_key(k) {
                 return Err(DagError::Param(format_missing_key(
                     "declared top-level [params] key",
@@ -464,23 +837,56 @@ impl GraphIr {
                     &declared,
                 )));
             }
+            if enforce_bounds && let Some(spec) = self.param_specs.get(k) {
+                spec.validate_value(k, v)?;
+            }
         }
+        let mut next_params = self.params.clone();
         for (k, v) in overrides {
-            self.params.insert(k.clone(), v.clone());
+            next_params.insert(k.clone(), v.clone());
         }
 
         if let Some(raw_nodes) = &self.raw_nodes {
             let (nodes, resolved_output) = resolve_nodes_and_output_with_params(
                 raw_nodes,
                 self.raw_output.as_ref(),
-                &self.params,
+                &next_params,
             )?;
             self.nodes = nodes;
             if let Some(out) = resolved_output {
                 self.output = Some(out);
             }
         }
+        self.params = next_params;
+        self.is_expanded = false;
+        self.for_each_scopes.clear();
         Ok(())
+    }
+
+    /// Applies a named `[presets.<name>]` override set onto this graph.
+    pub fn apply_preset(&mut self, preset_name: &str) -> Result<(), DagError> {
+        self.apply_preset_with_overrides(preset_name, &BTreeMap::new(), true)
+    }
+
+    /// Atomically applies a named `[presets.<name>]` merged with additional `overrides` in a single pass.
+    pub fn apply_preset_with_overrides(
+        &mut self,
+        preset_name: &str,
+        overrides: &BTreeMap<String, Value>,
+        enforce_bounds: bool,
+    ) -> Result<(), DagError> {
+        let Some(mut combined) = self.presets.get(preset_name).cloned() else {
+            let available: Vec<&str> = self.presets.keys().map(String::as_str).collect();
+            return Err(DagError::Param(format_missing_key(
+                "preset",
+                preset_name,
+                &available,
+            )));
+        };
+        for (k, v) in overrides {
+            combined.insert(k.clone(), v.clone());
+        }
+        self.set_params_with_bounds(&combined, enforce_bounds)
     }
 
     /// Inserts or replaces a node in both concrete `nodes` and the underlying parameterized template (if active).
@@ -506,6 +912,8 @@ impl GraphIr {
 
         let node_def = parse_node_def_with_hints(&name, val)?;
         self.nodes.insert(name, node_def);
+        self.is_expanded = false;
+        self.for_each_scopes.clear();
         Ok(())
     }
 
@@ -628,16 +1036,24 @@ impl GraphIr {
     /// (`<call_node>__<inner_node>`, with the subgraph's output node bound directly to `<call_node>`),
     /// enabling granular per-inner-node content-addressed caching across incremental parameter tweaks.
     pub fn expand_subgraphs(&self) -> Result<Cow<'_, GraphIr>, DagError> {
+        if self.is_expanded {
+            return Ok(Cow::Borrowed(self));
+        }
         let needs_import_resolve = (self.base_dir.is_some() || self.sandbox_root.is_some())
-            && self
-                .nodes
-                .values()
-                .any(|n| matches!(n.params, OperatorParams::ImportGlb(_)));
+            && self.nodes.values().any(|n| {
+                matches!(
+                    n.params,
+                    OperatorParams::ImportGlb(_)
+                        | OperatorParams::ImportObj(_)
+                        | OperatorParams::ForEach(_)
+                )
+            });
         if !self.has_subgraph_calls() && !needs_import_resolve {
             return Ok(Cow::Borrowed(self));
         }
 
         let mut expanded_nodes = BTreeMap::new();
+        let mut expanded_fe_scopes = BTreeMap::new();
         let mut expansion_steps = 0usize;
         let ctx = ExpandCtx {
             inline_subgraphs: &self.subgraphs,
@@ -654,20 +1070,161 @@ impl GraphIr {
                 &mut expansion_steps,
                 &mut Vec::new(),
                 &mut expanded_nodes,
+                &mut expanded_fe_scopes,
             )?;
         }
 
         Ok(Cow::Owned(GraphIr {
+            meta: self.meta.clone(),
             params: self.params.clone(),
-            subgraphs: BTreeMap::new(),
+            default_params: self.default_params.clone(),
+            param_specs: self.param_specs.clone(),
+            presets: self.presets.clone(),
+            subgraphs: self.subgraphs.clone(),
             nodes: expanded_nodes,
             output: self.output.clone(),
             inspection: self.inspection.clone(),
             base_dir: self.base_dir.clone(),
             sandbox_root: self.sandbox_root.clone(),
+            is_expanded: true,
+            for_each_scopes: expanded_fe_scopes,
             raw_nodes: None,
             raw_output: None,
         }))
+    }
+
+    /// Resolves and validates the target subgraph for a `for_each` node ONCE prior to iterating over
+    /// pieces (eliminating per-piece disk I/O + TOCTOU races and validating even 0-piece inputs).
+    pub(crate) fn resolve_for_each_target(
+        &self,
+        call_node: &str,
+        params: &ForEachParams,
+    ) -> Result<ResolvedForEachTarget, DagError> {
+        let scope = self.for_each_scopes.get(call_node);
+        let scope_subgraphs = scope
+            .map(|s| &s.inline_subgraphs)
+            .unwrap_or(&self.subgraphs);
+        let scope_base_dir = scope
+            .map(|s| s.base_dir.as_deref())
+            .unwrap_or(self.base_dir.as_deref());
+
+        // When `self.is_expanded` is true, `expand_node_into` has already resolved `params.path`
+        // relative to `scope_base_dir` (and sandbox-canonicalized if sandboxed). Passing `None`
+        // prevents double-joining relative `base_dir` (e.g. `subdir/subdir/panel.toml`).
+        let path_resolve_base = if self.is_expanded && params.path.is_some() {
+            None
+        } else {
+            scope_base_dir
+        };
+
+        let base_call = SubgraphParams {
+            path: params.path.clone(),
+            subgraph: params.subgraph.clone(),
+            args: params.args.clone(),
+        };
+        let (sub_def, sub_id, next_dir) = resolve_subgraph_def(
+            call_node,
+            &base_call,
+            scope_subgraphs,
+            path_resolve_base,
+            self.sandbox_root.as_deref(),
+        )?;
+
+        let (declared_params, param_specs) = split_rich_params(sub_def.params.clone())?;
+        for (arg_k, arg_v) in &params.args {
+            if !declared_params.contains_key(arg_k) {
+                let valid: Vec<&str> = declared_params.keys().map(String::as_str).collect();
+                return Err(DagError::Subgraph {
+                    node: call_node.to_string(),
+                    message: format!(
+                        "unknown argument '{arg_k}' passed to subgraph '{sub_id}' (declared params: {valid:?})"
+                    ),
+                });
+            }
+            if let Some(spec) = param_specs.get(arg_k) {
+                spec.validate_value(arg_k, arg_v)?;
+            }
+        }
+
+        Ok(ResolvedForEachTarget {
+            sub_def,
+            sub_id,
+            next_dir,
+            scope_subgraphs: scope_subgraphs.clone(),
+            scope_base_dir: scope_base_dir.map(Path::to_path_buf),
+            declared_params,
+        })
+    }
+
+    /// Instantiates a single concrete expanded `GraphIr` for one iteration of a `for_each` node
+    /// from an already-resolved [`ResolvedForEachTarget`], binding `placeholder_inputs` (`__fe_in_0`, ...)
+    /// and preserving module-local `[subgraphs.*]` and `next_dir`.
+    pub(crate) fn instantiate_for_each_iteration_from_resolved(
+        &self,
+        resolved: &ResolvedForEachTarget,
+        explicit_args: &BTreeMap<String, Value>,
+        placeholder_inputs: &[String],
+        auto_piece_params: &BTreeMap<String, Value>,
+    ) -> Result<GraphIr, DagError> {
+        let mut merged_args = explicit_args.clone();
+        for (k, v) in auto_piece_params {
+            if resolved.declared_params.contains_key(k) && !merged_args.contains_key(k) {
+                merged_args.insert(k.clone(), v.clone());
+            }
+        }
+
+        let target_name = "__fe_out";
+        let mut expanded_nodes = BTreeMap::new();
+        let mut expanded_fe_scopes = BTreeMap::new();
+        let mut expansion_steps = 0usize;
+        let effective_base_dir = resolved
+            .next_dir
+            .as_deref()
+            .or(resolved.scope_base_dir.as_deref());
+
+        let mut child_subgraphs = resolved.scope_subgraphs.clone();
+        for (k, v) in &resolved.sub_def.subgraphs {
+            child_subgraphs.insert(k.clone(), v.clone());
+        }
+
+        expand_resolved_subgraph_into(
+            target_name,
+            target_name,
+            placeholder_inputs,
+            &merged_args,
+            &resolved.sub_def,
+            &resolved.sub_id,
+            &child_subgraphs,
+            effective_base_dir,
+            self.sandbox_root.as_deref(),
+            0,
+            &mut expansion_steps,
+            &mut Vec::new(),
+            &mut expanded_nodes,
+            &mut expanded_fe_scopes,
+        )?;
+
+        Ok(GraphIr {
+            meta: None,
+            params: BTreeMap::new(),
+            default_params: BTreeMap::new(),
+            param_specs: BTreeMap::new(),
+            presets: BTreeMap::new(),
+            subgraphs: child_subgraphs,
+            nodes: expanded_nodes,
+            output: Some(OutputSpec {
+                target: target_name.to_string(),
+                assertions: Vec::new(),
+                extras: None,
+            }),
+            inspection: None,
+            base_dir: effective_base_dir.map(Path::to_path_buf),
+            sandbox_root: self.sandbox_root.clone(),
+            is_expanded: true,
+            for_each_scopes: expanded_fe_scopes,
+            raw_nodes: None,
+            raw_output: None,
+        })
     }
 
     /// Validates all node references and returns a deterministic topological ordering of all nodes.
@@ -818,7 +1375,7 @@ fn join_within_sandbox_lexical(anchor: &Path, rel: &Path, canon_root: &Path) -> 
     curr.starts_with(canon_root).then_some(curr)
 }
 
-fn resolve_existing_file_with_sandbox(
+pub(crate) fn resolve_existing_file_with_sandbox(
     raw_path: &str,
     base_dir: Option<&Path>,
     sandbox_root: Option<&Path>,
@@ -905,6 +1462,16 @@ fn resolve_existing_file_with_sandbox(
             message: format!("path '{}' escapes sandbox root", candidate.display()),
         });
     }
+    let meta = fs::metadata(&canon_file).map_err(|source| DagError::Io {
+        path: candidate.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(DagError::Subgraph {
+            node: node_ctx.to_string(),
+            message: format!("path '{}' is not a regular file", candidate.display()),
+        });
+    }
     if !allowed_exts.is_empty() {
         let ok_ext = canon_file
             .extension()
@@ -940,6 +1507,7 @@ fn expand_node_into(
     expansion_steps: &mut usize,
     active_stack: &mut Vec<String>,
     out_nodes: &mut BTreeMap<String, NodeDef>,
+    out_fe_scopes: &mut BTreeMap<String, ForEachScope>,
 ) -> Result<(), DagError> {
     let ExpandCtx {
         inline_subgraphs,
@@ -974,6 +1542,45 @@ fn expand_node_into(
             {
                 glb.path = dir.join(&glb.path).to_string_lossy().into_owned();
             }
+        } else if let OperatorParams::ImportObj(ref mut obj) = resolved_def.params {
+            if sandbox_root.is_some() {
+                let safe_path = resolve_existing_file_with_sandbox(
+                    &obj.path,
+                    base_dir,
+                    sandbox_root,
+                    output_name,
+                    &["obj"],
+                )?;
+                obj.path = safe_path.to_string_lossy().into_owned();
+            } else if let Some(dir) = base_dir
+                && Path::new(&obj.path).is_relative()
+            {
+                obj.path = dir.join(&obj.path).to_string_lossy().into_owned();
+            }
+        } else if let OperatorParams::ForEach(ref mut fe) = resolved_def.params {
+            if let Some(ref raw_path) = fe.path {
+                if sandbox_root.is_some() {
+                    let safe_path = resolve_existing_file_with_sandbox(
+                        raw_path,
+                        base_dir,
+                        sandbox_root,
+                        output_name,
+                        &["toml", "json"],
+                    )?;
+                    fe.path = Some(safe_path.to_string_lossy().into_owned());
+                } else if let Some(dir) = base_dir
+                    && Path::new(raw_path).is_relative()
+                {
+                    fe.path = Some(dir.join(raw_path).to_string_lossy().into_owned());
+                }
+            }
+            out_fe_scopes.insert(
+                output_name.to_string(),
+                ForEachScope {
+                    inline_subgraphs: inline_subgraphs.clone(),
+                    base_dir: base_dir.map(Path::to_path_buf),
+                },
+            );
         }
         if out_nodes.contains_key(output_name) {
             return Err(DagError::Subgraph {
@@ -997,9 +1604,50 @@ fn expand_node_into(
     let (sub_def, sub_id, next_base_dir) =
         resolve_subgraph_def(output_name, call, inline_subgraphs, base_dir, sandbox_root)?;
 
-    if active_stack.contains(&sub_id) {
+    // Combine parent inline subgraphs with any module-local inline subgraphs
+    let mut child_subgraphs = inline_subgraphs.clone();
+    for (k, v) in &sub_def.subgraphs {
+        child_subgraphs.insert(k.clone(), v.clone());
+    }
+
+    expand_resolved_subgraph_into(
+        output_name,
+        ns_prefix,
+        &node_def.inputs,
+        &call.args,
+        &sub_def,
+        &sub_id,
+        &child_subgraphs,
+        next_base_dir.as_deref().or(base_dir),
+        sandbox_root,
+        depth,
+        expansion_steps,
+        active_stack,
+        out_nodes,
+        out_fe_scopes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_resolved_subgraph_into(
+    output_name: &str,
+    ns_prefix: &str,
+    caller_inputs: &[String],
+    call_args: &BTreeMap<String, Value>,
+    sub_def: &SubgraphDef,
+    sub_id: &str,
+    child_subgraphs: &BTreeMap<String, SubgraphDef>,
+    effective_base_dir: Option<&Path>,
+    sandbox_root: Option<&Path>,
+    depth: usize,
+    expansion_steps: &mut usize,
+    active_stack: &mut Vec<String>,
+    out_nodes: &mut BTreeMap<String, NodeDef>,
+    out_fe_scopes: &mut BTreeMap<String, ForEachScope>,
+) -> Result<(), DagError> {
+    if active_stack.iter().any(|s| s == sub_id) {
         let mut chain = active_stack.clone();
-        chain.push(sub_id);
+        chain.push(sub_id.to_string());
         return Err(DagError::Subgraph {
             node: output_name.to_string(),
             message: format!("recursive subgraph cycle detected: {}", chain.join(" -> ")),
@@ -1025,34 +1673,35 @@ fn expand_node_into(
     // Validate input ports count & build port lookup map
     let mut port_map: BTreeMap<String, String> = BTreeMap::new();
     if let Some(ports) = &sub_def.input_ports {
-        if node_def.inputs.len() != ports.len() {
+        if caller_inputs.len() != ports.len() {
             return Err(DagError::Subgraph {
                 node: output_name.to_string(),
                 message: format!(
                     "subgraph '{sub_id}' expects {} input(s) {:?}, got {}",
                     ports.len(),
                     ports,
-                    node_def.inputs.len()
+                    caller_inputs.len()
                 ),
             });
         }
         for (idx, pname) in ports.iter().enumerate() {
             let clean = pname.trim_start_matches('$');
-            port_map.insert(clean.to_string(), node_def.inputs[idx].clone());
-            port_map.insert(idx.to_string(), node_def.inputs[idx].clone());
+            port_map.insert(clean.to_string(), caller_inputs[idx].clone());
+            port_map.insert(idx.to_string(), caller_inputs[idx].clone());
         }
     } else {
-        for (idx, caller_inp) in node_def.inputs.iter().enumerate() {
+        for (idx, caller_inp) in caller_inputs.iter().enumerate() {
             port_map.insert(idx.to_string(), caller_inp.clone());
         }
-        if node_def.inputs.len() == 1 {
-            port_map.insert("in".to_string(), node_def.inputs[0].clone());
+        if caller_inputs.len() == 1 {
+            port_map.insert("in".to_string(), caller_inputs[0].clone());
         }
     }
 
-    // Merge declared default params with caller's overrides (strictly rejecting undeclared arg names!)
-    let mut effective_params = sub_def.params.clone();
-    for (arg_k, arg_v) in &call.args {
+    // Merge declared default params (flattening rich `{ default, min, max, ... }` specs if present)
+    // with caller's overrides (strictly rejecting undeclared arg names!)
+    let (mut effective_params, sub_specs) = split_rich_params(sub_def.params.clone())?;
+    for (arg_k, arg_v) in call_args {
         if !effective_params.contains_key(arg_k) {
             let valid: Vec<&str> = effective_params.keys().map(String::as_str).collect();
             return Err(DagError::Subgraph {
@@ -1062,13 +1711,10 @@ fn expand_node_into(
                 ),
             });
         }
+        if let Some(spec) = sub_specs.get(arg_k) {
+            spec.validate_value(arg_k, arg_v)?;
+        }
         effective_params.insert(arg_k.clone(), arg_v.clone());
-    }
-
-    // Combine parent inline subgraphs with any module-local inline subgraphs
-    let mut child_subgraphs = inline_subgraphs.clone();
-    for (k, v) in &sub_def.subgraphs {
-        child_subgraphs.insert(k.clone(), v.clone());
     }
 
     let target_inner = sub_def.output.target.as_str();
@@ -1080,7 +1726,7 @@ fn expand_node_into(
         }
     };
 
-    active_stack.push(sub_id.clone());
+    active_stack.push(sub_id.to_string());
 
     for (inner_name, raw_node_val) in &sub_def.nodes {
         let expanded_name = map_inner_output_name(inner_name);
@@ -1136,7 +1782,7 @@ fn expand_node_into(
             &mut substituted_val,
             &effective_params,
             &expanded_name,
-            &sub_id,
+            sub_id,
         )?;
         if let Some(map) = substituted_val.as_object_mut() {
             map.insert(
@@ -1154,8 +1800,8 @@ fn expand_node_into(
             })?;
 
         let child_ctx = ExpandCtx {
-            inline_subgraphs: &child_subgraphs,
-            base_dir: next_base_dir.as_deref().or(base_dir),
+            inline_subgraphs: child_subgraphs,
+            base_dir: effective_base_dir,
             sandbox_root,
         };
         expand_node_into(
@@ -1167,6 +1813,7 @@ fn expand_node_into(
             expansion_steps,
             active_stack,
             out_nodes,
+            out_fe_scopes,
         )?;
     }
 

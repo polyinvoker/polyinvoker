@@ -271,9 +271,12 @@ fn cli_mcp_server_persistent_session_patch_cache_focus_render_and_quantized_expo
         }),
     );
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 12);
     assert!(tools.iter().any(|t| t["name"] == "list_operators"));
     assert!(tools.iter().any(|t| t["name"] == "validate_asset"));
+    assert!(tools.iter().any(|t| t["name"] == "verify_kit"));
+    assert!(tools.iter().any(|t| t["name"] == "compare_nodes"));
+    assert!(tools.iter().any(|t| t["name"] == "find_first_regression"));
     assert!(tools.iter().any(|t| t["name"] == "close_session"));
 
     // 2. eval_graph loads session 'ruin_session'
@@ -978,7 +981,10 @@ fn cli_kits_param_overrides_progressive_mcp_discovery_and_polyi_alias() {
     assert_eq!(cat_resp["result"]["isError"], false);
     let cat_payload: serde_json::Value =
         serde_json::from_str(cat_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(cat_payload["count"], 48);
+    assert_eq!(
+        cat_payload["count"],
+        polyinvoker_ops::operator_catalog().len()
+    );
 
     let op_resp = rpc_call(
         &mut stdin,
@@ -2003,6 +2009,118 @@ assertions = ["is_manifold == true", "is_watertight == true", "abs(bounds.min.y)
     let glob_json: serde_json::Value = serde_json::from_slice(&glob_out.stdout).unwrap();
     assert_eq!(glob_json["total_files"], 1);
     assert_eq!(glob_json["strict_passed"], true);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn cli_kit_info_and_verify_extremes_and_random() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("polyinvoker_cli_kit_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+
+    let kit_path = tmp_dir.join("crate_kit.toml");
+    let kit_src = r#"
+[meta]
+name = "Test HDA Crate"
+version = "0.5.0"
+description = "Parameterized test crate"
+tags = ["prop", "crate"]
+
+[params.width]
+default = 0.8
+min = 0.4
+max = 1.6
+step = 0.1
+description = "Outer width (m)"
+
+[params.height]
+default = 0.6
+min = 0.3
+max = 1.2
+step = 0.1
+
+[presets.compact]
+width = 0.4
+height = 0.3
+
+[presets.tall]
+width = 0.6
+height = 1.2
+
+[nodes.body]
+op = "box"
+size = ["$width", "$height", 0.6]
+center = [0.0, "$eval(height * 0.5)", 0.0]
+
+[nodes.out]
+op = "bevel"
+inputs = ["body"]
+width = 0.02
+segments = 1
+
+[output]
+target = "out"
+assertions = ["is_manifold == true", "is_watertight == true", "floating_components == 0"]
+"#;
+    fs::write(&kit_path, kit_src).unwrap();
+
+    let info_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args(["kit", "info", kit_path.to_str().unwrap(), "--compact"])
+        .output()
+        .unwrap();
+    assert!(
+        info_out.status.success(),
+        "kit info failed: {}",
+        String::from_utf8_lossy(&info_out.stderr)
+    );
+    let info_json: serde_json::Value = serde_json::from_slice(&info_out.stdout).unwrap();
+    assert_eq!(info_json["meta"]["name"], "Test HDA Crate");
+    assert_eq!(info_json["params"]["width"]["min"], 0.4);
+    assert!(info_json["presets"]["compact"].is_object());
+
+    let verify_out = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "kit",
+            "verify",
+            kit_path.to_str().unwrap(),
+            "--extremes",
+            "--random",
+            "3",
+            "--seed",
+            "42",
+            "--strict",
+            "--detect-intersections",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "kit verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stdout)
+    );
+    let verify_json: serde_json::Value = serde_json::from_slice(&verify_out.stdout).unwrap();
+    assert_eq!(verify_json["passed"], true);
+    // 1 default + 2 presets + 4 extremes (2 min + 2 max) + 3 random = 10 cases
+    assert_eq!(verify_json["total_cases"], 10);
+    assert_eq!(verify_json["passed_cases"], 10);
+
+    // Preset evaluation via `polyi eval --preset tall`
+    let eval_preset = Command::new(env!("CARGO_BIN_EXE_polyi"))
+        .args([
+            "eval",
+            kit_path.to_str().unwrap(),
+            "--preset",
+            "tall",
+            "--compact",
+        ])
+        .output()
+        .unwrap();
+    assert!(eval_preset.status.success());
+    let eval_json: serde_json::Value = serde_json::from_slice(&eval_preset.stdout).unwrap();
+    assert!((eval_json["bounds"]["size"][1].as_f64().unwrap() - 1.2).abs() < 1e-3);
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

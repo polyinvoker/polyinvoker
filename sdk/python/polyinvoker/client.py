@@ -160,6 +160,8 @@ class PolyInvoker:
         graph_or_path: Graph | str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         assertions: str | Sequence[Any] | None = None,
         out: str | Path | Sequence[str | Path] | None = None,
@@ -190,6 +192,10 @@ class PolyInvoker:
             src_arg = str(graph_or_path)
 
         cmd = ["eval", src_arg]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -243,8 +249,13 @@ class PolyInvoker:
         graph_or_path: Graph | str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         all_nodes: bool = False,
+        find_regression: bool = False,
+        watch_groups: Sequence[str] = (),
+        strict: bool = False,
         sample: int = 0,
         blind_clay: bool = False,
         auto_focus: str | Path | None = None,
@@ -264,6 +275,10 @@ class PolyInvoker:
             src_arg = str(graph_or_path)
 
         cmd = ["inspect", src_arg]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -271,6 +286,12 @@ class PolyInvoker:
             cmd.append(f"--node={node}")
         if all_nodes:
             cmd.append("--all-nodes")
+        if find_regression:
+            cmd.append("--find-regression")
+        for wg in watch_groups:
+            cmd.extend(["--watch-group", str(wg)])
+        if strict:
+            cmd.append("--strict")
         if sample > 0:
             cmd.extend(["--sample", str(sample)])
         if blind_clay:
@@ -290,11 +311,130 @@ class PolyInvoker:
             cmd.append("--compact")
         return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
 
+    def diff(
+        self,
+        graph_or_path: Graph | str | Path,
+        before: NodeRef | str,
+        after: NodeRef | str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
+        auto_focus: str | Path | None = None,
+        profile: str | None = None,
+        level: str | None = None,
+        contact_tolerance: float | None = None,
+        ground_tolerance: float | None = None,
+        min_triangle_area: float | None = None,
+        detect_intersections: bool = False,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        before_name = before.name if isinstance(before, NodeRef) else str(before)
+        after_name = after.name if isinstance(after, NodeRef) else str(after)
+        cmd = ["diff", src_arg, "--before", before_name, "--after", after_name]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
+        if params:
+            for k, v in params.items():
+                cmd.append(f"--param={k}={_format_param_value(v)}")
+        if auto_focus is not None:
+            cmd.extend(["--auto-focus", str(auto_focus)])
+        _append_inspection_flags(
+            cmd,
+            profile=profile,
+            level=level,
+            contact_tolerance=contact_tolerance,
+            ground_tolerance=ground_tolerance,
+            min_triangle_area=min_triangle_area,
+            detect_intersections=detect_intersections,
+        )
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
+
+    def kit_info(
+        self,
+        graph_or_path: Graph | str | Path,
+        *,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        """Inspect metadata, rich `[params.*]` bounds/choices, `[presets.*]`, and subgraphs of a declarative kit."""
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        cmd = ["kit", "info", src_arg]
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text)  # type: ignore[return-value]
+
+    def kit_verify(
+        self,
+        graph_or_path: Graph | str | Path,
+        *,
+        extremes: bool = False,
+        random: int = 0,
+        seed: int = 1337,
+        strict: bool = False,
+        allow_out_of_range: bool = False,
+        node: str | None = None,
+        profile: str | None = None,
+        level: str | None = None,
+        contact_tolerance: float | None = None,
+        ground_tolerance: float | None = None,
+        min_triangle_area: float | None = None,
+        detect_intersections: bool = False,
+        compact: bool = True,
+        raise_on_failure: bool = False,
+    ) -> dict[str, Any]:
+        """Verify default, all presets, optional min/max/choice extremes, and random samples of a kit."""
+        stdin_text = None
+        if isinstance(graph_or_path, Graph):
+            src_arg = "-"
+            stdin_text = graph_or_path.to_toml()
+        else:
+            src_arg = str(graph_or_path)
+        cmd = ["kit", "verify", src_arg]
+        if extremes:
+            cmd.append("--extremes")
+        if random > 0:
+            cmd.extend(["--random", str(random), "--seed", str(seed)])
+        if strict:
+            cmd.append("--strict")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
+        if node is not None:
+            cmd.append(f"--node={node}")
+        _append_inspection_flags(
+            cmd,
+            profile=profile,
+            level=level,
+            contact_tolerance=contact_tolerance,
+            ground_tolerance=ground_tolerance,
+            min_triangle_area=min_triangle_area,
+            detect_intersections=detect_intersections,
+        )
+        if compact:
+            cmd.append("--compact")
+        return self._run_json(cmd, stdin_text=stdin_text, allow_exit_2=not raise_on_failure)  # type: ignore[return-value]
+
     def validate(
         self,
         graph_or_path: Graph | str | Path | Sequence[str | Path],
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         strict: bool = False,
         blind_clay: bool = False,
@@ -326,6 +466,10 @@ class PolyInvoker:
                 raise ValueError("validate requires at least one graph, file, or directory path")
 
         cmd = ["validate"]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -368,6 +512,8 @@ class PolyInvoker:
         output_path: str | Path,
         *,
         params: Mapping[str, Any] | None = None,
+        preset: str | None = None,
+        allow_out_of_range: bool = False,
         node: str | None = None,
         color_mode: str | None = None,
         views: str | None = None,
@@ -386,6 +532,10 @@ class PolyInvoker:
             input_arg = str(graph_or_path)
 
         cmd = ["render", input_arg, f"--out={out_path}"]
+        if preset is not None:
+            cmd.append(f"--preset={preset}")
+        if allow_out_of_range:
+            cmd.append("--allow-out-of-range")
         if params:
             for k, v in params.items():
                 cmd.append(f"--param={k}={_format_param_value(v)}")
@@ -728,6 +878,80 @@ class McpClient:
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("inspect_node", args, raise_on_error=raise_on_error)
 
+    def compare_nodes(
+        self,
+        before: NodeRef | str,
+        after: NodeRef | str,
+        *,
+        graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
+        auto_focus_path: str | Path | None = None,
+        compact_report: bool = True,
+        raise_on_error: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "before": before.name if isinstance(before, NodeRef) else str(before),
+            "after": after.name if isinstance(after, NodeRef) else str(after),
+            "compact_report": compact_report,
+        }
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dumps_graph_toml(graph)
+            else:
+                args["graph"] = str(graph)
+        if path is not None:
+            args["path"] = str(path)
+        if auto_focus_path is not None:
+            args["auto_focus_path"] = str(auto_focus_path)
+        for k, v in kwargs.items():
+            if v is not None:
+                args[k] = str(v) if isinstance(v, Path) else v
+        return self.call_tool("compare_nodes", args, raise_on_error=raise_on_error)
+
+    def find_first_regression(
+        self,
+        node: NodeRef | str | None = None,
+        *,
+        graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
+        watch_groups: Sequence[str] | None = None,
+        strict: bool = False,
+        auto_focus_path: str | Path | None = None,
+        compact_report: bool = True,
+        raise_on_error: bool = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "strict": strict,
+            "compact_report": compact_report,
+        }
+        if node is not None:
+            args["node"] = node.name if isinstance(node, NodeRef) else str(node)
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dumps_graph_toml(graph)
+            else:
+                args["graph"] = str(graph)
+        if path is not None:
+            args["path"] = str(path)
+        if watch_groups is not None:
+            args["watch_groups"] = [str(g) for g in watch_groups]
+        if auto_focus_path is not None:
+            args["auto_focus_path"] = str(auto_focus_path)
+        for k, v in kwargs.items():
+            if v is not None:
+                args[k] = str(v) if isinstance(v, Path) else v
+        return self.call_tool("find_first_regression", args, raise_on_error=raise_on_error)
+
     def validate_asset(
         self,
         *,
@@ -759,6 +983,45 @@ class McpClient:
             args["path"] = str(path)
         args.update({k: v for k, v in kwargs.items() if v is not None})
         return self.call_tool("validate_asset", args, raise_on_error=raise_on_error)
+
+    def verify_kit(
+        self,
+        *,
+        graph_id: str = "default",
+        graph: Graph | Subgraph | Mapping[str, Any] | str | None = None,
+        path: str | Path | None = None,
+        extremes: bool = False,
+        random: int = 0,
+        seed: int = 1337,
+        strict: bool = False,
+        compact_report: bool = True,
+        raise_on_error: bool = False,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run `verify_kit` over a kit path, inline graph, or active session on the warm MCP DAG cache."""
+        args: dict[str, Any] = {
+            "graph_id": graph_id,
+            "extremes": extremes,
+            "random": random,
+            "seed": seed,
+            "strict": strict,
+            "compact_report": compact_report,
+        }
+        if graph is not None:
+            if isinstance(graph, (Graph, Subgraph)):
+                args["graph"] = graph.to_toml()
+            elif isinstance(graph, Mapping):
+                args["graph"] = dict(graph)
+            elif isinstance(graph, str):
+                args["graph"] = graph
+            else:
+                raise TypeError(
+                    f"Unsupported `graph` type {type(graph).__name__}; expected Graph, Subgraph, Mapping, or str"
+                )
+        if path is not None:
+            args["path"] = str(path)
+        args.update({k: v for k, v in kwargs.items() if v is not None})
+        return self.call_tool("verify_kit", args, raise_on_error=raise_on_error)
 
     def verify_sweeps(
         self,

@@ -366,8 +366,46 @@
     }
     input.param-num { width: 70px; text-align: right; }
     input.param-text { width: 100%; }
-    input.param-num:focus, input.param-text:focus {
+    input.param-num:focus, input.param-text:focus, select.param-select:focus {
       border-color: var(--accent);
+    }
+
+    select.param-select {
+      width: 100%;
+      max-width: none;
+      height: 26px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      color: var(--text);
+      padding: 2px 22px 2px 7px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      outline: none;
+    }
+
+    .param-desc {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .preset-bar {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .preset-bar label {
+      font-size: 11.5px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .preset-bar select {
+      flex: 1;
+      max-width: none;
     }
 
     .param-empty {
@@ -598,6 +636,10 @@
           <div class="section-head">
             <span class="section-title">Parameters</span>
             <button class="text-link-btn" id="btn-reset-params" style="display:none">Reset defaults</button>
+          </div>
+          <div class="preset-bar" id="preset-bar">
+            <label for="preset-select">Preset</label>
+            <select class="tool-select" id="preset-select"></select>
           </div>
           <div class="param-list" id="param-list">
             <div class="param-empty">Loading parameters...</div>
@@ -2843,9 +2885,23 @@
       }
     }
 
+    const DEFAULT_PRESET_SENTINEL = "\u0000__polyi_default__";
     let renderedParamSignature = "";
     function renderInspector(data) {
-      document.getElementById("asset-title").textContent = data.title || "asset";
+      const titleEl = document.getElementById("asset-title");
+      const meta = data.meta || null;
+      if (meta && meta.name) {
+        const ver = meta.version ? ` v${meta.version}` : "";
+        titleEl.textContent = `${meta.name}${ver}`;
+        const tipParts = [];
+        if (meta.description) tipParts.push(meta.description);
+        if (meta.author) tipParts.push(`Author: ${meta.author}`);
+        if (Array.isArray(meta.tags) && meta.tags.length > 0) tipParts.push(`Tags: ${meta.tags.join(", ")}`);
+        titleEl.title = tipParts.join(" · ");
+      } else {
+        titleEl.textContent = data.title || "asset";
+        titleEl.title = "";
+      }
 
       // Node switcher
       const nodeSel = document.getElementById("node-select");
@@ -2868,20 +2924,73 @@
         nodeSel.style.display = "none";
       }
 
-      // Parameters panel
+      // Parameters panel & Presets
       const params = data.params || {};
       const defaults = data.default_params || {};
+      const paramTypes = data.param_types || {};
+      const paramSpecs = data.param_specs || {};
+      const presets = data.presets || {};
       const keys = Object.keys(params);
+      const presetKeys = Object.keys(presets);
       const resetBtn = document.getElementById("btn-reset-params");
       resetBtn.style.display = keys.length > 0 ? "inline-block" : "none";
 
-      const paramTypeTag = (v) => {
+      const presetBar = document.getElementById("preset-bar");
+      const presetSel = document.getElementById("preset-select");
+      if (presetKeys.length > 0) {
+        presetBar.style.display = "flex";
+        const pSig = JSON.stringify(presetKeys);
+        if (presetSel.dataset.sig !== pSig) {
+          presetSel.replaceChildren();
+          const optDef = document.createElement("option");
+          optDef.value = DEFAULT_PRESET_SENTINEL;
+          optDef.textContent = "default";
+          presetSel.appendChild(optDef);
+          for (const pk of presetKeys) {
+            const opt = document.createElement("option");
+            opt.value = pk;
+            opt.textContent = pk;
+            presetSel.appendChild(opt);
+          }
+          presetSel.dataset.sig = pSig;
+        }
+        let matchedPreset = DEFAULT_PRESET_SENTINEL;
+        for (const pk of presetKeys) {
+          const pmap = presets[pk] || {};
+          const expected = { ...defaults, ...pmap };
+          const same = keys.every((k) => JSON.stringify(params[k]) === JSON.stringify(expected[k]));
+          if (same) {
+            matchedPreset = pk;
+            break;
+          }
+        }
+        presetSel.value = matchedPreset;
+        if (!presetSel.dataset.bound) {
+          presetSel.dataset.bound = "1";
+          presetSel.addEventListener("change", () => {
+            if (presetSel.value === DEFAULT_PRESET_SENTINEL) {
+              postEval({ reset_params: true });
+            } else {
+              postEval({ preset: presetSel.value });
+            }
+          });
+        }
+      } else {
+        presetBar.style.display = "none";
+      }
+
+      const paramTypeTag = (k, v) => {
+        if (paramTypes[k]) return paramTypes[k];
         if (v === null || v === undefined) return "null";
         if (Array.isArray(v)) return "array";
         if (typeof v === "number") return Number.isInteger(v) ? "int" : "float";
         return typeof v;
       };
-      const paramSig = keys.map((k) => `${k}:${paramTypeTag(defaults[k] ?? params[k])}`).join("|");
+      const paramSig = keys.map((k) => {
+        const sp = paramSpecs[k];
+        const spSig = sp ? `${sp.min ?? ""}:${sp.max ?? ""}:${sp.step ?? ""}:${JSON.stringify(sp.choices || [])}:${sp.description ?? ""}` : "";
+        return `${k}:${paramTypeTag(k, defaults[k] ?? params[k])}:${spSig}`;
+      }).join("|");
       const paramList = document.getElementById("param-list");
 
       if (keys.length === 0) {
@@ -2896,7 +3005,7 @@
         renderedParamSignature = paramSig;
         paramList.replaceChildren();
         for (const key of keys) {
-          paramList.appendChild(buildParamControl(key, params[key], defaults[key]));
+          paramList.appendChild(buildParamControl(key, params[key], defaults[key], paramSpecs[key], paramTypes[key]));
         }
       } else {
         // Sync existing controls cleanly without clobbering active focus unless changed externally
@@ -3084,7 +3193,7 @@
       }
     }
 
-    function buildParamControl(key, val, defVal) {
+    function buildParamControl(key, val, defVal, spec, paramType) {
       const row = document.createElement("div");
       row.className = "param-row";
       row.dataset.paramKey = key;
@@ -3094,7 +3203,41 @@
       const lbl = document.createElement("label");
       lbl.className = "param-name";
       lbl.textContent = key;
+      if (spec && spec.description) {
+        lbl.title = spec.description;
+      }
       labelRow.appendChild(lbl);
+
+      const appendDesc = () => {
+        if (spec && spec.description) {
+          const descEl = document.createElement("div");
+          descEl.className = "param-desc";
+          descEl.textContent = spec.description;
+          row.appendChild(descEl);
+        }
+      };
+
+      if (spec && Array.isArray(spec.choices) && spec.choices.length > 0) {
+        row.appendChild(labelRow);
+        const sel = document.createElement("select");
+        sel.className = "param-select";
+        sel.dataset.role = "choice";
+        for (const ch of spec.choices) {
+          const opt = document.createElement("option");
+          opt.value = JSON.stringify(ch);
+          opt.textContent = typeof ch === "string" ? ch : JSON.stringify(ch);
+          sel.appendChild(opt);
+        }
+        sel.value = JSON.stringify(val);
+        sel.addEventListener("change", () => {
+          try {
+            scheduleEval({ [key]: JSON.parse(sel.value) }, 10);
+          } catch (_) {}
+        });
+        row.appendChild(sel);
+        appendDesc();
+        return row;
+      }
 
       if (typeof val === "boolean") {
         const chk = document.createElement("input");
@@ -3104,17 +3247,31 @@
         chk.addEventListener("change", () => scheduleEval({ [key]: chk.checked }));
         labelRow.appendChild(chk);
         row.appendChild(labelRow);
+        appendDesc();
         return row;
       }
 
       if (typeof val === "number") {
-        const isInt = Number.isInteger(defVal ?? val);
+        const hasFractionalSpec = !!(
+          spec && (
+            (typeof spec.step === "number" && !Number.isInteger(spec.step)) ||
+            (typeof spec.min === "number" && !Number.isInteger(spec.min)) ||
+            (typeof spec.max === "number" && !Number.isInteger(spec.max))
+          )
+        );
+        const isInt = paramType === "int"
+          ? !hasFractionalSpec
+          : paramType === "float"
+            ? false
+            : (Number.isInteger(defVal ?? val) && !hasFractionalSpec);
         const base = Math.abs(defVal ?? val);
-        const isSeed = key.toLowerCase().includes("seed");
+        const isSeed = key.toLowerCase().includes("seed") && !(spec && typeof spec.min === "number" && typeof spec.max === "number");
         const num = document.createElement("input");
         num.type = "number";
         num.className = "param-num";
-        num.step = isInt ? "1" : "any";
+        num.step = (spec && typeof spec.step === "number") ? String(spec.step) : (isInt ? "1" : "any");
+        if (spec && typeof spec.min === "number") num.min = String(spec.min);
+        if (spec && typeof spec.max === "number") num.max = String(spec.max);
         num.value = val;
         num.dataset.role = "num";
 
@@ -3148,11 +3305,16 @@
           } else if (isInt && base >= 1) {
             min = 1;
           }
-          const step = isInt ? 1 : (base < 0.08 ? 0.002 : base < 0.8 ? 0.01 : 0.05);
+          if (spec && typeof spec.min === "number") min = spec.min;
+          if (spec && typeof spec.max === "number") max = spec.max;
+          const step = (spec && typeof spec.step === "number")
+            ? spec.step
+            : (isInt ? 1 : (base < 0.08 ? 0.002 : base < 0.8 ? 0.01 : 0.05));
           slider.min = min;
           slider.max = max;
           slider.step = step;
           slider.value = Math.min(max, Math.max(min, val));
+          slider.dataset.bounded = (spec && typeof spec.min === "number" && typeof spec.max === "number") ? "1" : "0";
 
           slider.addEventListener("input", () => {
             const v = isInt ? parseInt(slider.value, 10) : parseFloat(slider.value);
@@ -3162,8 +3324,10 @@
           num.addEventListener("change", () => {
             const v = isInt ? parseInt(num.value, 10) : parseFloat(num.value);
             if (!Number.isNaN(v)) {
-              if (v > parseFloat(slider.max)) slider.max = v * 1.5;
-              if (v < parseFloat(slider.min)) slider.min = v;
+              if (slider.dataset.bounded !== "1") {
+                if (v > parseFloat(slider.max)) slider.max = v * 1.5;
+                if (v < parseFloat(slider.min)) slider.min = v;
+              }
               slider.value = v;
               scheduleEval({ [key]: v }, 10);
             }
@@ -3176,6 +3340,7 @@
             if (!Number.isNaN(v)) scheduleEval({ [key]: v }, 10);
           });
         }
+        appendDesc();
         return row;
       }
 
@@ -3198,20 +3363,25 @@
         }
       });
       row.appendChild(txt);
+      appendDesc();
       return row;
     }
 
     function syncParamControl(key, val) {
       const row = document.querySelector(`.param-row[data-param-key="${CSS.escape(key)}"]`);
       if (!row) return;
+      const choiceEl = row.querySelector('[data-role="choice"]');
+      if (choiceEl && document.activeElement !== choiceEl) choiceEl.value = JSON.stringify(val);
       const boolEl = row.querySelector('[data-role="bool"]');
       if (boolEl) boolEl.checked = !!val;
       const numEl = row.querySelector('[data-role="num"]');
       if (numEl && document.activeElement !== numEl) numEl.value = val;
       const sliderEl = row.querySelector('[data-role="slider"]');
       if (sliderEl && document.activeElement !== sliderEl) {
-        if (val > parseFloat(sliderEl.max)) sliderEl.max = val * 1.5;
-        if (val < parseFloat(sliderEl.min)) sliderEl.min = val;
+        if (sliderEl.dataset.bounded !== "1") {
+          if (val > parseFloat(sliderEl.max)) sliderEl.max = val * 1.5;
+          if (val < parseFloat(sliderEl.min)) sliderEl.min = val;
+        }
         sliderEl.value = val;
       }
       const txtEl = row.querySelector('[data-role="str"], [data-role="json"]');
@@ -3244,6 +3414,9 @@
         const data = await res.json();
         if (data.ok === false || data.error) {
           showErrorBanner(data.error || "Evaluation error");
+          if (appState.serverData) {
+            renderInspector(appState.serverData);
+          }
           return;
         }
         showErrorBanner(appState.threeFailedNotice);

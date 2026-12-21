@@ -2,12 +2,12 @@
 
 **English** | [简体中文](zh-CN/operator-reference.md)
 
-All 48 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `autosmooth`, `curve_deform`, `symmetry`, `skin`, `bridge`, `solidify`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
+All 55 procedural operators are defined as a single-source-of-truth tagged enum (`OperatorParams`) in [`crates/polyinvoker-ops/src/lib.rs`](../crates/polyinvoker-ops/src/lib.rs), paired with plain-language aliases (`delete`, `array`, `tag`, `select`, `autosmooth`, `curve_deform`, `symmetry`, `skin`, `bridge`, `solidify`, `displace_noise`, `bake_ao`, `proximity_mask`, `instance_on_points`, `fracture`, `colliders`, `lathe`, `auto_uv`, `lightmap_uv`, `kit`, `attrib_transfer`, `closest_point`, `planar_regions`, `polyframe`, `inset_curve`, `for_each_piece`, `map_pieces`) and a curated discovery catalog in [`crates/polyinvoker-ops/src/catalog.rs`](../crates/polyinvoker-ops/src/catalog.rs).
 
 Inspect live schemas incrementally without dumping the full union:
 
 ```bash
-polyi schema list                       # Compact directory of all 48 operators + examples
+polyi schema list                       # Compact directory of all 55 operators + examples
 polyi schema list --category modeling   # Filter catalog by category
 polyi schema operators --op bevel       # Focused JSON Schema for a single operator (accepts aliases too)
 polyi schema operators                  # Full OperatorParams JSON Schema
@@ -22,13 +22,14 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `sphere` | — | Outward icosphere or UV sphere | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
 | `cylinder` | `tube` | Vertical cylinder or tapered frustum/cone | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
 | `import_glb` | — | Pure-Rust `.glb` / `.gltf` importer decoding `EXT_meshopt_compression` & `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
+| `import_obj` | — | Pure-Rust Wavefront `.obj` mesh & control-curve importer with optional vertex welding | `path`, `weld_distance`, `auto_weld` |
 
 ## Modeling, Selection & Arrays
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | `transform` | — | CoW TRS, auto-alignment (`ground`, `center`, `center_xz`, `ground_center`), & normal transform (supports `group` point mask & `@orient`) | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group`, `align` |
-| `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults & unioning prototypes | *(none)* |
+| `merge` | — | Merges multiple inputs, padding missing columns with semantic defaults, unioning prototypes, and optionally stamping 0-based input slot indices (`source_attrib`) | `source_attrib` |
 | `duplicate` | `array` | Linear, **fitted** (`total_translate`), **radial** (`radial_total_deg`), or spiral array writing `@copynum` & `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
 | `triangulate` | — | Fan-triangulates n-gon polygons while preserving all attributes & groups | *(none)* |
 | `fuse` | — | Spatial hash vertex welding & collapsed-face cleanup | `distance` |
@@ -65,20 +66,25 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `revolve` | `lathe` | Revolve a 2D/3D profile curve around an axis into watertight columns, vessels, domes, or hollow shells (`thickness > 0`); partial `angle_deg` sweeps `+X` around `+Y` into `-Z` | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
 | `loft` | `skin`, `bridge` | Multi-profile cross-section skinning (including heterogeneous vertex counts such as square → octagon → circle) or welded polygon loop/face-group bridging (`loft_skin`, `loft_caps`) | `interpolation`, `subdivisions`, `profile_samples`, `closed`, `caps`, `align_profiles`, `bridge_group`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | Surface-mesh Dijkstra geodesic path with `prerefine_max_edge` coarse tessellation & seam bridging | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
+| `extract_curves` | `boundary_curves`, `feature_edges` | Extracts ordered polylines from mesh open boundaries, group/region borders, material seams, sharp creases, or planar cross-sections (tags `@loop_role` as `outer`/`hole`/`open`; optional `outer_only`) | `mode`, `group`, `attrib`, `angle_threshold_deg`, `plane_origin`, `plane_normal`, `min_length`, `simplify_collinear_deg`, `outer_only` |
+| `orient_frame` | `polyframe`, `local_frame` | Computes orthonormal local frames (`@tangent`, `@N`, `@bitangent`, `@orient`) plus curve straight-run & corner analysis (`@turn_angle`, `@run_id`, `@run_length`, `curve_straight`, `curve_corners`) | `up_axis`, `use_parallel_transport`, `straight_angle_tol_deg`, `group` |
+| `offset_curve` | `inset_curve`, `poly_offset_2d` | Offsets closed coplanar curves inward/outward or runs 2D planar boolean clipping (`union`, `difference`, `intersect`) via pure-Rust Clipper2 | `distance`, `mode`, `join_type`, `miter_limit`, `arc_segments`, `simplify_epsilon`, `plane_normal`, `allow_empty`, `keep_original` |
 
 ## Spatial Placement & Instancing
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
 | `scatter` | — | Stratified triangle sampling + blue-noise relaxation with built-in yaw/tilt/scale variation | `count`, `density`, `density_attrib`, `seed`, `group`, `relax_iterations`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range` |
-| `ray_project` | — | BVH raycast point snapping onto target geometry surfaces | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset` |
+| `ray_project` | — | BVH raycast point snapping or probing onto target geometry surfaces with optional hit telemetry and attribute transfer | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset`, `align_normal`, `snap_position`, `hit_group`, `dist_attrib`, `transfer_attribs`, `group` |
+| `surface_sample` | `attrib_transfer`, `closest_point` | 2-input BVH closest-point surface query writing `@closest_P`, `@closest_N`, `@closest_dist`, `@closest_prim`, and transferring arbitrary target attributes & groups | `domain`, `group`, `target_group`, `max_distance`, `snap_position`, `offset`, `align_normal`, `write_closest_pos`, `write_closest_normal`, `write_closest_dist`, `write_closest_prim`, `hit_group`, `transfer_attribs`, `transfer_groups` |
+| `segment_regions` | `connectivity`, `planar_regions` | Segments meshes into connected shells (`@part_id`) or coplanar flat regions with spatial plane residual gating & 2D OBB frames (`@region_id`, `@region_area`, `@region_max_plane_error`, `@region_rms_plane_error`, `@region_planarity`, `@region_size`, `@region_u_len`, `@region_v_len`, `@region_normal`, `@region_centroid`, `@region_orient`, optional `emit_centers`) | `mode`, `angle_threshold_deg`, `max_plane_deviation_deg`, `max_plane_distance`, `frame_alignment`, `respect_material_seams`, `group`, `min_area`, `attrib_name`, `emit_centers` |
 | `copy_to_points` | `instance_on_points`, `scatter_copy` | Single- or multi-prototype instancing (`pack_instances` & merged) driven by `@orient`/`@N`/`@pscale`/`@scale`, `scale_attrib`, `color_attrib` (`_COLOR_0`), & `variant_attrib` | `align_to_normal`, `pack_instances`, `group`, `variant_attrib`, `seed`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range`, `scale_attrib`, `color_attrib` |
 
 ## Hard-Surface, Booleans & Physics Colliders
 
 | Operator | Aliases | Description | Key Parameters |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | Manifold dihedral edge chamfer, cove molding (`profile < 0.25`), superellipse fillet, or recessed coplanar panel groove (`groove_depth > 0`, `only_group_border`, `only_material_seams`) outputting `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | Manifold dihedral edge chamfer, cove molding (`profile < 0.25`), superellipse fillet, or recessed coplanar panel groove (`groove_depth > 0`, `only_group_border`, `only_material_seams`) propagating upstream groups/point attribs & outputting `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap`, `inherit_groups_on_bevel` |
 | `thicken` | `solidify`, `shell` | Extrudes open polygon sheets into watertight 2-manifold shells with miter-compensated `even_thickness` and `shell_outer`/`shell_inner`/`shell_rim` groups | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | Seamless continuous `box`, `triplanar`, `planar`, `cylindrical`, or `spherical` `Vertex` `@uv` generation | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | Pure-Rust non-overlapping `[0,1]` UV chart unwrapping (`smart_project` / `conformal` clamped-cotangent relaxation) & MaxRects atlas packing for texture baking (`@uv`) or lightmaps (`target_attrib="uv2"` → `TEXCOORD_1`), writing Primitive `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |
@@ -95,3 +101,4 @@ polyi schema operators                  # Full OperatorParams JSON Schema
 | `space_colonization` | — | 3D branching with Murray's Law radii, attractor `@weight`, 3D curl flow, guided `trunk_height` & BVH `avoid`/`cling`, emitting `@root_dist`, `@branch_depth`, `@branch_tangent`, `branch_roots`, `branch_tips`, `branch_twigs` | `iterations`, `step_size`, `influence_radius`, `kill_distance`, `curl_amplitude`, `curl_frequency`, `attractor_weight_attrib`, `trunk_height`, `murray_exponent`, `obstacle_mode`, `taper_tips` |
 | `points_to_markers` | `markers`, `anchors` | Converts points into meshless glTF/USD anchor empties (`@marker`, `@orient`) | `prefix`, `numbered`, `group`, `max_points`, `pick_highest_y`, `orient_mode` |
 | `subgraph` | `kit`, `macro` | Reusable parameterized module (`inline` or external `.toml`/`.json`) expanded & cached per node | `path`, `subgraph`, `args` |
+| `for_each` | `for_each_piece`, `map_pieces`, `apply_per_region` | Partitions input 0 by `piece_attrib` (`@region_id`, `@part_id`, `"__prim"`), evaluates a subgraph per piece (optional `align_to_local_frame` + `frame_alignment`, `on_error`/`on_empty` fault-tolerance, Detail telemetry + cached parallel execution), and merges deterministically | `path`, `subgraph`, `args`, `piece_attrib`, `group`, `align_to_local_frame`, `frame_alignment`, `keep_unselected`, `max_pieces`, `tag_piece_index`, `on_error`, `on_empty` |

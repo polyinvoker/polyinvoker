@@ -124,9 +124,17 @@ def dumps_graph_toml(doc: Mapping[str, Any]) -> str:
     ):
         lines.append(f"input_ports = {format_value(input_ports)}")
 
+    meta = doc.get("meta")
+    if isinstance(meta, Mapping) and meta:
+        _emit_table(lines, ("meta",), meta, expand_nested=False)
+
     params = doc.get("params")
     if isinstance(params, Mapping) and params:
-        _emit_table(lines, ("params",), params, expand_nested=False)
+        _emit_table(lines, ("params",), params, expand_nested=True)
+
+    presets = doc.get("presets")
+    if isinstance(presets, Mapping) and presets:
+        _emit_table(lines, ("presets",), presets, expand_nested=True)
 
     inspection = doc.get("inspection")
     if isinstance(inspection, Mapping) and inspection:

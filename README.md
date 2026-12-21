@@ -12,7 +12,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust procedural geometry kernel** (48 operators — including Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap` & `TEXCOORD_1` lightmap UVs, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology & Z-fighting checks, `UvStats` / `uv.*` assertions, `attribute_stats` field distributions, `craft_hints`, progressive MCP schema discovery, and zero-GPU multi-view `Clay` + `uv-checker` renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
+PolyInvoker pairs a **Houdini-inspired, 100% pure-Rust Geometry-Driven Modeling kernel** (55 operators — including `surface_sample`, `segment_regions`, `extract_curves`, `orient_frame`, `offset_curve`, native DAG `for_each`, `import_obj`, Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap` & `TEXCOORD_1` lightmap UVs, zero `cc`/C++ build dependencies) with a **quantitative AI-Agent closed loop** (`GeoReport` topology & Z-fighting checks, `compare_nodes` / `find_first_regression` node diffing, `@allow_float` / `@allow_intersect` semantic waivers, `group_contacts()` assertions, `UvStats` / `uv.*` assertions, `attribute_stats`, `craft_hints`, declarative HDA kits with `polyi kit verify`, progressive MCP schema discovery, and zero-GPU multi-view `Clay` + `uv-checker` renders) and **first-class delivery targets** for **Web**, **Godot 4**, and **Unity**.
 
 ---
 
@@ -103,7 +103,8 @@ Export any recipe or multi-variant scene pack with `--target web | godot | unity
 | **Author Once, Scale Variants Without `.glb` Bloat** | Declarative `[params]` + `$eval(...)` expressions + `polyi pack` `ContentHash` cross-variant deduplication + full `KHR_mesh_quantization` & `EXT_mesh_gpu_instancing` | Compile 20 archetypes (96 placed objects / 1,741 GPU instances) from 8 `.toml` recipes (`32.8 KiB`) into one `1.20 MiB` (`691 KiB` gz, `46` Draw Calls) `.glb` — **`1.5×` smaller** than 20 unique `.glb` exports (`1.79 MiB`) and **`6.1×` smaller** than 96 naive per-placement `.glb`s (`7.26 MiB`) — or run live in-browser edits (`25–42 ms`) via 4-Worker WASM. |
 | **Sculptural White-Model (`Clay`) Craft** | Face-Weighted `normals` (FWN), spatial & spline `deform`, watertight `mirror`, heterogeneous cross-section `loft`, mitered `thicken`, closed parametric `curve` profiles (`rounded_rect`, `ngon`, `star`, `gear`), multi-step `extrude.steps` moldings, recessed `bevel.groove_depth`, and dual-end 3-point studio `Clay` shading | Build high-precision architectural vaults, aerospace hard-surface pods, and geared horological mechanisms whose form reads crisply in untextured plaster (`clay_horological_orrery_chronometer.toml`, `clay_gothic_sanctuary_vault.toml`, `clay_aerospace_recon_pod.toml`). |
 | **Smart Geometric Masks** | Combine `attrib_occlusion` (`@ao`), `measure` (`@curvature`), ground proximity, and 3D noise to drive **`extrude` (`distance_attrib`/`inset_attrib`)**, **`bevel` (`width_attrib`)**, **`sweep` (`radius_attrib`/`twist_attrib`)**, **`copy_to_points` (`scale_attrib`/`color_attrib` → `_COLOR_0`)**, and `revolve` (`lathe`) | Turn sterile blockouts into weathered stone, fluted columns, hollow pottery, and instanced crevice moss — zero external textures required. |
-| **Quantitative AI-Agent Verification Loop** | `GeoReport` topology & coplanar Z-fighting checks (`is_watertight`, `is_manifold`, `coplanar_overlapping_faces`, `floating_components`), **`UvStats` / `uv.*` assertions**, **`attribute_stats`**, **`craft_hints`**, multi-view (`quad` / `turntable` / `orbit6` / `diagnostic`) `Clay` + `uv-checker` sheets, atomic MCP `batch`/`rename`/`save_path`, and a **5-Archetype `SKILL.md`** | Agents iterate across Low-Poly, Modular, Multi-Prop Scene, Parametric/Sim-Ready, and Hero assets with deterministic defect feedback (`100%` Turn-3 manifold rate and `1.73×` faster multi-turn revisions than raw imperative mesh scripts in double-blind benchmarks). |
+| **Geometry-Driven Modeling & Native HDA Kits (`v0.5.0`)** | Full cross-topology semantic/group propagation (`boolean`, `clip`, `voronoi_fracture`, `bevel`, `merge.source_attrib`) + 5 geometry-driven primitives (`surface_sample`, `segment_regions` with `max_plane_distance` & `world_up` alignment, `extract_curves`, `orient_frame`, pure-Rust Clipper2 `offset_curve`) + DAG-native `for_each(align_to_local_frame=true)` + declarative `[meta]`/`[params.*]`/`[presets.*]` HDA kits (`polyi kit verify`) | Analyze unseen `.glb`/`.obj` meshes or arbitrary concave polygons, extract planar facets & boundaries, and mount adaptive sub-assemblies automatically (`119/119` pass across 5 adaptability stages including 4 unseen external `.glb` hulls & 100 randomized variants with `0.0%` core generator rewrite and `<= 0.0012 mm` seating gap). |
+| **Quantitative AI-Agent Verification Loop** | `GeoReport` topology & coplanar Z-fighting checks (`is_watertight`, `is_manifold`, `coplanar_overlapping_faces`, BVH-accelerated `floating_components` / `intersecting_pairs` up to `65,536` components with zero silent skips), **node-to-node `polyi diff` / `compare_nodes` & `find_first_regression`**, `@allow_float` / `@allow_intersect` / surgical `@allow_intersect_with` & `allow_intersect_pairs` semantic waivers, `group_distance()` / `group_contacts()` / `group_count()` assertions, **`UvStats` / `uv.*` assertions**, **`attribute_stats`**, **`craft_hints`**, multi-view (`quad` / `turntable` / `orbit6` / `diagnostic`) `Clay` + `uv-checker` sheets, atomic MCP `batch`/`rename`/`save_path`, and a **5-Archetype `SKILL.md`** | Agents pinpoint the exact first DAG node introducing a topological defect or dropping a semantic group, verify HDA kits across extremes (`polyi kit verify --extremes --strict`), and iterate across all 5 spatial archetypes with deterministic defect feedback. |
 | **100% Pure Rust & Native == WASM Parity** | `manifold-rust`, `parry3d`, `meshopt-pure` (desktop), `glam` (`libm` + `scalar-math`), `libm`, `sha2` | Zero C/C++ compiler, CMake, Blender, or Python setup; compiles cleanly to native binaries and `wasm32-unknown-unknown` with **`20/20` bit-exact `ContentHash` parity** across native CLI and WebAssembly. |
 | **4-Domain SoA CoW Geometry + Accelerated Incremental DAG** | `Point`, `Vertex`, `Primitive`, `Detail` columns in `Arc<Vec<T>>` + top-down recipe-cache pruning, parallel slot-bound `@attrib` expression VM, & deferred tile-parallel rasterizer (`512 MiB` / `1024` entries LRU) | `2.5×–19×` faster complex graph evaluation & multi-view rendering; tweaking downstream params or materials in `mcp` / `serve` / WASM skips unchanged upstream nodes in milliseconds. |
 
@@ -125,7 +126,7 @@ npx -y polyinvoker validate assets/ --glob "*.glb" --profile auto --detect-inter
 Or drop the reusable **GitHub Action** directly into your PR workflow (see [docs/spatial-inspector.md](docs/spatial-inspector.md) for all inputs & outputs):
 
 ```yaml
-- uses: polyinvoker/polyinvoker@v0.4.1
+- uses: polyinvoker/polyinvoker@v0.5.0
   with:
     paths: assets/
     glob: "*.glb"
@@ -153,9 +154,11 @@ polyi pack examples/threejs/courtyard/ruined_courtyard.pack.toml --target web --
 # Render studio Clay 6-view (`orbit6`) or `diagnostic` (front/rear Clay + normals) sheets for .toml or .glb/.obj
 polyi render examples/showcases/clay_horological_orrery_chronometer.toml --color-mode clay --views orbit6 -o out/orrery_orbit6.png
 
-# Inspect quantitative attribute_stats, Z-fighting/topology health, craft_hints, and progressive operator schemas
+# Inspect quantitative attribute_stats, node diffs, first-regression diagnosis, and HDA kit verification
 polyi inspect examples/showcases/smart_mask_shrine.toml --sample 4
-polyi schema list                        # Compact directory of all 48 operators
+polyi diff graph.toml --before panel_extrude --after panel_bevel
+polyi kit verify examples/kits/industrial_vent_panel.toml --extremes --strict --detect-intersections
+polyi schema list                        # Compact directory of all 55 operators
 polyi schema operators --op loft         # Focused JSON Schema for a single operator or alias
 ```
 
@@ -165,9 +168,9 @@ polyi schema operators --op loft         # Focused JSON Schema for a single oper
 
 PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio (`polyinvoker mcp --root <DIR>`) and an official Agent Skill in [`skills/polyinvoker/SKILL.md`](skills/polyinvoker/SKILL.md):
 
-- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 48 operators and aliases.
+- `list_operators` / `get_operator_schema(op=...)` — Progressive token-efficient discovery across all 55 operators and aliases.
 - `eval_graph` / `patch_node` (`set_params` / `upsert` / `remove` / `rename` / `batch` / `checkpoint` / `restore` / `rollback_on_failure` / `set_output`) — In-memory LRU session DAG (`512 MiB` / `1024` entries, `64` sessions) with optional `save_path` & `compact_report`.
-- `inspect_node` / `validate_asset` / `render_sheet` (`views="quad"|"turntable"|"orbit6"|"diagnostic"`, `color_mode="clay"|...`) / `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — Structured `GeoReport` + `ValidationReport` + `attribute_stats` + `craft_hints`, `attrib.*` assertions (`isError: true` on failure), multi-view PNGs, and lossless round-trip verified exports.
+- `inspect_node` / `compare_nodes` / `find_first_regression` / `validate_asset` / `verify_kit` / `render_sheet` (`views="quad"|"turntable"|"orbit6"|"diagnostic"`, `color_mode="clay"|...`) / `export_asset(target="web"|"godot"|"unity", verify_roundtrip=true, ...)` / `close_session` — 12 MCP tools covering structured `GeoReport` + `NodeDiffReport` + `RegressionReport` + `ValidationReport` + `KitVerifyReport`, multi-view PNGs, and lossless round-trip verified exports.
 
 ```json
 {
@@ -185,8 +188,8 @@ PolyInvoker ships a stateful **MCP (Model Context Protocol)** server over stdio 
 ## Repository Structure
 
 - [`crates/polyinvoker-geo`](crates/polyinvoker-geo) — 4-domain SoA CoW `Geometry` kernel & CSR topology.
-- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 48 procedural operators (including Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap`, `revolve`, & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
-- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR parser, `[params]` + `$eval(...)` expressions, `subgraph` expansion, top-down recipe pruning, & LRU cache ([spec](docs/graph-ir.md)).
+- [`crates/polyinvoker-ops`](crates/polyinvoker-ops) — All 55 procedural operators (including Geometry-Driven `surface_sample`, `segment_regions`, `extract_curves`, `orient_frame`, pure-Rust Clipper2 `offset_curve`, `for_each`, `import_obj`, Face-Weighted `normals`, `deform`, `mirror`, `loft`, `thicken`, pure-Rust `uv_unwrap`, `revolve`, & field-driven `extrude`/`bevel`/`sweep`/`copy_to_points`), aliases, catalog, & diagnostics ([reference](docs/operator-reference.md)).
+- [`crates/polyinvoker-dag`](crates/polyinvoker-dag) — Graph IR parser (`[meta]`, rich `[params.*]`, `[presets.*]`, `$eval(...)`), `subgraph` expansion, DAG-native `for_each` piece iteration, `compare_nodes`/`find_first_regression`, top-down recipe pruning, & LRU cache ([spec](docs/graph-ir.md)).
 - [`crates/polyinvoker-inspect`](crates/polyinvoker-inspect) — Manifold/watertight & coplanar Z-fighting checks, `UvStats` (`uv.*` assertions), `attribute_stats`, `craft_hints`, `attrib.*` assertions, & multi-view (`quad`/`turntable`/`orbit6`/`diagnostic`) `Clay` + `uv-checker` software renderer.
 - [`crates/polyinvoker-io`](crates/polyinvoker-io) — Meshopt glTF & Wavefront `.obj` importers, quantized/GPU-instanced `.glb` (`TEXCOORD_0` + `TEXCOORD_1` `@uv2`) + `polyi pack` compiler, `--target web|godot|unity` presets, `.obj`, & `.usda` (`primvars:st` / `primvars:st1`).
 - [`crates/polyinvoker-wasm`](crates/polyinvoker-wasm) — Zero-glue pure-Rust `wasm32-unknown-unknown` runtime (`953 KiB` gzip-9, bit-exact `ContentHash` parity with native CLI).

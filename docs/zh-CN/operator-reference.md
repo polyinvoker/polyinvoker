@@ -2,12 +2,12 @@
 
 [English](../operator-reference.md) | **简体中文**
 
-全部 48 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`autosmooth`、`curve_deform`、`symmetry`、`skin`、`bridge`、`solidify`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
+全部 55 个程序化算子均以单一数据源的带标签枚举（`OperatorParams`）定义于 [`crates/polyinvoker-ops/src/lib.rs`](../../crates/polyinvoker-ops/src/lib.rs)，并配套自然语言别名（`delete`、`array`、`tag`、`select`、`autosmooth`、`curve_deform`、`symmetry`、`skin`、`bridge`、`solidify`、`displace_noise`、`bake_ao`、`proximity_mask`、`instance_on_points`、`fracture`、`colliders`、`lathe`、`auto_uv`、`lightmap_uv`、`kit`、`attrib_transfer`、`closest_point`、`planar_regions`、`polyframe`、`inset_curve`、`for_each_piece`、`map_pieces`）以及位于 [`crates/polyinvoker-ops/src/catalog.rs`](../../crates/polyinvoker-ops/src/catalog.rs) 的精选发现目录。
 
 可通过命令行渐进式查看实时 Schema，无需一次性转储整棵并集结构：
 
 ```bash
-polyi schema list                       # 查看全部 48 个算子及示例的紧凑目录
+polyi schema list                       # 查看全部 55 个算子及示例的紧凑目录
 polyi schema list --category modeling   # 按分类筛选算子目录
 polyi schema operators --op bevel       # 查看单个算子的精简 JSON Schema（同样支持别名）
 polyi schema operators                  # 导出完整 OperatorParams JSON Schema
@@ -22,13 +22,14 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `sphere` | — | 法线朝外的二十面体细分球或经纬球（UV sphere） | `kind`, `radius`, `subdivisions`, `rows`, `cols`, `center` |
 | `cylinder` | `tube` | 垂直圆柱体或平截头体/圆锥 | `radius`, `radius_top`, `height`, `segments`, `height_segments`, `caps` |
 | `import_glb` | — | 纯 Rust `.glb` / `.gltf` 导入器，支持解码 `EXT_meshopt_compression` 与 `KHR_mesh_quantization` | `path`, `node_prefix`, `node_prefixes`, `exclude_prefix`, `exclude_prefixes`, `material_filter`, `weld_distance`, `bounds_min`, `bounds_max` |
+| `import_obj` | — | 纯 Rust Wavefront `.obj` 网格与控制曲线导入器，支持可选顶点焊接 | `path`, `weld_distance`, `auto_weld` |
 
 ## 建模、选择与阵列（Modeling, Selection & Arrays）
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
 | `transform` | — | 写时复制（CoW）TRS 变换、自动对齐（`ground`/`center`/`center_xz`/`ground_center`）与法线变换（支持点分组掩码 `group` 与 `@orient`） | `translate`, `rotate_deg`, `scale`, `uniform_scale`, `pivot`, `group`, `align` |
-| `merge` | — | 合并多路输入，使用语义默认值补齐缺失属性列并合并实例化原型 | *（无）* |
+| `merge` | — | 合并多路输入，使用语义默认值补齐缺失属性列、合并实例化原型，并可选按 `source_attrib` 写入来源槽位编号 | `source_attrib` |
 | `duplicate` | `array` | 线性阵列、**按总长自适应填充**（`total_translate`）、**环形阵列**（`radial_total_deg`）或螺旋阵列，写入 `@copynum` 与 `@copyratio` | `count`, `translate`, `total_translate`, `rotate_deg`, `radial_total_deg`, `radial_axis`, `scale`, `uniform_scale`, `pivot`, `cumulative` |
 | `triangulate` | — | 对任意 n-gon 多边形执行扇形三角化，同时完整保留所有属性与分组 | *（无）* |
 | `fuse` | — | 基于空间哈希的顶点焊接与退化面清理 | `distance` |
@@ -65,20 +66,25 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `revolve` | `lathe` | 将 2D/3D 轮廓曲线绕轴回转生成水密圆柱、花瓶、穹顶或空心器皿（`thickness > 0`）；非完整 `angle_deg` 扫角方向为从 `+X` 绕 `+Y` 向 `-Z` 旋转 | `axis`, `origin`, `segments`, `angle_deg`, `caps`, `thickness`, `crease_angle_deg`, `material` |
 | `loft` | `skin`, `bridge` | 异构多截面放样蒙皮（支持不同顶点数如方转八角转圆自动弧长对齐防拧转）或开放面环/选区水密桥接，输出 `loft_skin` 与 `loft_caps` | `interpolation`, `subdivisions`, `profile_samples`, `closed`, `caps`, `align_profiles`, `bridge_group`, `crease_angle_deg`, `material` |
 | `shortest_path` | — | 网格表面 Dijkstra 测地线最短路径，支持 `prerefine_max_edge` 粗网格预细分与跨缝桥接 | `start_pos`, `end_pos`, `start_group`, `end_group`, `waypoints`, `cost_attrib`, `normal_offset`, `bridge_distance`, `prerefine_max_edge` |
+| `extract_curves` | `boundary_curves`, `feature_edges` | 从网格提取有序折线轮廓（开放边界、分组边界、材质接缝、区域边界、锐角折痕或平面剖切等高线；写出 `@loop_role` 区分 `outer`/`hole`/`open`，可选 `outer_only`） | `mode`, `group`, `attrib`, `angle_threshold_deg`, `plane_origin`, `plane_normal`, `min_length`, `simplify_collinear_deg`, `outer_only` |
+| `orient_frame` | `polyframe`, `local_frame` | 计算稳定正交局部标架（`@tangent`、`@N`、`@bitangent`、`@orient`）及曲线直段/拐角分析（`@turn_angle`、`@run_id`、`@run_length`、`curve_straight`、`curve_corners`） | `up_axis`, `use_parallel_transport`, `straight_angle_tol_deg`, `group` |
+| `offset_curve` | `inset_curve`, `poly_offset_2d` | 基于纯 Rust Clipper2 对共面闭合曲线执行向内/向外等距偏置或 2D 平面布尔裁剪（`union`、`difference`、`intersect`） | `distance`, `mode`, `join_type`, `miter_limit`, `arc_segments`, `simplify_epsilon`, `plane_normal`, `allow_empty`, `keep_original` |
 
 ## 空间分布与实例化（Spatial Placement & Instancing）
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
 | `scatter` | — | 分层三角形采样 + 蓝噪声松弛分布，内置偏航/倾斜/缩放随机抖动 | `count`, `density`, `density_attrib`, `seed`, `group`, `relax_iterations`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range` |
-| `ray_project` | — | 基于 BVH 射线投射将点吸附到目标几何表面 | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset` |
+| `ray_project` | — | 基于 BVH 射线投射将点吸附或探测到目标几何表面，支持 `hit_group`、`dist_attrib` 与属性迁移 | `direction`, `use_point_normal`, `max_distance`, `bidirectional`, `offset`, `align_normal`, `snap_position`, `hit_group`, `dist_attrib`, `transfer_attribs`, `group` |
+| `surface_sample` | `attrib_transfer`, `closest_point` | 双输入 BVH 最近点表面查询，写出 `@closest_P`、`@closest_N`、`@closest_dist`、`@closest_prim` 并迁移目标任意属性与分组 | `domain`, `group`, `target_group`, `max_distance`, `snap_position`, `offset`, `align_normal`, `write_closest_pos`, `write_closest_normal`, `write_closest_dist`, `write_closest_prim`, `hit_group`, `transfer_attribs`, `transfer_groups` |
+| `segment_regions` | `connectivity`, `planar_regions` | 将网格按连通壳体（`@part_id`）或带空间平面残差约束的共面平面区域分割并拟合 2D OBB 标架（`@region_id`、`@region_area`、`@region_max_plane_error`、`@region_rms_plane_error`、`@region_planarity`、`@region_size`、`@region_u_len`、`@region_v_len`、`@region_normal`、`@region_centroid`、`@region_orient`，可选 `emit_centers`） | `mode`, `angle_threshold_deg`, `max_plane_deviation_deg`, `max_plane_distance`, `frame_alignment`, `respect_material_seams`, `group`, `min_area`, `attrib_name`, `emit_centers` |
 | `copy_to_points` | `instance_on_points`, `scatter_copy` | 单原型或多原型实例化（支持 `pack_instances` 与合并模式），支持 `@orient`/`@N`/`@pscale`/`@scale`、`scale_attrib`、`color_attrib`（`_COLOR_0` 染色）与 `@variant` | `align_to_normal`, `pack_instances`, `group`, `variant_attrib`, `seed`, `yaw_jitter_deg`, `tilt_jitter_deg`, `scale_range`, `scale_attrib`, `color_attrib` |
 
 ## 硬表面、布尔运算与物理碰撞体（Hard-Surface, Booleans & Physics Colliders）
 
 | 算子 | 别名 | 说明 | 关键参数 |
 | :--- | :--- | :--- | :--- |
-| `bevel` | — | 流形二面角斜切、内凹古典线脚（`profile < 0.25`）、超椭圆硬棱圆角及共面内凹装甲分缝（`groove_depth > 0`、`only_group_border`、`only_material_seams`），输出 `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap` |
+| `bevel` | — | 流形二面角斜切、内凹古典线脚（`profile < 0.25`）、超椭圆硬棱圆角及共面内凹装甲分缝（`groove_depth > 0`、`only_group_border`、`only_material_seams`），传播上游分组/点属性并输出 `bevel_faces` | `width`, `width_attrib`, `segments`, `profile`, `groove_depth`, `angle_threshold_deg`, `group`, `only_group_border`, `only_material_seams`, `bevel_material`, `clamp_overlap`, `inherit_groups_on_bevel` |
 | `thicken` | `solidify`, `shell` | 将开放多边形曲面加厚为带斜接角等厚补偿（`even_thickness`）的水密双侧流形薄壳，输出 `shell_outer`、`shell_inner`、`shell_rim` 分组 | `thickness`, `thickness_attrib`, `offset_ratio`, `even_thickness`, `rim_divisions`, `cap_rim`, `crease_angle_deg`, `inner_material`, `rim_material` |
 | `uv_project` | — | 生成无缝连续的 `box`、`triplanar`、`planar`、`cylindrical` 或 `spherical` 顶点 `@uv` | `mode`, `scale`, `axis`, `offset`, `group` |
 | `uv_unwrap` | `unwrap_uv`, `auto_uv`, `uv_atlas`, `lightmap_uv` | 纯 Rust 无重叠 `[0,1]` UV 分岛展平（`smart_project` / `conformal` 钳制余切松弛）与 MaxRects 图集排布，支持贴图烘焙（`@uv`）与光照贴图（`target_attrib="uv2"` → `TEXCOORD_1`），输出面元 `@uv_island` | `method`, `angle_limit_deg`, `max_chart_angle_deg`, `split_by_material`, `margin`, `allow_rotate`, `normalize_texel_density`, `target_attrib`, `island_attrib`, `group` |
@@ -95,3 +101,4 @@ polyi schema operators                  # 导出完整 OperatorParams JSON Schem
 | `space_colonization` | — | 带默里定律（Murray's Law）半径衰减、吸引子 `@weight`、3D 旋度流场、`trunk_height` 主干引导与 BVH `avoid`/`cling` 的 3D 分枝生长，输出 `@root_dist`、`@branch_depth`、`@branch_tangent`、`branch_roots`、`branch_tips`、`branch_twigs` | `iterations`, `step_size`, `influence_radius`, `kill_distance`, `curl_amplitude`, `curl_frequency`, `attractor_weight_attrib`, `trunk_height`, `murray_exponent`, `obstacle_mode`, `taper_tips` |
 | `points_to_markers` | `markers`, `anchors` | 将点集转换为无网格的 glTF/USD 空节点锚点（`@marker`、`@orient`） | `prefix`, `numbered`, `group`, `max_points`, `pick_highest_y`, `orient_mode` |
 | `subgraph` | `kit`, `macro` | 可复用的参数化子图模块（支持内联 `inline` 或外部 `.toml`/`.json`），按节点展开并单独缓存 | `path`, `subgraph`, `args` |
+| `for_each` | `for_each_piece`, `map_pieces`, `apply_per_region` | 按 `piece_attrib`（`@region_id`、`@part_id` 或 `"__prim"`）将输入 0 拆片，对每片独立求值子图（可选 `align_to_local_frame` + `frame_alignment`、`on_error`/`on_empty` 容错、自动注入 Detail 诊断与缓存并行求值）并确定性合并 | `path`, `subgraph`, `args`, `piece_attrib`, `group`, `align_to_local_frame`, `frame_alignment`, `keep_unselected`, `max_pieces`, `tag_piece_index`, `on_error`, `on_empty` |

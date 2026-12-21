@@ -7,16 +7,97 @@
 #   polyi eval examples/kits/wooden_crate.toml --out out/crate.glb --render out/crate.png
 #   polyi eval examples/kits/wooden_crate.toml -p width=1.6 -p height=0.7 -p planks=4 -p seed=9 --out out/long_crate.glb
 
-[params]
-width = 1.10
-height = 0.86
-depth = 0.84
-planks = 5
-board = 0.032
-batten = 0.085
-gap = 0.010
-skid_height = 0.075
-seed = 3
+[meta]
+name = "Framed Shipping Crate"
+version = "0.5.0"
+description = "Parameterized timber shipping crate with plank walls, outer batten framing, diagonal braces, wrought-iron corner caps, and forklift skids."
+tags = ["prop", "industrial", "crate", "wood"]
+author = "PolyInvoker"
+
+[params.width]
+default = 1.10
+min = 0.65
+max = 2.00
+step = 0.05
+description = "Outer crate width along X (m)"
+
+[params.height]
+default = 0.86
+min = 0.55
+max = 1.50
+step = 0.05
+description = "Crate box height above skids (m)"
+
+[params.depth]
+default = 0.84
+min = 0.55
+max = 1.60
+step = 0.05
+description = "Outer crate depth along Z (m)"
+
+[params.planks]
+default = 5
+min = 3
+max = 8
+step = 1
+description = "Number of horizontal wall planks per side"
+
+[params.board]
+default = 0.032
+min = 0.020
+max = 0.048
+step = 0.004
+description = "Timber plank & batten thickness (m)"
+
+[params.batten]
+default = 0.085
+min = 0.060
+max = 0.115
+step = 0.005
+description = "Outer framing batten width (m)"
+
+[params.gap]
+default = 0.010
+min = 0.004
+max = 0.020
+step = 0.002
+description = "Ventilation gap between adjacent wall planks (m)"
+
+[params.skid_height]
+default = 0.075
+min = 0.050
+max = 0.120
+step = 0.005
+description = "Bottom forklift skid clearance height (m)"
+
+[params.seed]
+default = 3
+min = 1
+max = 999
+step = 1
+description = "Deterministic wood grain and plank tone seed"
+
+[presets.long_cargo]
+width = 1.75
+height = 0.72
+depth = 0.82
+planks = 4
+seed = 9
+
+[presets.tall_equipment]
+width = 0.90
+height = 1.35
+depth = 0.90
+planks = 7
+seed = 17
+
+[presets.compact_ammo]
+width = 0.70
+height = 0.58
+depth = 0.58
+planks = 3
+batten = 0.065
+seed = 42
 
 # ------------------------------------------------------------------------------
 # 1. Plank walls (front/back run along X, sides along Z), lifted onto the skids
@@ -126,9 +207,16 @@ inputs = ["fb_brace"]
 rotate_deg = [0.0, 0.0, "$eval(degrees(atan2(height - 2.0 * batten, width - 2.0 * batten)))"]
 translate = [0.0, "$eval(skid_height + height * 0.5)", "$eval(depth * 0.5 + board * 0.5)"]
 
+[nodes.fb_brace_waived]
+op = "attrib_create"
+inputs = ["fb_brace_placed"]
+domain = "primitive"
+name = "allow_intersect"
+value = 1
+
 [nodes.fb_frame_one]
 op = "merge"
-inputs = ["fb_rails_v", "fb_posts", "fb_brace_placed"]
+inputs = ["fb_rails_v", "fb_posts", "fb_brace_waived"]
 
 [nodes.fb_frames]
 op = "array"
@@ -249,12 +337,19 @@ domain = "primitive"
 name = "material"
 value = "wrought_iron"
 
+[nodes.caps_waived]
+op = "attrib_create"
+inputs = ["caps_mat"]
+domain = "primitive"
+name = "allow_intersect"
+value = 1
+
 # ------------------------------------------------------------------------------
 # 4. Assemble
 # ------------------------------------------------------------------------------
 [nodes.crate]
 op = "merge"
-inputs = ["planks_mat", "frame_mat", "caps_mat"]
+inputs = ["planks_mat", "frame_mat", "caps_waived"]
 
 [nodes.textured]
 op = "uv_project"

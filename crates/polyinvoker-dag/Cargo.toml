@@ -12,6 +12,7 @@ categories.workspace = true
 description = "Declarative Graph IR parser, parameterized subgraph expansion, and deterministic content-addressed cache"
 
 [dependencies]
+glam.workspace = true
 polyinvoker-geo.workspace = true
 polyinvoker-inspect.workspace = true
 polyinvoker-ops.workspace = true
@@ -20,3 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
